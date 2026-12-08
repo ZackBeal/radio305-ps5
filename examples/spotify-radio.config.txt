@@ -1,0 +1,14 @@
+# /data/spotify-radio/config.txt  (the radio payload reads this; elfldr passes no argv)
+source=net
+sink=vipatch
+net_port=9204
+# Soloist runs on the console through slx (see README): track info, covers and skip come from its API
+soloist_ws=127.0.0.1:9090
+# your router (the payload has no resolver of its own); without it there is no album art
+dns=192.0.2.1
+volume=100
+# Spotify is quieter than GTA's stations: +6 dB with a peak limiter
+boost_db=6
+# Spotify as folder 0 of VI-Patch's Custom radio, your music folders after it (L3 switches)
+music=1
+music_boost_db=0

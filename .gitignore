@@ -1,0 +1,17 @@
+# build output
+build*/
+dist/
+__pycache__/
+*.pyc
+# local paths (SDK, VM) and anything from the console
+.env.local
+.spotify-radio/
+logs/
+# pinned checkouts live outside the repo (see docs/BUILDING.md)
+/third_party/
+# never commit Spotify's binaries, keys or Soloist data
+soloist
+soloist-*.tar*
+*.key
+data/
+cache/

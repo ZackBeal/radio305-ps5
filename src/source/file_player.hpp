@@ -1,0 +1,50 @@
+#pragma once
+// Plays the music folders of VI-Patch's radio/ directory into the pipeline (48 kHz
+// s16 stereo, like the Spotify path). One folder is active at a time; every folder
+// keeps its place (song and position) while another one plays, as in VI-Patch's
+// player. Shuffle and tags follow radio.txt.
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <vector>
+
+#include "../audio/pcm_pipeline.hpp"
+#include "../spotify/now_playing.hpp"
+#include "controllable.hpp"
+#include "music_library.hpp"
+
+namespace sr {
+
+class FilePlayer final : public Controllable {
+ public:
+  static constexpr uint32_t kRate = 48000;
+  using TrackFn = std::function<void(const NowPlaying&)>;
+
+  FilePlayer(const MusicLibrary& lib, TrackFn onTrack);
+  // Blocks until `running` goes false.
+  void run(PcmPipeline& pipe, const std::atomic<bool>& running);
+
+  // Folder to play (an index into lib.folders()); -1 = none (Spotify is on).
+  void activate(int folder);
+  void next() override { skip_ = 1; }
+  void previous() override { skip_ = -1; }
+  void setPaused(bool p) override { paused_ = p; }
+  // Announce the current song again (after the wheel label was used by Spotify).
+  void reannounce() { reannounce_ = true; }
+
+ private:
+  struct Place {
+    std::vector<size_t> order;
+    size_t pos = 0;
+    uint64_t frame = 0;  // where to resume inside the song (at the file's rate)
+  };
+
+  const MusicLibrary& lib_;
+  TrackFn onTrack_;
+  std::vector<Place> places_;
+  std::atomic<int> want_{-1};
+  std::atomic<int> skip_{0};
+  std::atomic<bool> paused_{false}, reannounce_{false};
+};
+
+}  // namespace sr

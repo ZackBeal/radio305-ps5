@@ -1,0 +1,74 @@
+#include "config.hpp"
+
+#include <cstdlib>
+#include <sstream>
+
+#include "platform/platform.hpp"
+
+namespace sr {
+
+namespace {
+std::string trim(const std::string& s) {
+  const auto b = s.find_first_not_of(" \t\r\n");
+  if (b == std::string::npos) return "";
+  const auto e = s.find_last_not_of(" \t\r\n");
+  return s.substr(b, e - b + 1);
+}
+}  // namespace
+
+bool Config::set(const std::string& key, const std::string& v) {
+  if (key == "source") source = v;
+  else if (key == "sink") sink = v;
+  else if (key == "wav") wav = v;
+  else if (key == "title") title = v;
+  else if (key == "artist") artist = v;
+  else if (key == "cover") cover = v;
+  else if (key == "name") deviceName = v;
+  else if (key == "volume") volume = std::atoi(v.c_str());
+  else if (key == "boost_db") boostDb = float(std::atof(v.c_str()));
+  else if (key == "net_port") netPort = std::atoi(v.c_str());
+  else if (key == "soloist_ws") soloistWs = v;
+  else if (key == "dns") dns = v;
+  else if (key == "diag_onfoot") radioDiag = v == "1";
+  else if (key == "music") music = v != "0";
+  else if (key == "radio_dir") radioDir = v;
+  else if (key == "spotify_folder") spotifyFolder = v;
+  else if (key == "music_boost_db") musicBoostDb = float(std::atof(v.c_str()));
+  else if (key == "debug") debug = v == "1" || v == "true";
+  else return false;
+  return true;
+}
+
+Config Config::load(int argc, char** argv) {
+  Config c;
+  std::string text;
+  const std::string path = std::string(kDataDir) + "/config.txt";
+  if (readFile(path, text)) {
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+      line = trim(line);
+      if (line.empty() || line[0] == '#') continue;
+      const auto eq = line.find('=');
+      if (eq == std::string::npos) continue;
+      const std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
+      if (!c.set(k, v)) logf("config: unknown key '%s'", k.c_str());
+    }
+    logf("config: read %s", path.c_str());
+  }
+  for (int i = 1; i + 1 < argc; i += 2) {
+    std::string k = argv[i];
+    if (k.rfind("--", 0) == 0 && c.set(k.substr(2), argv[i + 1])) continue;
+    logf("args: ignoring '%s'", argv[i]);
+  }
+  if (c.source.empty()) {
+#ifdef SR_WITH_CSPOT
+    c.source = "spotify";
+#else
+    c.source = "tone";
+#endif
+  }
+  return c;
+}
+
+}  // namespace sr

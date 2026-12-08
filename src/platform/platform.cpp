@@ -1,0 +1,80 @@
+#include "platform.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <ctime>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+#ifdef SR_PS5
+// Commonly used shape in PS5 homebrew; verify against your SDK version.
+extern "C" {
+typedef struct {
+  char unused[45];
+  char message[3075];
+} notify_request_t;
+int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
+}
+#endif
+
+namespace sr {
+
+void logf(const char* fmt, ...) {
+  // stderr (klog under elfldr, if it redirects) and <kDataDir>/spotify-radio.log,
+  // which can be fetched over FTP. Truncated on each start.
+  static FILE* file = [] {
+    ensureDir(kDataDir);
+    return std::fopen((std::string(kDataDir) + "/spotify-radio.log").c_str(), "w");
+  }();
+  char msg[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(msg, sizeof msg, fmt, ap);
+  va_end(ap);
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  std::fprintf(stderr, "[spotify-radio] %s\n", msg);
+  if (file) {
+    std::fprintf(file, "[%ld.%03ld] %s\n", long(ts.tv_sec), ts.tv_nsec / 1000000, msg);
+    std::fflush(file);
+  }
+}
+
+void notify(const std::string& msg) {
+#ifdef SR_PS5
+  notify_request_t req{};
+  std::snprintf(req.message, sizeof(req.message), "%s", msg.c_str());
+  sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+#endif
+  logf("notify: %s", msg.c_str());
+}
+
+bool ensureDir(const char* path) {
+  return mkdir(path, 0700) == 0 || errno == EEXIST;
+}
+
+bool readFile(const std::string& path, std::string& out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  out = ss.str();
+  return true;
+}
+
+bool writeFilePrivate(const std::string& path, const std::string& data) {
+  const std::string tmp = path + ".tmp";
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) return false;
+  bool ok = write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size());
+  ok = (fsync(fd) == 0) && ok;
+  close(fd);
+  return ok && rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+}  // namespace sr
