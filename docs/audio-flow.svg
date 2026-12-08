@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="354" viewBox="0 0 560 354" role="img" aria-labelledby="title description">
+  <title id="title">From Spotify to the GTA VI radio</title>
+  <desc id="description">The phone uses Spotify Connect to control Soloist on the PS5. Soloist sends PCM over TCP to spotify-radio.elf, and its local WebSocket carries metadata and playback controls. Local music folders are an optional source. The payload feeds VI-Patch’s Custom station into the game mixer.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#77b9ae"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="558" height="352" rx="18" fill="#101921" stroke="#36434d"/>
+  <rect x="17" y="101" width="526" height="237" rx="12" fill="#14232b" stroke="#36434d"/>
+
+  <g fill="none" stroke="#77b9ae" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)">
+    <path d="M162 91V126"/>
+    <path d="M162 178V218"/>
+    <path d="M320 245H289"/>
+    <path d="M162 271V302"/>
+  </g>
+
+  <g stroke="#435963" fill="#1b3039">
+    <rect x="36" y="53" width="252" height="38" rx="8"/>
+    <rect x="36" y="126" width="252" height="52" rx="8"/>
+    <rect x="36" y="218" width="252" height="53" rx="8" fill="#174237" stroke="#61a891"/>
+    <rect x="320" y="218" width="204" height="53" rx="8"/>
+    <rect x="36" y="302" width="252" height="26" rx="8"/>
+  </g>
+
+  <g font-family="system-ui, sans-serif">
+    <g fill="#f1f7f8" font-weight="700">
+      <text x="25" y="35" font-size="22">From Spotify to the GTA VI radio</text>
+      <g font-size="17">
+        <text x="52" y="78">Spotify app</text>
+        <text x="52" y="149">Spotify Soloist</text>
+        <text x="52" y="241">spotify-radio.elf</text>
+        <text x="335" y="241">Local music folders</text>
+        <text x="52" y="321">GTA VI radio mixer</text>
+      </g>
+    </g>
+    <text x="520" y="124" text-anchor="end" font-size="12" font-weight="700" letter-spacing="1.5" fill="#91d8c3">ON PS5</text>
+    <g fill="#b6c9cf" font-size="14">
+      <text x="177" y="115">Spotify Connect</text>
+      <text x="52" y="168">Official client via slx.elf</text>
+      <text x="177" y="195">PCM over TCP</text>
+      <text x="177" y="212">Metadata and controls via WebSocket</text>
+      <text x="52" y="260">Playback, track info, and cover art</text>
+      <text x="335" y="260">Optional · switch with L3</text>
+      <text x="177" y="291">VI-Patch’s Custom station</text>
+    </g>
+  </g>
+</svg>

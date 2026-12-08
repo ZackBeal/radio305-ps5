@@ -2,17 +2,9 @@
 
 Spotify inside GTA VI's radio on a jailbroken PS5. Pick **Custom** on the radio wheel and you hear your own Spotify, in the car, through the game's own radio mixer (3D, ducking, pause). Song names and album art show on the wheel. R2/L2 skip, and you control it from the Spotify app on your phone like any Connect speaker.
 
-It runs entirely on the console, with no PC involved:
+No PC is needed. The Spotify app controls Soloist via Spotify Connect; the playback chain runs on the PS5.
 
-```
- phone Spotify app ──Connect──▶  Soloist (Spotify's official Linux client, unmodified)
-                                   │  runs natively on the PS5 through slx.elf (Linux-binary loader)
-                                   │  audio: libpulse calls -> built-in fake libpulse -> TCP :9204
-                                   ▼
-                                 spotify-radio.elf ──▶ VI-Patch's Custom-radio ring ──▶ GTA VI
-                                   ▲  track info, covers, skip/pause: Soloist's local WebSocket API
-                                   └─ your own music folders (MP3/FLAC/OGG/WAV), switched with L3
-```
+![Audio flow: Soloist and optional local music feed spotify-radio.elf, which supplies VI-Patch’s Custom station in GTA VI. Track info, cover art, and controls use Soloist’s local WebSocket API.](docs/audio-flow.svg)
 
 > **Status: private draft.** Tested on one console (firmware 4.03) with GTA VI PPSA38500 v01.002.001 and VI-Patch v1.9.5. Not ready for anyone else yet: see [Before going public](#before-going-public).
 
