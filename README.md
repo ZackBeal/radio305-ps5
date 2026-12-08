@@ -60,6 +60,19 @@ $PS5_PAYLOAD_SDK/bin/prospero-clang -O2 -o dist/soloist-ps5/sr-launch.elf tools/
 cmake -S . -B build-host && cmake --build build-host && (cd build-host && ctest)
 ```
 
+## GitHub builds and releases
+
+GitHub Actions runs the host tests and builds the PS5 payloads on pushes to `main` or when you run **Build and release** manually. Download `ps5-payloads` from the workflow run to try a build without making a release.
+
+To publish a release, tag the commit you want to ship and push the tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+After the tests and builds pass, the release gets `spotify-radio.elf`, `slx.elf`, `slx-sup.elf`, `sr-launch.elf`, and `SHA256SUMS`. Verify downloads with `sha256sum -c SHA256SUMS`. Spotify Soloist and VI-Patch are supplied separately.
+
 ## Installing (console paths)
 
 | Put | At |

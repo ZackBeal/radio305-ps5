@@ -112,6 +112,6 @@ add_executable(cover_test tests/cover_test.cpp src/art/cover_art.cpp src/art/cov
   src/platform/platform.cpp)
 target_include_directories(cover_test PRIVATE src)
 target_link_libraries(cover_test PRIVATE Threads::Threads)
-add_test(NAME cover COMMAND cover_test ${CMAKE_SOURCE_DIR}/dist/test-assets/cover.jpg
+add_test(NAME cover COMMAND cover_test ${CMAKE_SOURCE_DIR}/tests/assets/cover_src.jpg
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
