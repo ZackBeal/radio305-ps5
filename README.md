@@ -95,9 +95,15 @@ Measured during play (percent of one of the PS5's 16 hardware threads): Soloist 
 - Music files have no per-song loudness levelling (VI-Patch's player has it).
 - One console and one firmware tested.
 
+## License
+
+Original project code is licensed under [GPL-3.0-or-later](LICENSE). Vendored files retain their own licenses and copyright notices; see [third-party provenance](src/third_party/PROVENANCE.md).
+
+Spotify Soloist and VI-Patch are separate projects. They are not bundled and this license does not cover them.
+
 ## Before going public
 
-- [ ] Decide on the license (none yet: all rights reserved).
+- [ ] Include license notices and make the corresponding source for the PS5 release binaries available, including the pinned SDK source and build scripts.
 - [ ] Ask the VI-Patch author: this replaces their player and reads their game-memory layout.
 - [ ] Decide whether `port/slx` (a general Linux-binary loader) becomes its own repo.
 - [ ] Read Spotify's terms for Soloist on running it on other hardware, and say clearly what users must supply themselves.
