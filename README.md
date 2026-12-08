@@ -34,8 +34,20 @@ No PC is needed. The Spotify app controls Soloist via Spotify Connect; the playb
 
 - A PS5 running homebrew with **elfldr** (port 9021) and **kstuff**.
 - **VI-Patch v1.9.5** (ZiZc3/VI-Patch) with `Custom radio=1` and `Unlock hidden settings=1`, plus at least one song in `/data/vi-patch/radio/` (VI-Patch needs one to unlock Custom). The game-memory layout in `src/game/vipatch_layout.hpp` is pinned to that version: re-check it on every VI-Patch update.
-- **Spotify Soloist v2.0.0** for Linux x86-64, obtained from Spotify by you, with your own API key and your own Premium account. **Soloist is not included and must not be redistributed.** slx runs it unmodified: no patching of its code or protection, and no borrowed device identity.
+- **Spotify Soloist v2.0.0** for Linux x86-64 (the build this project was tested with). See [What you supply for Spotify playback](#what-you-supply-for-spotify-playback).
 - To build: the **PS5 payload SDK v0.50** and the system LLVM. Host tests need CMake and a C++17 compiler.
+
+### What you supply for Spotify playback
+
+- Obtain your own **Linux x86-64 Soloist binary** from [Spotify's official downloads page](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates). Spotify prohibits redistribution of its Soloist archives and binaries; neither is included in this repo or its build artifacts.
+- Use your own **Spotify Premium account** and generate your own [Soloist API key](https://developer.spotify.com/documentation/soloist/concepts/authentication). Pair Soloist using your Spotify app. Keep your API key and saved pairing data private; do not commit or share them.
+- Supply a **TLS CA bundle** for Soloist (`ca-bundle.pem` beside the executable). Supply **VI-Patch** separately and configure it as described above.
+
+### Spotify support and terms
+
+[Spotify's Soloist documentation](https://developer.spotify.com/documentation/soloist) lists Linux, Apple Silicon Mac, and x86-64 Windows. It does not list PS5. This project runs the Linux client through an unofficial compatibility layer, and Spotify's documentation does not confirm permission for that setup.
+
+Soloist's documentation links to Spotify's [Terms and Conditions of Use](https://www.spotify.com/legal/end-user-agreement/), which grant personal, non-commercial use. Spotify's [developer compliance guidance](https://developer.spotify.com/compliance-tips) also identifies game integrations and mixing Spotify content with other audio as disallowed uses. A Premium account and a personal API key do not establish permission to route Spotify into GTA's mixer. Spotify approval for this integration has not been established.
 
 ## Building
 
@@ -98,8 +110,10 @@ Spotify Soloist and VI-Patch are separate projects. They are not bundled and thi
 - [ ] Include license notices and make the corresponding source for the PS5 release binaries available, including the pinned SDK source and build scripts.
 - [ ] Ask the VI-Patch author: this replaces their player and reads their game-memory layout.
 - [ ] Decide whether `port/slx` (a general Linux-binary loader) becomes its own repo.
-- [ ] Read Spotify's terms for Soloist on running it on other hardware, and say clearly what users must supply themselves.
-- [ ] Re-scan history for anything personal (IPs, hostnames, IDs, account names).
+- [x] Review Spotify's Soloist documentation and terms, and document what users must supply.
+- [x] Re-scan tracked files and Git history for personal information and credentials.
+- [ ] Resolve Spotify's platform and in-game audio restrictions before public distribution.
+- [ ] Remove the work email from older commits and review author names before making the history public.
 
 ## Credits
 
