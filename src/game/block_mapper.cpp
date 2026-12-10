@@ -22,15 +22,34 @@ void BlockMapper::sleep(double s) const {
 
 uint64_t BlockMapper::map(const BlockSpec& s) {
   why_ = nullptr, retry_ = false, reused_ = false;
-  // An earlier run in this game process already made it: reuse.
-  const int pb = kern_.protection(s.block, s.size);
-  if (pb >= 0) {
-    if (pb != 7 && !kern_.setProtection(s.block, s.size, 7)) return fail("existing block: protection change failed", false);
-    if (kern_.protection(s.block, s.size) != 7) return fail("existing block is not RWX", false);
+  // An earlier run in this game process already made it: reuse. Someone else's mapping: skip.
+  std::vector<uint64_t> free;
+  for (uint64_t b : s.blocks) {
+    const int pb = kern_.protection(b, s.size);
+    if (pb < 0) {
+      free.push_back(b);
+      continue;
+    }
+    if (!s.ours || !s.ours(b)) {
+      logf("native: %#llx is already mapped by something else: not using it", (unsigned long long)b);
+      continue;
+    }
+    if (pb != 7 && !kern_.setProtection(b, s.size, 7)) return fail("existing block: protection change failed", false);
+    if (kern_.protection(b, s.size) != 7) return fail("existing block is not RWX", false);
     reused_ = true;
-    return s.block;
+    return b;
   }
+  if (free.empty()) return fail("every block address is taken by something else", false);
+  for (uint64_t b : free) {
+    const uint64_t got = mapAt(s, b);
+    if (got || !refused_) return got;
+    logf("native: the game's mmap refused %#llx: trying the next address", (unsigned long long)b);
+  }
+  return 0;  // (why_: the last refusal)
+}
 
+uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
+  why_ = nullptr, retry_ = false, refused_ = false;
   // 1. libkernel's mmap / __error in the game, cross-checked against the game's own imports
   const uint64_t fnMmap = kern_.libkernelSymbol(kNidMmap);
   const uint64_t fnMprot = kern_.libkernelSymbol(kNidMprotect), fnErr = kern_.libkernelSymbol(kNidError);
@@ -61,7 +80,7 @@ uint64_t BlockMapper::map(const BlockSpec& s) {
   put(kBootOld, old);
   put(kBootMmap, fnMmap);
   put(kBootError, fnErr);
-  put(kBootBlk, s.block);
+  put(kBootBlk, block);
   put(kBootSize, s.size);
   uint8_t back[sizeof img] = {};
   if (!mem_.write(s.gap, img, sizeof img) || !mem_.read(s.gap, back, sizeof back) || std::memcmp(back, img, sizeof img)) {
@@ -99,10 +118,10 @@ uint64_t BlockMapper::map(const BlockSpec& s) {
   }
   if (flag == 0) return fail("no audio call reached the bootstrap in 5 s (game paused?)", true);
   logf("native: game's mmap returned %#llx (errno %u) after %.1f ms", (unsigned long long)result, err, took * 1000);
-  if (result != s.block) return fail("mmap in the game failed", false);
-  if (!kern_.setProtection(s.block, s.size, 7) || kern_.protection(s.block, s.size) != 7)
+  if (result != block) return refused_ = true, fail("mmap in the game failed", false);
+  if (!kern_.setProtection(block, s.size, 7) || kern_.protection(block, s.size) != 7)
     return fail("block protection change failed", false);
-  return s.block;
+  return block;
 }
 
 }  // namespace sr

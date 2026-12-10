@@ -216,6 +216,56 @@ int main() {
           g.get<uint8_t>(FN) == 0xE9);
   }
 
+  // another mod hooks in while the station is ours (wheel open at first): our name text off at
+  // once, its hook left alone, the unlock undone once the wheel closes, nothing written after
+  build(g);
+  {
+    StationTakeover a(g, addrs(), BLOCK, HASH);
+    CHECK(settle(a, t) == S::Active);
+    a.setText("Spotify", "Song", "Artist");
+    a.step(t += 0.01);
+    CHECK(nameShown(g) == "Spotify~n~Song~n~Artist");
+    const uint8_t theirs[8] = {0xE9, 0x11, 0x22, 0x33, 0x44, 0x56, 0x53, 0x48};
+    g.write(FN, theirs, 8);
+    setWheelOpen(g, true);
+    CHECK(a.step(t += 1.5) == S::SteppedAside);
+    CHECK(nameShown(g) == "Thrillbilly Mud Club Radio" && g.get<uint32_t>(MGR + OWHEEL) == WHEEL + 1);
+    a.setText("Spotify", "Other", "Song");
+    CHECK(a.step(t += 0.01) == S::SteppedAside && nameShown(g) == "Thrillbilly Mud Club Radio");
+    CHECK(a.step(t += 1.5) == S::SteppedAside && g.get<uint32_t>(MGR + OWHEEL) == WHEEL + 1);
+    setWheelOpen(g, false);
+    CHECK(a.step(t += 1.5) == S::SteppedAside);
+    CHECK(g.get<uint32_t>(MGR + OWHEEL) == WHEEL);
+    for (int i = 0; i < int(COUNT); ++i) CHECK(listAt(g, i) == station(i));
+    CHECK(g.get<uint8_t>(asset(HIDDEN) + 1) == 0x16 && g.get<uint32_t>(asset(HIDDEN) + 0xC) == 10u * HIDDEN &&
+          g.get<uint32_t>(asset(HIDDEN) + 0x2C) == 7);
+    uint8_t entry[8];
+    g.read(FN, entry, 8);
+    CHECK(!std::memcmp(entry, theirs, 8));
+    const int w0 = g.writes;
+    CHECK(a.step(t += 1.5) == S::SteppedAside);
+    a.undo(1, noSleep);
+    CHECK(g.writes == w0);
+  }
+
+  // their hook goes again before the wheel closed: the station is ours again
+  build(g);
+  {
+    StationTakeover a(g, addrs(), BLOCK, HASH);
+    CHECK(settle(a, t) == S::Active);
+    uint8_t ours[8];
+    g.read(FN, ours, 8);
+    const uint8_t theirs[8] = {0xE9, 0x11, 0x22, 0x33, 0x44, 0x56, 0x53, 0x48};
+    g.write(FN, theirs, 8);
+    setWheelOpen(g, true);
+    CHECK(a.step(t += 1.5) == S::SteppedAside && nameShown(g) == "Thrillbilly Mud Club Radio");
+    g.write(FN, NoTrackHook::kOriginal, 8);
+    setWheelOpen(g, false);
+    CHECK(settle(a, t) == S::Active && nameShown(g) == "Spotify" && probe.entry() == NoTrackHook::Entry::Ours &&
+          g.get<uint32_t>(MGR + OWHEEL) == WHEEL + 1);
+    a.undo(1, noSleep);
+  }
+
   // a station the game itself shows (already on the wheel): the list is never touched
   build(g);
   {

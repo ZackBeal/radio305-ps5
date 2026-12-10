@@ -1,6 +1,6 @@
 # GTA VI radio: reverse-engineering notes (phase 1)
 
-Game: PPSA38500 v01.002.001 (the decrypted backport eboot). Addresses are module-relative; the eboot loads at 0x400000. Every item marked **sig** is resolved by `src/game/gta6_signatures.hpp`: run `sigscan EBOOT resolve` after a game update.
+Game: PPSA38500 v01.002.001 (the eboot file on the PC, `$EBOOT`). Addresses are module-relative; the eboot loads at 0x400000. Every item marked **sig** is resolved by `src/game/gta6_signatures.hpp`: run `sigscan EBOOT resolve` after a game update.
 
 Where VI-Patch's source pointed at a place in the game, that was used as a lead only. Every fact here was checked in the executable itself, and no VI-Patch code is used.
 
@@ -47,13 +47,13 @@ The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a stat
   - `kernel_set_vmem_protection(pid, addr, len, prot)` (= `kernel_mprotect`) edits the protection byte of the game's vm_map entry (+0x64) directly.
   - So the RELRO vtable slot can be written. The read side (`kernel_proc_copyout`) should take the same path, which could let a payload read the execute-only code. Both to be confirmed live.
 - **Don't use the eboot's slack for our code.** The text tail 0x8F692DC..0x8F6C000 (11.5 KB) and the bss tail 0xE7C54E8..0xE7C8000 are crowded: VI-Patch's features, plus HSgod/ViceTuner frame gen and 120 Hz, LPZ Framegen, rawaim and vice-mod-menu, some of them in the user's XML. VI-Patch's "own" block 0xE800000 comes from its own code hook (`ownload.asm` in CPad::Update makes the game call mmap).
-- **Plan: allocate our own block by calling `mmap` inside the game through ptrace** (attach with the debugger authid as `port/slx/sup.c` does, save registers, call libkernel's mmap, catch the return, restore, detach). elfldr injects payloads into other processes the same way. If a retail game refuses ptrace, the fallback is a one-shot hook like VI-Patch's.
+- **Plan: allocate our own block by calling `mmap` inside the game through ptrace** (attach as a debugger the way `port/slx/sup.c` does, save registers, call libkernel's mmap, catch the return, restore, detach). elfldr loads programs into other processes the same way. If a retail game refuses ptrace, the fallback is a one-shot hook like VI-Patch's.
   - Making it executable: map it RW, set the vm_map entry's protection to RWX with `kernel_set_vmem_protection` before touching the pages, and copy our code in.
   - Our mixer function, its state and the ring all go in that block, so nothing of ours lands in shared caves.
 - **Live results (2026-12-08, game running, VI-Patch active), radio-probe modes `hookprep`, `ptrace`, `mmaptest`:**
   - The RELRO vtable slot (0xA795598, holding VI-Patch's hook 0xEC02800) accepted a same-value `kernel_proc_copyin` write and read back unchanged.
   - **Execute-only code is readable** from a payload: GenerateFrame's first 24 bytes match the eboot. So signatures can also be checked live.
-  - **ptrace into the game works** (debugger authid + all caps, as in `port/slx/sup.c`): attach, GETREGS, detach, with the game paused 0.4 ms. The stopped thread was in libkernel.
+  - **ptrace into the game works** (with debugger rights, as in `port/slx/sup.c`): attach, GETREGS, detach, with the game paused 0.4 ms. The stopped thread was in libkernel.
   - **Our own block inside the game:**
     1. Remote `mmap` (FreeBSD 477; 256 KB, RW, ANON|PRIVATE) through a `syscall` instruction in libkernel near the stopped rip, with registers saved and restored and one PT_STEP. Returned 0x20015C000, with the game paused 2.7 ms.
     2. `kernel_set_vmem_protection` changed it from 3 to 7 (RWX).
@@ -89,6 +89,7 @@ The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a stat
 - **Plan:**
   1. Bootstrap in that bss gap, with the bss vm entry made RWX by the kernel (unproven: its max protection may forbid execute).
   2. A temporary atomic slot swap, so the audio thread runs it once: libkernel `mmap(MAP_FIXED|MAP_EXCL)` at our own address (e.g. 0xE880000, clear of VI-Patch's 0xE800000–0xE840000), touch the pages, swap back.
+     - Done (`BlockMapper`), with fallbacks: 0xE880000, then 0xE8C0000, 0xE900000, 0xE940000. A mapped candidate is reused only if it is ours (tag `SRBLOCK1` + its address at block+0x3F000, or, for blocks from before the tag, our mixer state naming the game's mixer and audio engine); anything else mapped there is skipped untouched; a candidate the game's mmap refuses (MAP_EXCL) moves on to the next.
   3. Mixer into that block.
   - First test: a 6-byte `jmp [old]` in the gap as slot 0 for 10 s.
 - **Code runs from the bss gap, no ptrace (radio-probe `bssexec`, 2026-12-09 18:11; VI-Patch not loaded, PS Patch System loaded):**
@@ -118,7 +119,7 @@ The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a stat
 - **Live (21:09):** **49,721 game-memory accesses in 2.5 min, all through mdbg; 0 through the pipe, 0 failed.** Shell, FTP and kernel log stayed healthy.
 - **Native, no VI-Patch, end to end:** `native_station=tuned` took over station sound id 34, the game's mmap gave the block in 4.7 ms, and **the user heard the local song (Dancing Queen) through our mixer.**
 - **Stage 1, full set (21:24): Spotify on Custom through our mixer**, with VI-Patch's unlock, label and L3 folders, and Soloist. The user switched folders with L3 and heard Spotify. The shell stayed healthy, and kernel access was 100% mdbg.
-  - **Order matters:** VI-Patch checks slot 0 when it injects. If it finds our mixer there, it logs "wave player slot reads ec80000 (want a049f0): other game build, off" and turns its radio side off (no label, no L3). So `sink=native` aiming at Custom waits for VI-Patch's ring (`VipatchSink::ringReady`) before installing, then chains in front of VI-Patch's hook (0xEC02800). `NativeSink::setInstallGate`.
+  - **Order matters:** VI-Patch checks slot 0 when it installs. If it finds our mixer there, it logs "wave player slot reads ec80000 (want a049f0): other game build, off" and turns its radio side off (no label, no L3). So `sink=native` aiming at Custom waits for VI-Patch's ring (`VipatchSink::ringReady`) before installing, then chains in front of VI-Patch's hook (0xEC02800). `NativeSink::setInstallGate`.
   - VI-Patch's unlock, as a lead for ours: the hidden station is in the list at index 39 even without VI-Patch; VI-Patch changes its flags 0xAAAAA012 → 0xAAAAA002 and order 13500 → 24000 (wheel max 23000), sets the station effect at asset+0x2C 0x0020283C → none (stereo), and gives UI entry 13 the donor icon key (station 0x914C61B6).
   - A reused block that something still calls (another hook chained to us after an earlier run) is refreshed in place, never put in front of that hook.
 
@@ -178,6 +179,7 @@ The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a stat
 - **"No track" hook, proven live (radio-probe `notrack test`, 2026-12-09 22:47):** the wheel's now-playing line under Thrillbilly **disappeared** while it was on (user: "it removed the real now playing").
   - Function: "current track of a station" 0x1B482B0, signature `station_current_track` (two alternatives that agree: the body, which needs its tail `xor r14d,r14d` to be told apart from a twin at 0xF5F630, and the call site 0x1B4813D). Called by 19 sites, never through a pointer, so a data swap isn't possible. VI-Patch's notes say all 19 callers handle NULL.
   - Our stub (`src/game/notrack/notrack.s`, 256 B) at block+0x38000 answers NULL for up to 8 station pointers in its own table; otherwise it runs the 7 replaced prologue bytes and jumps to fn+7. Installer `src/game/no_track.*`: the entry must hold the original `55 48 89 E5 41 56 53 48` (else Foreign: nothing written); stub written and checked first; then one 8-byte entry write `E9 rel32 56 53 48`, read back.
+  - Another mod's bytes at the entry while the station is ours (it hooked in mid-session): the takeover puts our name text back at once, leaves the entry (theirs now), undoes the unlock once the wheel is closed, restores the icon, and stands aside (host-tested, `station_takeover_test`).
   - Live: execute-only code read fine through mdbg; install in 1.9 ms; **~165 calls/s, ~96% for the tuned station**; 9,999 calls / 9,535 NULL answers in 60 s; remove ok; no crash, no freeze messages.
   - Improvements over VI-Patch's version of this: signature instead of a fixed address, entry bytes checked first, one 8-byte write instead of 7 loose bytes, state in our own block (VI-Patch keeps its station pointer in game bss and rewrites it after the game clears it), a station table instead of one pointer, no dependency on a PS Patch System cave, restore on exit, counters.
   - Open: whether Thrillbilly's in-world speakers notice "no track" (not seen in this test); our own song in that line instead of an empty one (would need the UI's path from the stream to the title/artist hashes).
@@ -243,5 +245,5 @@ The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a stat
 - **Highlighted station** while the wheel is open (the tuned station `+0xF68` follows the scroll, which may be enough), and the wheel on foot.
 - **Song line refresh:** the wheel builds the label when its selection changes; check whether rewriting the string while it is open updates it (VI-Patch: a new song shows the next time the wheel moves onto the station).
 - **Stereo:** the station's effect reference (asset +0x2C) folds it to mono.
-- **Game timer:** the ms counter at 0xAD9857C is only reached through a base register; no sig yet.
+- **Game timer:** the ms counter at 0xAD9857C is only reached through a base register; no sig. Not needed any more: nothing uses it (the sink paces itself on the mixer's ring position and the audio tick).
 - **Mixer buffer pool global** (0xDD42B98): needs a sig.

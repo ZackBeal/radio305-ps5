@@ -196,12 +196,12 @@ bool StationTakeover::writeText() {
 StationTakeover::Status StationTakeover::step(double now) {
   if (aside_) return Status::SteppedAside;
   if (active_ && want_ != shown_ && s_.nText) writeText();  // new song: no need to wait for the check
-  if (scan_.running() && scan_.step(m_, kScanSlice)) {     // the text lookup, a slice per call
+  if (!releasing_ && scan_.running() && scan_.step(m_, kScanSlice)) {  // the text lookup, a slice per call
     adopt(scan_.found());
     if (s_.nText && want_ != shown_) writeText();
     pointAll();
   }
-  if (now < next_) return active_ ? Status::Active : Status::Waiting;
+  if (now < next_) return releasing_ ? Status::SteppedAside : active_ ? Status::Active : Status::Waiting;
   next_ = now + 1;
   if (!loaded_) {  // state an earlier run left in our block (this game session)
     Saved prev{};
@@ -231,9 +231,13 @@ StationTakeover::Status StationTakeover::step(double now) {
   // 1. Is someone else (VI-Patch) managing the radio's song line? Then the station is theirs.
   const NoTrackHook::Entry e = hook_.entry();
   if (e == NoTrackHook::Entry::Foreign) {
+    if (!release(g)) return wait("another mod took the station's song line: the unlock goes back once the radio wheel closes"), Status::SteppedAside;
     aside_ = true;
-    logf("takeover: another mod hooks the game's now-playing function (VI-Patch?): standing aside, nothing written");
     return wait("another mod manages the station (VI-Patch?)"), Status::SteppedAside;
+  }
+  if (releasing_) {  // its hook went again before we were done: the station is ours as before
+    logf("takeover: the other mod's hook is gone: taking the station again");
+    releasing_ = false;
   }
   if (e == NoTrackHook::Entry::Unreadable) return wait("now-playing function unreadable"), Status::Waiting;
   // 2. on the wheel
@@ -259,8 +263,7 @@ StationTakeover::Status StationTakeover::step(double now) {
   return Status::Active;
 }
 
-void StationTakeover::undo(double wheelWaitS, const std::function<void(double)>& sleepFor) {
-  if (aside_ || !loaded_) return;
+int StationTakeover::restoreText() {
   int back = 0;
   for (unsigned i = 0; i < s_.nText; ++i) {
     uint64_t p = 0;
@@ -268,6 +271,37 @@ void StationTakeover::undo(double wheelWaitS, const std::function<void(double)>&
         m_.write(s_.textObj[i] + 8, &s_.textOrig[i], 8))
       ++back;
   }
+  return back;
+}
+
+// Another mod's hook at the entry. Nothing of ours in the game (the usual case: it was there
+// first): nothing to do. Else (it came mid-session, or an earlier run of ours left state): our
+// text off the station now; no more writes from step(); the unlock undone when the wheel is shut.
+bool StationTakeover::release(const Mgr& g) {
+  if (!releasing_) {
+    releasing_ = true, active_ = false;
+    if (!s_.nText && !s_.unlocked) {
+      logf("takeover: another mod hooks the game's now-playing function (VI-Patch?): standing aside, nothing written");
+      return true;
+    }
+    const int back = restoreText();
+    logf("takeover: another mod hooked the game's now-playing function (VI-Patch?) while the station was ours: "
+         "standing aside; name text back on %d of %u object(s), the hook is theirs now",
+         back, s_.nText);
+  }
+  if (s_.unlocked) {
+    if (wheelOpen(g.ptr)) return false;  // (the next step() looks again)
+    undoUnlock(g);  // (leaves the list alone if it changed since)
+  }
+  s_ = Saved{};
+  save();
+  shown_.clear();
+  return true;
+}
+
+void StationTakeover::undo(double wheelWaitS, const std::function<void(double)>& sleepFor) {
+  if (aside_ || !loaded_) return;
+  const int back = restoreText();
   std::string why;
   const char* hook = "was not on";
   if (hook_.entry() == NoTrackHook::Entry::Ours) hook = hook_.remove(&why) ? "removed" : "could not be removed: ";

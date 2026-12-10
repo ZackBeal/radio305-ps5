@@ -11,9 +11,14 @@
 //  4. the slot put back as soon as that happened (only if it still holds the bootstrap), the
 //     bootstrap removed, the block made RWX by the kernel.
 //
-// A block already at the fixed address (an earlier run in the same game process) is reused.
+// The block's address comes from a short list of candidates (BlockSpec::blocks), tried in order:
+//  - a candidate that is already mapped is reused only if it is provably ours (BlockSpec::ours:
+//    an earlier run in the same game process); mapped by something else = skipped, never touched;
+//  - else the first free one is mapped; if the game's mmap refuses it (MAP_EXCL: someone took it
+//    in the meantime), the next free one.
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 namespace sr {
 
@@ -23,7 +28,8 @@ class GameKernel;
 struct BlockSpec {   // absolute addresses in the game
   uint64_t slot = 0;         // wave player vtable slot 0
   uint64_t gap = 0;          // 0x100 bytes of zeros for the bootstrap
-  uint64_t block = 0;        // where our block goes
+  std::vector<uint64_t> blocks;           // where our block may go, in order of preference
+  std::function<bool(uint64_t)> ours;     // a mapped candidate holds our block (reuse it)
   uint64_t size = 0;
   uint64_t gotMprotect = 0;  // the game's GOT entries for sceKernelMprotect / __error (cross-check)
   uint64_t gotError = 0;
@@ -52,13 +58,14 @@ class BlockMapper {
 
  private:
   uint64_t fail(const char* why, bool retry) { why_ = why, retry_ = retry; return 0; }
+  uint64_t mapAt(const BlockSpec& s, uint64_t block);  // the bootstrap for one address
 
   GameMemory& mem_;
   GameKernel& kern_;
   std::function<double()> now_;
   std::function<void(double)> sleep_;
   const char* why_ = nullptr;
-  bool retry_ = false, reused_ = false;
+  bool retry_ = false, reused_ = false, refused_ = false;  // refused_: the game's mmap said no to that address
 };
 
 }  // namespace sr

@@ -19,7 +19,7 @@ Our payload never touches game code. Everything game-side is VI-Patch's: it writ
 | `folders.txt`, `covers/`, `last-folder.txt` (music_library.cpp) | Folder names/pictures on the wheel | VI-Patch's folder system | Our own folder state; L3 handled by our input reader |
 | `kRvaRadioObjPtr` + `0xF98/0xF68/0xF90/0x1008` (diag) | Game radio manager | **Game** | Signatures: done (`radio_mgr`, `radio_mgr.vehicle`) |
 | `kRvaUiTexVtable` (icon validation) | Game UI texture vtable | **Game** | Signature: done (`ui_texture_vtable`) |
-| `kRvaGameMs` (sink clock) | Game timer | Game | Needs a signature (no RIP-relative refs: reached through a base register) |
+| `kRvaGameMs` (sink clock) | Game timer | Game | Not needed: the native sink paces on our mixer's ring position and the audio tick |
 | sr-launch starts `vi-patch.elf` | Bootstrap | — | Drop it; start our hook installer instead |
 
 ## 2. Done in this step

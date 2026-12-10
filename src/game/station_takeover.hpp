@@ -18,8 +18,11 @@
 // session can still undo after a crash. undo() puts everything back.
 //
 // Another mod already managing the station (the hook's entry holds someone else's bytes, as
-// VI-Patch's does): step() stands aside and writes nothing. A station the game itself shows on
-// the wheel is used as it is (name + hook only; the list is never touched).
+// VI-Patch's does): step() stands aside and writes nothing. If that mod hooks in while the station
+// is ours (mid-session), step() first puts back what is ours: the name text at once, the unlock
+// once the radio wheel is closed (Status::SteppedAside meanwhile; the hook is theirs now and stays).
+// A station the game itself shows on the wheel is used as it is (name + hook only; the list is
+// never touched).
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -90,6 +93,8 @@ class StationTakeover {
   bool wheelOpen(uint64_t mgr);
   bool unlock(const Mgr& g);
   bool undoUnlock(const Mgr& g);
+  int restoreText();       // text objects still on our buffers -> their original strings; how many
+  bool release(const Mgr& g);  // another mod took over: ours back; false = the unlock waits for the wheel
   void adopt(const std::vector<uint64_t>& objs);
   void pointAll();
   bool writeText();
@@ -107,7 +112,7 @@ class StationTakeover {
   uint64_t st_ = 0;
   int index_ = -1;  // the station's list index last time (the cheap check)
   std::string want_, shown_;
-  bool loaded_ = false, aside_ = false, active_ = false;
+  bool loaded_ = false, aside_ = false, active_ = false, releasing_ = false;
   double next_ = 0, nextScan_ = 0;
   const char* why_ = "not started";
 };

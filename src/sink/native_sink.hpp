@@ -111,9 +111,16 @@ class NativeSink final : public PcmSink, public MetadataSink {
 
   // Where the bootstrap and the block go, from the end of the eboot's bss (sigscan export
   // image.bss_end): 0x800 into the free tail after it (2026-12-09: 0xE7C5D00), and the third
-  // 256 KB slot after the image (0xE880000; VI-Patch's block takes the first).
+  // 256 KB slot after the image (0xE880000; VI-Patch's block takes the first), or, if something
+  // else holds that one, one of the next kBlockChoices - 1 slots.
   static uint64_t gapFor(uint64_t bssEnd) { return ((bssEnd + 0xFF) & ~0xFFull) + 0x800; }
   static uint64_t blockFor(uint64_t bssEnd) { return ((((bssEnd + 0x3FFF) & ~0x3FFFull) + 0x3FFFF) & ~0x3FFFFull) + 0x80000; }
+  static constexpr int kBlockChoices = 4;
+  static uint64_t blockFor(uint64_t bssEnd, int i) { return blockFor(bssEnd) + uint64_t(i) * kBlockSize; }
+  // Our mark in the block (+ the block's own address): a later run tells our block from
+  // someone else's mapping at the same place.
+  static constexpr uint64_t kOffTag = 0x3F000;
+  static constexpr char kTag[8] = {'S', 'R', 'B', 'L', 'O', 'C', 'K', '1'};
 
  private:
   struct Addrs {  // module-relative values from the signature table
@@ -129,6 +136,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   bool wheelOnOurs();
   bool resolve();
   bool install(double now);
+  bool isOurBlock(uint64_t b);  // our tag, or (a block from before the tag) our mixer state
   bool writeFrames(const int16_t* f, uint32_t n);
   int targetSoundId();
   void sleepS(double s);

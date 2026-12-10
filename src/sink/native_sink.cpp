@@ -123,6 +123,15 @@ int NativeSink::targetSoundId() {
   return -1;
 }
 
+bool NativeSink::isOurBlock(uint64_t b) {
+  uint64_t tag[2] = {};
+  if (mem_.read(b + kOffTag, tag, sizeof tag) && !std::memcmp(tag, kTag, 8) && tag[1] == b) return true;
+  uint64_t mixer = 0, engine = 0;  // a block from before the tag: our mixer's state names the game's mixer
+  return mem_.read(b + kOffState + offsetof(MixerState, mixer), &mixer, 8) &&
+         mem_.read(b + kOffState + offsetof(MixerState, engine), &engine, 8) && mixer == kModuleBase + a_.mixer &&
+         engine == kModuleBase + a_.engine;
+}
+
 bool NativeSink::install(double now) {
   if (!resolve()) return false;
   auto why = [&](const char* r) {  // each reason once, until it changes
@@ -132,14 +141,16 @@ bool NativeSink::install(double now) {
   };
   const int target = targetSoundId();
   if (target < 0) return why("radio not loaded (our station isn't in the list yet)");
-  const uint64_t slotVa = kModuleBase + a_.vt, block = kModuleBase + blockFor(a_.bssEnd);
+  const uint64_t slotVa = kModuleBase + a_.vt;
+  std::vector<uint64_t> blocks;
+  for (int i = 0; i < kBlockChoices; ++i) blocks.push_back(kModuleBase + blockFor(a_.bssEnd, i));
   uint64_t old = 0;
   if (!mem_.read(slotVa, &old, 8) || !old) return why("wave player slot 0 unreadable");
   // Our mixer from an earlier run still installed (the payload died before uninstalling): take
   // it out of the chain first, so its block is never rewritten while the game runs it.
-  if (old == block) {
+  if (std::find(blocks.begin(), blocks.end(), old) != blocks.end() && isOurBlock(old)) {
     uint64_t prev = 0;
-    if (!mem_.read(block + kOffState + offsetof(MixerState, old), &prev, 8) || !prev)
+    if (!mem_.read(old + kOffState + offsetof(MixerState, old), &prev, 8) || !prev)
       return why("slot 0 holds our block but its chain pointer is unreadable");
     logf("native: an earlier mixer is still installed: unhooking it (chained to %#llx)", (unsigned long long)prev);
     mem_.write(slotVa, &prev, 8);
@@ -157,16 +168,23 @@ bool NativeSink::install(double now) {
   BlockSpec spec;
   spec.slot = slotVa;
   spec.gap = kModuleBase + gapFor(a_.bssEnd);
-  spec.block = block;
+  spec.blocks = blocks;
+  spec.ours = [this](uint64_t b) { return isOurBlock(b); };
   spec.size = kBlockSize;
   spec.gotMprotect = kModuleBase + a_.gotMprot;
   spec.gotError = kModuleBase + a_.gotErr;
-  if (!mapper_.map(spec)) {
+  const uint64_t block = mapper_.map(spec);
+  if (!block) {
     logf("native: no block in the game: %s%s", mapper_.why(), mapper_.retryable() ? " (retrying)" : "");
     nextTry_ = now + (mapper_.retryable() ? 10 : 300);
     return false;
   }
   if (mapper_.reused()) logf("native: reusing our block at %#llx", (unsigned long long)block);
+  {  // our mark (also on a block from before the tag)
+    uint64_t tag[2] = {0, block};
+    std::memcpy(tag, kTag, 8);
+    mem_.write(block + kOffTag, tag, sizeof tag);
+  }
 
   // A reused block that something still calls: another mod's hook (started after an earlier run
   // of ours) took our mixer as its "original". Installing in front of it would make
@@ -318,7 +336,12 @@ void NativeSink::stepTakeover(double now) {
       if (wr_) wr_->request();  // the open wheel keeps its label until told to rebuild it
     }
   }
+  const StationTakeover::Status was = tkStatus_;
   tkStatus_ = tk_->step(now);
+  if (tkStatus_ == StationTakeover::Status::SteppedAside && was != tkStatus_ && icon_) {
+    icon_->restore();  // another mod took the station: its own icon back too (one 64 KB write)
+    icon_.reset();
+  }
   if (tk_->why() != tkWhy_ && tk_->why()) logf("native: station takeover: %s", tk_->why());
   tkWhy_ = tk_->why();
 }

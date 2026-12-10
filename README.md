@@ -1,6 +1,6 @@
 # PS5 Spotify Radio
 
-Spotify inside GTA VI's radio on a jailbroken PS5. Tune to the station on the radio wheel and you hear your own Spotify, in the car, through the game's own radio mixer (3D, ducking, pause). The wheel shows the song, the artist and the album art. L2/R2 skip, and you control it from the Spotify app on your phone like any Connect speaker. Your own music folders are extra inputs on the same station.
+Spotify inside GTA VI's radio on a PS5 running homebrew. Tune to the station on the radio wheel and you hear your own Spotify, in the car, through the game's own radio mixer (3D, ducking, pause). The wheel shows the song, the artist and the album art. L2/R2 skip, and you control it from the Spotify app on your phone like any Connect speaker. Your own music folders are extra inputs on the same station.
 
 Everything runs on the console: no PC, and no other game mod needed.
 

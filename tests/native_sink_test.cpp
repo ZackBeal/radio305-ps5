@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -76,7 +77,7 @@ class FakeGame final : public GameMemory {
   void runBootstrap() {
     const uint64_t fn = get<uint64_t>(GAP + kBootMmap), blk = get<uint64_t>(GAP + kBootBlk);
     if (get<uint32_t>(GAP + kBootFlag) != 0 || fn != MMAP) return;
-    if (k_.prot.count(blk)) {  // MAP_EXCL: something is there already
+    if (k_.prot.count(blk) || refuseMap.count(blk)) {  // MAP_EXCL: something is there already
       put<uint64_t>(GAP + kBootResult, ~0ull);
       put<uint32_t>(GAP + kBootErr, 12);
     } else {
@@ -93,6 +94,7 @@ class FakeGame final : public GameMemory {
   int pid_ = 100;
   int writes = 0, bootRuns = 0;
   bool audioRuns = true;
+  std::set<uint64_t> refuseMap;  // taken between our look and the game's mmap (a race)
   std::map<uint64_t, uint8_t> mem_;
 };
 
@@ -140,6 +142,7 @@ int main() {
   // the placement rule reproduces the live-tested addresses
   CHECK(NativeSink::gapFor(BSS_END) == 0xE7C5D00);
   CHECK(NativeSink::blockFor(BSS_END) == 0xE880000);
+  CHECK(NativeSink::blockFor(BSS_END, 1) == 0xE8C0000 && NativeSink::blockFor(BSS_END, 3) == 0xE940000);
 
   FakeKernel k;
   FakeGame g(k);
@@ -315,6 +318,87 @@ int main() {
     s13.uninstall();
     CHECK(g13.get<uint64_t>(B + VT) == B + GEN);
   }
+  // Something else is mapped at our address: never touched; the next slot instead, and a later
+  // run finds our block there (by its tag), not the other mapping.
+  {
+    const uint64_t BLK1 = B + NativeSink::blockFor(BSS_END, 1);
+    FakeKernel k14;
+    FakeGame g14(k14);
+    setupGame(g14, k14);
+    k14.prot[BLK] = 3;
+    g14.put<uint64_t>(BLK + 0x1000, 0x1234);  // someone else's data
+    NativeSink s14(g14, k14, sigs());
+    fakeTime(s14);
+    PcmPipeline p14(48000, {48000, 2});
+    CHECK(s14.prepare(p14));
+    s14.step(1300);
+    CHECK(s14.installed() && g14.get<uint64_t>(B + VT) == BLK1 && g14.bootRuns == 1);
+    CHECK(k14.prot[BLK] == 3 && g14.get<uint64_t>(BLK + 0x1000) == 0x1234 && g14.get<uint64_t>(BLK) == 0);
+    CHECK(k14.prot[BLK1] == 7 && g14.get<uint64_t>(BLK1 + NativeSink::kOffTag + 8) == BLK1);
+    s14.uninstall();
+    NativeSink s15(g14, k14, sigs());
+    fakeTime(s15);
+    PcmPipeline p15(48000, {48000, 2});
+    CHECK(s15.prepare(p15));
+    s15.step(1400);
+    CHECK(s15.installed() && g14.bootRuns == 1 && g14.get<uint64_t>(B + VT) == BLK1);
+    // a run that died with its mixer in the slot, at the fallback: unhooked, then reused
+    NativeSink s16(g14, k14, sigs());
+    fakeTime(s16);
+    PcmPipeline p16(48000, {48000, 2});
+    CHECK(s16.prepare(p16));
+    s16.step(1500);
+    CHECK(s16.installed() && g14.get<uint64_t>(BLK1 + 0x1000) == B + GEN && g14.get<uint64_t>(B + VT) == BLK1);
+    s16.uninstall();
+    CHECK(g14.get<uint64_t>(BLK + 0x1000) == 0x1234);
+  }
+  // A block from before the tag (our mixer state, no tag): still ours, reused and tagged.
+  {
+    FakeKernel k17;
+    FakeGame g17(k17);
+    setupGame(g17, k17);
+    k17.prot[BLK] = 7;
+    g17.put<uint64_t>(BLK + 0x1000 + 0x08, B + 0xDD42B98);  // MixerState.mixer
+    g17.put<uint64_t>(BLK + 0x1000 + 0x10, B + ENGINE);     // MixerState.engine
+    NativeSink s17(g17, k17, sigs());
+    fakeTime(s17);
+    PcmPipeline p17(48000, {48000, 2});
+    CHECK(s17.prepare(p17));
+    s17.step(1600);
+    CHECK(s17.installed() && g17.bootRuns == 0 && g17.get<uint64_t>(B + VT) == BLK &&
+          g17.get<uint64_t>(BLK + NativeSink::kOffTag + 8) == BLK);
+    s17.uninstall();
+  }
+  // The game's mmap refuses an address that looked free (taken in between): the next one.
+  {
+    FakeKernel k18;
+    FakeGame g18(k18);
+    setupGame(g18, k18);
+    g18.refuseMap.insert(BLK);
+    NativeSink s18(g18, k18, sigs());
+    fakeTime(s18);
+    PcmPipeline p18(48000, {48000, 2});
+    CHECK(s18.prepare(p18));
+    s18.step(1700);
+    CHECK(s18.installed() && g18.bootRuns == 2 && g18.get<uint64_t>(B + VT) == B + NativeSink::blockFor(BSS_END, 1));
+    CHECK(g18.get<uint32_t>(GAP) == 0 && k18.prot[GAP] == 3);
+    s18.uninstall();
+  }
+  // Every address taken by something else: no bootstrap, nothing written.
+  {
+    FakeKernel k19;
+    FakeGame g19(k19);
+    setupGame(g19, k19);
+    for (int i = 0; i < NativeSink::kBlockChoices; ++i) k19.prot[B + NativeSink::blockFor(BSS_END, i)] = 3;
+    NativeSink s19(g19, k19, sigs());
+    fakeTime(s19);
+    PcmPipeline p19(48000, {48000, 2});
+    CHECK(s19.prepare(p19));
+    s19.step(1800);
+    CHECK(!s19.installed() && g19.bootRuns == 0 && g19.get<uint64_t>(B + VT) == B + GEN);
+    for (int i = 0; i < NativeSink::kBlockChoices; ++i) CHECK(k19.prot[B + NativeSink::blockFor(BSS_END, i)] == 3);
+  }
+
   // refusals: nothing is left installed or half-written
   {  // the lookup disagrees with the game's imports
     FakeKernel k5;
