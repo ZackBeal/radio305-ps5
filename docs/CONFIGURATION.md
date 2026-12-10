@@ -52,6 +52,7 @@ The authoritative list is [`src/config.hpp`](../src/config.hpp) / [`src/config.c
 | `wheel_hint` | `1` | Show the button line (`[L2] [R2] Skip   Both: Input`) under the song. `0` = off. |
 | `wheel_icon` | `1` | Album art (or the input's picture) on the station's wheel icon. `0`: the station keeps its own icon. |
 | `live_label` | `1` | The open wheel shows a new song at once. `watch`: log only, don't refresh. `0`: off. |
+| `song_line` | `0` | Experimental: `1` puts the song in the game's own song line when the station has a title text. In gaps it still appears in the station name. |
 
 ### Album art and network
 

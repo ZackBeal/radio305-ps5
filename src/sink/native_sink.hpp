@@ -64,6 +64,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // Our station takeover (unlock, name + song text, no game song line, triggers, icon). Set
   // before start().
   void setTakeover(bool on) { takeover_ = on; }
+  void setSongLine(bool on) { songLineOn_ = on; }  // before start()
   void setStationHash(uint32_t h) { hash_ = h; }
   void setChannel(const std::string& name);  // first line of the station's name ("Spotify")
   // MetadataSink: the song shown under the channel name (takeover only).
@@ -148,6 +149,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
   bool resolved_ = false;
   uint32_t hash_ = kStationHash;
   bool takeover_ = false;
+  bool songLineOn_ = false;
+  SongLineAddrs songLineAddrs_;
   std::unique_ptr<StationTakeover> tk_;
   std::atomic<StationTakeover::Status> tkStatus_{StationTakeover::Status::Waiting};
   const char* tkWhy_ = nullptr;

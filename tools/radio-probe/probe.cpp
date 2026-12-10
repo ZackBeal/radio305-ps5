@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -1008,32 +1009,14 @@ void trackInfo(sr::GameMemory& m) {
     const char* name;
     uint64_t& value;
   } offsets[] = {
-      {"radio_mgr", mgrGlobal}, {"radio_mgr.tuned", tunedOffset}, {"audio_engine", a.audioEngine},
-      {"audio_engine.tick", a.tick}, {"track_info.stream_count", a.streamCount}, {"track_info.streams", a.streams},
-      {"track_info.stream_kind", a.kind}, {"track_info.stream_state", a.state},
-      {"track_info.ready_slot", a.readySlot}, {"track_info.ready_flag", a.readyFlag},
-      {"track_info.ready_entries", a.readyEntries}, {"track_info.clock_slot", a.clockSlot},
-      {"track_info.marker_count", a.markerCount}, {"track_info.markers", a.markers},
-      {"track_info.stream_vtable", a.vtable}, {"track_info.clock_fn", a.clockFn},
-      {"track_info.clock_start", a.clockStart}, {"track_info.clock_station", a.clockStation},
-      {"track_info.clock_stride", a.clockStride}, {"track_info.clock_active", a.clockActive},
-      {"track_info.clock_time", a.clockTime}, {"track_info.clock_offset", a.clockOffset},
-      {"track_info.handle_id", a.handleId}, {"track_info.handle_ref", a.handleRef},
-      {"track_info.sound_flags", a.soundFlags}, {"track_info.sound_time", a.soundTime},
-      {"track_info.handle_banks", a.handleBanks}, {"track_info.bank_stride", a.bankStride},
-      {"track_info.bank_keys", a.bankKeys}, {"track_info.bank_other_keys", a.bankOtherKeys},
-      {"track_info.sound_stride", a.soundStride}, {"track_info.bank_sounds", a.bankSounds},
+      {"radio_mgr", mgrGlobal}, {"radio_mgr.tuned", tunedOffset},
       {"text_store.count", text.count}, {"text_store.bitmap", text.bitmap}, {"text_store.pool", text.pool},
       {"text_store.stride", text.stride}, {"text_object_vtable", textVtable},
   };
   for (const auto& field : offsets)
     if (!need(field.name, field.value)) return;
+  if (!sr::loadTrackInfoAddrs(a, kBase, need)) return;
   mgrGlobal += kBase;
-  a.audioEngine += kBase;
-  a.vtable += kBase;
-  a.clockFn += kBase;
-  a.handleBanks += kBase;
-  a.soundStride += kBase;
   text.count += kBase;
   text.bitmap += kBase;
   text.pool += kBase;
@@ -1065,7 +1048,18 @@ void trackInfo(sr::GameMemory& m) {
   constexpr const char* clocks[] = {"none", "station", "sound", "offset"};
   uint32_t lastTitle = 0, lastArtist = 0;
   std::string title, artist;
+  struct MarkerRow {
+    uint64_t stream;
+    sr::TrackMarker marker;
+  };
+  std::deque<MarkerRow> pending;
+  uint64_t lastStream = 0;
+  uint32_t markerStore = sr::SongTextLookup::kUnknownStore;
+  sr::SongTextLookup markerText;
+  int field = 0;
+  bool foundTitle = false;
   for (int second = 0; second < 600 && !quit(); ++second) {
+    const double nextSample = now() + 1;
     uint64_t mgr = 0, tuned = 0;
     if (rd(m, mgrGlobal, mgr) && mgr && rd(m, mgr + tunedOffset, tuned) && tuned) {
       uint16_t sid = 0;
@@ -1089,6 +1083,17 @@ void trackInfo(sr::GameMemory& m) {
           sid, (unsigned long long)tuned, (unsigned long long)info.stream,
           (unsigned long long)info.vtable, statuses[static_cast<unsigned>(info.status)],
           clocks[static_cast<unsigned>(info.clock)], info.millis, info.marker, info.title, info.artist, comparison);
+        if (info.status == Status::NoStream) lastStream = 0;
+        if (info.stream != lastStream && (info.status == Status::Song || info.status == Status::NoSong)) {
+          std::vector<sr::TrackMarker> markers;
+          if (sr::readTrackMarkers(m, a, info.stream, markers, 4096)) {
+            lastStream = info.stream;
+            L("trackinfo: stream %#llx marker table: %zu row(s)", (unsigned long long)lastStream, markers.size());
+            for (const auto& marker : markers) pending.push_back({lastStream, marker});
+          } else {
+            L("trackinfo: stream %#llx marker table unavailable", (unsigned long long)info.stream);
+          }
+        }
         if (info.status == Status::Song && (title.empty() || info.title != lastTitle || info.artist != lastArtist)) {
           if (title.empty() || info.title != lastTitle) title = lookupText(info.title);
           if (info.title == info.artist) artist = title;
@@ -1099,10 +1104,39 @@ void trackInfo(sr::GameMemory& m) {
         }
       }
     } else {
+      lastStream = 0;
       L("trackinfo: no tuned station");
     }
-    sleepS(1);
+    while (!pending.empty() && !quit() && now() < nextSample) {
+      const auto& row = pending.front();
+      if (!field) {
+        markerText.begin(sr::trackMarkerHash(row.marker.id, 's'), markerStore);
+        field = 1;
+      }
+      if (markerText.step(m, text, textVtable)) {
+        uint64_t words[2]{};
+        const bool found = markerText.object() && rd(m, markerText.object(), words) && words[0] == textVtable &&
+                           !cstr(m, words[1], 1).empty();
+        if (field == 1) {
+          foundTitle = found;
+          if (found) markerStore = markerText.store();
+          markerText.begin(sr::trackMarkerHash(row.marker.id, 'a'), markerStore);
+          field = 2;
+        } else {
+          if (found && !foundTitle) markerStore = markerText.store();
+          L("trackinfo: stream %#llx marker start=%u ms id=%d title=%s artist=%s%s",
+            (unsigned long long)row.stream, row.marker.start, row.marker.id,
+            foundTitle ? "yes" : "no", found ? "yes" : "no",
+            row.marker.id == 0 || row.marker.id == 1 ? " (NoSong)" : "");
+          pending.pop_front();
+          field = 0;
+        }
+      }
+      if (field) usleep(10000);
+    }
+    sleepS(nextSample - now());
   }
+  if (!pending.empty()) L("trackinfo: %zu marker row(s) still waiting for text lookup at exit", pending.size());
 }
 
 // ---- the hidden station's stream list (mode "streams", read only) ----

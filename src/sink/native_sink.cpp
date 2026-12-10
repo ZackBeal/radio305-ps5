@@ -38,6 +38,7 @@ static_assert(offsetof(MixerState, quiet) == 0x9C && offsetof(MixerState, wpos) 
                   offsetof(MixerState, jobSeq) == 0x5C && offsetof(MixerState, jobSrc) == 0x60 &&
                   offsetof(MixerState, jobLen) == 0x80 && offsetof(MixerState, jobBusy) == 0x90,
               "MixerState must match mixer.c");
+static_assert(SongLine::kOffState + 0x100 <= StationIcon::kOffState);
 
 double steadyNow() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -77,6 +78,12 @@ bool NativeSink::resolve() {
         logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
         return false;
       }
+    if (songLineOn_ && !loadTrackInfoAddrs(songLineAddrs_.track, kModuleBase, [this](const char* key, uint64_t& value) {
+          if (sigs_.get(key, value)) return true;
+          logf("native: signature value '%s' missing: song_line disabled (refresh gta6-sigs.txt)", key);
+          return false;
+        }))
+      songLineOn_ = false;
     if (iconOn_) {
       const struct {
         const char* n;
@@ -309,7 +316,13 @@ void NativeSink::stepTakeover(double now) {
     t.currentTrack = kModuleBase + a_.currentTrack;
     t.textVtable = kModuleBase + a_.textVtable;
     t.text = {kModuleBase + a_.tCount, kModuleBase + a_.tBitmap, kModuleBase + a_.tPool, kModuleBase + a_.tStride};
-    tk_ = std::make_unique<StationTakeover>(mem_, t, block_, hash_);
+    if (songLineOn_) {
+      songLineAddrs_.mgrGlobal = t.mgrGlobal;
+      songLineAddrs_.tuned = a_.tuned;
+      songLineAddrs_.textVtable = t.textVtable;
+      songLineAddrs_.text = t.text;
+    }
+    tk_ = std::make_unique<StationTakeover>(mem_, t, block_, hash_, songLineOn_ ? &songLineAddrs_ : nullptr);
     tkTextGen_ = 0, tkWhy_ = nullptr;
     wr_.reset();
     icon_.reset();
@@ -339,6 +352,7 @@ void NativeSink::stepTakeover(double now) {
   }
   const StationTakeover::Status was = tkStatus_;
   tkStatus_ = tk_->step(now);
+  if (wr_ && tk_->songLineChanged()) wr_->request();
   if (tkStatus_ == StationTakeover::Status::SteppedAside && was != tkStatus_ && icon_) {
     icon_->restore();  // another mod took the station: its own icon back too (one 64 KB write)
     icon_.reset();

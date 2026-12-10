@@ -25,9 +25,11 @@
 // never touched).
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "no_track.hpp"
+#include "song_line.hpp"
 #include "text_store.hpp"
 
 namespace sr {
@@ -53,7 +55,8 @@ class StationTakeover {
 
   enum class Status { Waiting, Active, SteppedAside };
 
-  StationTakeover(GameMemory& mem, const TakeoverAddrs& a, uint64_t block, uint32_t stationHash);
+  StationTakeover(GameMemory& mem, const TakeoverAddrs& a, uint64_t block, uint32_t stationHash,
+                  const SongLineAddrs* songLine = nullptr);
 
   // What our station shows. Sink thread only (step() writes it to the game). hint: our own line
   // under an empty one, kept as it is (game markup allowed, e.g. ~INPUT_SCRIPT_RT~ glyphs).
@@ -65,6 +68,8 @@ class StationTakeover {
   void undo(double wheelWaitS, const std::function<void(double)>& sleepFor);
   const char* why() const { return why_; }
   uint64_t station() const { return st_; }
+  bool songLineOurs() const { return songLayout_; }
+  bool songLineChanged() const { return songChanged_; }  // since the last step()
 
   // "channel~n~title~n~artist[~n~~n~hint]"; channel, title and artist made safe for the game's
   // text format ('~' starts its markup).
@@ -81,6 +86,8 @@ class StationTakeover {
     uint32_t nText, pad2;
     uint64_t textObj[kMaxTextObjects], textOrig[kMaxTextObjects];
   };
+  static_assert(kOffState + sizeof(Saved) <= SongLine::kOffState);
+  static_assert(kOffText1 + kTextMax <= SongLine::kOffText && SongLine::kOffText + 4 * SongLine::kTextSize <= kOffStub);
 
  private:
   struct Mgr {
@@ -99,6 +106,7 @@ class StationTakeover {
   void pointAll();
   bool writeText();
   bool save();
+  Status stepStation(double now);
   uint64_t buf(int i) const { return block_ + (i ? kOffText1 : kOffText0); }
   const char* wait(const char* r) { return why_ = r; }
 
@@ -112,6 +120,9 @@ class StationTakeover {
   uint64_t st_ = 0;
   int index_ = -1;  // the station's list index last time (the cheap check)
   std::string want_, shown_;
+  std::optional<SongLine> songLine_;
+  std::string fallback_, compact_;
+  bool songLayout_ = false, songChanged_ = false;
   bool loaded_ = false, aside_ = false, active_ = false, releasing_ = false;
   double next_ = 0, nextScan_ = 0;
   const char* why_ = "not started";

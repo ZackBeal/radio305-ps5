@@ -12,6 +12,10 @@
 | [../CHANGELOG.md](../CHANGELOG.md) | What changed |
 | [../THIRD_PARTY.md](../THIRD_PARTY.md) | Licenses of bundled and fetched components |
 
+## Designs
+
+- [design/song-line.md](design/song-line.md): our song in the wheel's own song line (draft, being built).
+
 ## History
 
 Design records kept for their reasoning; they do **not** describe the current code.

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <vector>
 
 #include "game_memory.hpp"
 
@@ -30,8 +32,20 @@ struct TrackInfo {
   uint32_t title = 0, artist = 0;
 };
 
+struct TrackMarker {
+  uint32_t start;
+  int32_t id;
+};
+
+bool loadTrackInfoAddrs(TrackInfoAddrs& a, uint64_t base,
+                        const std::function<bool(const char*, uint64_t&)>& get);
+bool readTrackMarkers(GameMemory& mem, const TrackInfoAddrs& a, uint64_t stream,
+                      std::vector<TrackMarker>& markers, uint32_t limit = 65536);
+uint32_t trackMarkerHash(int32_t marker, char suffix);  // lowercase 's' (song) or 'a' (artist)
+
 // Read-only snapshot of the station's stream and the two radio script natives' results.
 // No game lock is taken: a concurrent station or marker change can invalidate a sample.
-TrackInfo readTrackInfo(GameMemory& mem, const TrackInfoAddrs& a, uint64_t station);
+TrackInfo readTrackInfo(GameMemory& mem, const TrackInfoAddrs& a, uint64_t station,
+                        uint32_t streamLimit = 512, uint32_t markerLimit = 65536);
 
 }  // namespace sr

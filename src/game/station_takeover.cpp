@@ -18,9 +18,14 @@ constexpr unsigned kFieldMax = 80;       // bytes per text field
 std::string clean(const std::string& in) { return wheelField(in, kFieldMax); }
 }  // namespace
 
-StationTakeover::StationTakeover(GameMemory& mem, const TakeoverAddrs& a, uint64_t block, uint32_t hash)
+StationTakeover::StationTakeover(GameMemory& mem, const TakeoverAddrs& a, uint64_t block, uint32_t hash,
+                                 const SongLineAddrs* songLine)
     : m_(mem), a_(a), block_(block), hash_(hash), hook_(mem, a.currentTrack, block + kOffStub) {
   want_ = format("Spotify", "", "");
+  if (songLine) {
+    songLine_.emplace(mem, *songLine, block);
+    compact_ = fallback_ = want_;
+  }
 }
 
 std::string StationTakeover::format(const std::string& channel, const std::string& title, const std::string& artist,
@@ -36,6 +41,12 @@ std::string StationTakeover::format(const std::string& channel, const std::strin
 void StationTakeover::setText(const std::string& channel, const std::string& title, const std::string& artist,
                               const std::string& hint) {
   want_ = format(channel, title, artist, hint);
+  if (songLine_) {
+    fallback_ = want_;
+    compact_ = format(channel, "", "", hint);
+    if (songLayout_) want_ = compact_;
+    songLine_->setText(title, artist);
+  }
 }
 
 bool StationTakeover::save() { return m_.write(block_ + kOffState, &s_, sizeof s_); }
@@ -194,6 +205,26 @@ bool StationTakeover::writeText() {
 }
 
 StationTakeover::Status StationTakeover::step(double now) {
+  const Status status = stepStation(now);
+  if (!songLine_) return status;
+  songChanged_ = false;
+  if (status == Status::Active) songChanged_ = songLine_->step(now, st_, hook_);
+  else if (songLine_->ours()) {
+    hook_.suppress(st_, true);
+    songLine_->restore();
+  }
+  const bool showLine = status == Status::Active && songLine_->ours();
+  if (showLine != songLayout_) {
+    songLayout_ = showLine;
+    want_ = showLine ? compact_ : fallback_;
+    if (status == Status::Active && want_ != shown_ && s_.nText) writeText();
+    songChanged_ = true;
+    logf("takeover: song line %s", showLine ? "active" : "back to name text");
+  }
+  return status;
+}
+
+StationTakeover::Status StationTakeover::stepStation(double now) {
   if (aside_) return Status::SteppedAside;
   if (active_ && want_ != shown_ && s_.nText) writeText();  // new song: no need to wait for the check
   if (!releasing_ && scan_.running() && scan_.step(m_, kScanSlice)) {  // the text lookup, a slice per call
@@ -210,6 +241,8 @@ StationTakeover::Status StationTakeover::step(double now) {
       logf("takeover: found an earlier run's state (unlocked %u, %u text object(s)): continuing from it", s_.unlocked, s_.nText);
     }
     loaded_ = true;
+    if (songLine_) songLine_->restore();
+    else SongLine::recoverWhileDisabled(m_, block_, a_.textVtable);
   }
   Mgr g;
   if (!readMgr(g)) return active_ = false, wait("radio not loaded (station not in the list yet)"), Status::Waiting;
@@ -219,6 +252,7 @@ StationTakeover::Status StationTakeover::step(double now) {
     s_ = Saved{};
     shown_.clear();
     active_ = false;
+    if (songLine_) songLine_->restore();
   }
   index_ = g.index;
   if (!s_.station) {
@@ -278,17 +312,19 @@ int StationTakeover::restoreText() {
 // first): nothing to do. Else (it came mid-session, or an earlier run of ours left state): our
 // text off the station now; no more writes from step(); the unlock undone when the wheel is shut.
 bool StationTakeover::release(const Mgr& g) {
+  const bool songRestored = !songLine_ || songLine_->restore();
   if (!releasing_) {
     releasing_ = true, active_ = false;
     if (!s_.nText && !s_.unlocked) {
       logf("takeover: another mod hooks the game's now-playing function (VI-Patch?): standing aside, nothing written");
-      return true;
+      return songRestored;
     }
     const int back = restoreText();
     logf("takeover: another mod hooked the game's now-playing function (VI-Patch?) while the station was ours: "
          "standing aside; name text back on %d of %u object(s), the hook is theirs now",
          back, s_.nText);
   }
+  if (!songRestored) return false;
   if (s_.unlocked) {
     if (wheelOpen(g.ptr)) return false;  // (the next step() looks again)
     undoUnlock(g);  // (leaves the list alone if it changed since)
@@ -301,6 +337,11 @@ bool StationTakeover::release(const Mgr& g) {
 
 void StationTakeover::undo(double wheelWaitS, const std::function<void(double)>& sleepFor) {
   if (aside_ || !loaded_) return;
+  if (songLine_) {
+    hook_.suppress(st_, true);
+    if (!songLine_->restore()) logf("takeover: song line restore incomplete; recovery state kept");
+    songLayout_ = false;
+  }
   const int back = restoreText();
   std::string why;
   const char* hook = "was not on";

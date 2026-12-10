@@ -15,9 +15,9 @@ bool read(GameMemory& mem, uint64_t addr, T& value) {
 }
 
 // 0x1B482B0: last music stream whose state passes the ready checks.
-bool selectStream(GameMemory& mem, const TrackInfoAddrs& a, uint64_t station, uint64_t& stream) {
+bool selectStream(GameMemory& mem, const TrackInfoAddrs& a, uint64_t station, uint32_t limit, uint64_t& stream) {
   uint32_t count = 0;
-  if (!read(mem, station + a.streamCount, count) || count > 512) return false;
+  if (!read(mem, station + a.streamCount, count) || count > limit) return false;
   if (!count) return true;
   uint64_t array = 0;
   if (!read(mem, station + a.streams, array) || !array) return false;
@@ -130,7 +130,9 @@ bool streamTime(GameMemory& mem, const TrackInfoAddrs& a, TrackInfo& result, dou
   return true;
 }
 
-uint32_t markerHash(int32_t marker, char suffix) {
+}  // namespace
+
+uint32_t trackMarkerHash(int32_t marker, char suffix) {
   // 0x6AD400B/0x6AD4064: case-folded Jenkins one-at-a-time (ASCII decimal and suffix).
   std::string key = std::to_string(marker);
   key += suffix;
@@ -145,11 +147,55 @@ uint32_t markerHash(int32_t marker, char suffix) {
   return hash + (hash << 15);
 }
 
-}  // namespace
+bool loadTrackInfoAddrs(TrackInfoAddrs& a, uint64_t base,
+                        const std::function<bool(const char*, uint64_t&)>& get) {
+  const struct {
+    const char* name;
+    uint64_t& value;
+  } fields[] = {
+      {"audio_engine", a.audioEngine}, {"audio_engine.tick", a.tick},
+      {"track_info.stream_count", a.streamCount}, {"track_info.streams", a.streams},
+      {"track_info.stream_kind", a.kind}, {"track_info.stream_state", a.state},
+      {"track_info.ready_slot", a.readySlot}, {"track_info.ready_flag", a.readyFlag},
+      {"track_info.ready_entries", a.readyEntries}, {"track_info.clock_slot", a.clockSlot},
+      {"track_info.marker_count", a.markerCount}, {"track_info.markers", a.markers},
+      {"track_info.stream_vtable", a.vtable}, {"track_info.clock_fn", a.clockFn},
+      {"track_info.clock_start", a.clockStart}, {"track_info.clock_station", a.clockStation},
+      {"track_info.clock_stride", a.clockStride}, {"track_info.clock_active", a.clockActive},
+      {"track_info.clock_time", a.clockTime}, {"track_info.clock_offset", a.clockOffset},
+      {"track_info.handle_id", a.handleId}, {"track_info.handle_ref", a.handleRef},
+      {"track_info.sound_flags", a.soundFlags}, {"track_info.sound_time", a.soundTime},
+      {"track_info.handle_banks", a.handleBanks}, {"track_info.bank_stride", a.bankStride},
+      {"track_info.bank_keys", a.bankKeys}, {"track_info.bank_other_keys", a.bankOtherKeys},
+      {"track_info.sound_stride", a.soundStride}, {"track_info.bank_sounds", a.bankSounds},
+  };
+  for (const auto& field : fields)
+    if (!get(field.name, field.value)) return false;
+  a.audioEngine += base;
+  a.vtable += base;
+  a.clockFn += base;
+  a.handleBanks += base;
+  a.soundStride += base;
+  return true;
+}
 
-TrackInfo readTrackInfo(GameMemory& mem, const TrackInfoAddrs& a, uint64_t station) {
+bool readTrackMarkers(GameMemory& mem, const TrackInfoAddrs& a, uint64_t stream,
+                      std::vector<TrackMarker>& markers, uint32_t limit) {
+  static_assert(sizeof(TrackMarker) == 8);
+  markers.clear();
+  uint32_t count = 0;
+  if (!stream || !read(mem, stream + a.markerCount, count) || count > limit) return false;
+  if (!count) return true;
+  uint64_t array = 0;
+  if (!read(mem, stream + a.markers, array) || !array) return false;
+  markers.resize(count);
+  return mem.read(array, markers.data(), markers.size() * sizeof markers[0]);
+}
+
+TrackInfo readTrackInfo(GameMemory& mem, const TrackInfoAddrs& a, uint64_t station,
+                        uint32_t streamLimit, uint32_t markerLimit) {
   TrackInfo result;
-  if (!station || !selectStream(mem, a, station, result.stream)) return result;
+  if (!station || !selectStream(mem, a, station, streamLimit, result.stream)) return result;
   if (!result.stream) {
     result.status = TrackInfo::Status::NoStream;
     return result;
@@ -174,30 +220,18 @@ TrackInfo readTrackInfo(GameMemory& mem, const TrackInfoAddrs& a, uint64_t stati
   result.millis = static_cast<uint32_t>(millis);
 
   // 0x6AD3E54–0x6AD3EA6: choose the last marker whose start is <= playback time.
-  struct Marker {
-    uint32_t start;
-    int32_t id;
-  };
-  static_assert(sizeof(Marker) == 8);
-  uint32_t count = 0;
-  if (!read(mem, result.stream + a.markerCount, count) || count > 65536) return result;
-  if (count) {
-    uint64_t array = 0;
-    if (!read(mem, result.stream + a.markers, array) || !array) return result;
-    // Read the ordered table in full so duplicate start times preserve the game's last-entry rule.
-    std::vector<Marker> markers(count);
-    if (!mem.read(array, markers.data(), markers.size() * sizeof markers[0])) return result;
-    for (const Marker& marker : markers) {
-      if (marker.start > result.millis) break;
-      result.marker = marker.id;
-    }
+  std::vector<TrackMarker> markers;
+  if (!readTrackMarkers(mem, a, result.stream, markers, markerLimit)) return result;
+  for (const auto& marker : markers) {
+    if (marker.start > result.millis) break;
+    result.marker = marker.id;
   }
   if (!result.marker || result.marker == 1) {
     result.status = TrackInfo::Status::NoSong;
     return result;
   }
-  result.title = markerHash(result.marker, 's');
-  result.artist = markerHash(result.marker, 'a');
+  result.title = trackMarkerHash(result.marker, 's');
+  result.artist = trackMarkerHash(result.marker, 'a');
   result.status = TrackInfo::Status::Song;
   return result;
 }

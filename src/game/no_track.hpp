@@ -42,6 +42,8 @@ class NoTrackHook {
   // Replaces the table of an installed stub (stations first, then the count).
   bool setStations(const std::vector<uint64_t>& stations);
   bool remove(std::string* why = nullptr);
+  // Toggle an installed single-station table without rewriting either the stub or its entry.
+  bool suppress(uint64_t station, bool on);
   bool stats(Stats& s);
 
  private:

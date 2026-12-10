@@ -46,6 +46,8 @@ add_executable(spotify-radio
   src/game/sig_values.cpp
   src/game/no_track.cpp
   src/game/text_store.cpp
+  src/game/track_info.cpp
+  src/game/song_line.cpp
   src/game/station_takeover.cpp
   src/game/wheel_refresh.cpp
   src/game/station_icon.cpp
@@ -97,6 +99,7 @@ add_test(NAME pipeline COMMAND pipeline_test)
 
 add_executable(native_sink_test tests/native_sink_test.cpp src/sink/native_sink.cpp src/game/sig_values.cpp src/game/block_mapper.cpp
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
+  src/game/track_info.cpp src/game/song_line.cpp
   src/game/station_icon.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
   src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
 target_include_directories(native_sink_test PRIVATE src)
@@ -108,9 +111,14 @@ target_include_directories(no_track_test PRIVATE src)
 add_test(NAME no_track COMMAND no_track_test)
 
 add_executable(station_takeover_test tests/station_takeover_test.cpp src/game/station_takeover.cpp src/game/no_track.cpp
-  src/game/text_store.cpp src/platform/platform.cpp)
+  src/game/text_store.cpp src/game/track_info.cpp src/game/song_line.cpp src/platform/platform.cpp)
 target_include_directories(station_takeover_test PRIVATE src)
 add_test(NAME station_takeover COMMAND station_takeover_test)
+
+add_executable(song_line_test tests/song_line_test.cpp src/game/song_line.cpp src/game/track_info.cpp
+  src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/platform/platform.cpp)
+target_include_directories(song_line_test PRIVATE src)
+add_test(NAME song_line COMMAND song_line_test)
 
 add_executable(wheel_refresh_test tests/wheel_refresh_test.cpp src/game/wheel_refresh.cpp src/platform/platform.cpp)
 target_include_directories(wheel_refresh_test PRIVATE src)

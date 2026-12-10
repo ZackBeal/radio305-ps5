@@ -155,6 +155,7 @@ int main(int argc, char** argv) {
     native->setVolume(cfg.volume);
     native->setBoostDb(cfg.boostDb);
     native->setTakeover(true);
+    native->setSongLine(cfg.songLine);
     native->setStationHash(cfg.radioStation);
     native->setHint(cfg.wheelHint);
     native->setIcon(cfg.wheelIcon);

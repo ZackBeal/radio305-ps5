@@ -92,6 +92,23 @@ bool NoTrackHook::remove(std::string* why) {
   return true;
 }
 
+bool NoTrackHook::suppress(uint64_t station, bool on) {
+  uint64_t first = 0;
+  uint32_t count = 0;
+  if (!station || entry() != Entry::Ours || !stubIsOurs() ||
+      !m_.read(stub_ + kNoTrackStations, &first, 8) || first != station ||
+      !m_.read(stub_ + kNoTrackCount, &count, 4) || count > 1)
+    return false;
+  const uint32_t want = on ? 1 : 0;
+  if (count == want) return true;
+  uint32_t back = 0;
+  return entry() == Entry::Ours &&
+         m_.read(stub_ + kNoTrackStations, &first, 8) && first == station &&
+         m_.read(stub_ + kNoTrackCount, &back, 4) && back == count &&
+         m_.write(stub_ + kNoTrackCount, &want, 4) &&
+         m_.read(stub_ + kNoTrackCount, &back, 4) && back == want;
+}
+
 bool NoTrackHook::stats(Stats& s) {
   return m_.read(stub_ + kNoTrackCalls, &s.calls, 8) && m_.read(stub_ + kNoTrackNulls, &s.nulls, 8) &&
          m_.read(stub_ + kNoTrackCount, &s.count, 4);
