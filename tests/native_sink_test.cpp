@@ -150,7 +150,8 @@ int main() {
   // the placement rule reproduces the live-tested addresses
   CHECK(NativeSink::gapFor(BSS_END) == 0xE7C5D00);
   CHECK(NativeSink::gapFor(BSS_END, 0) == 0xE7C5D00 && NativeSink::gapFor(BSS_END, 1) == 0xE7C5B00 &&
-        NativeSink::gapFor(BSS_END, 2) == 0xE7C5F00 && NativeSink::gapFor(BSS_END, 3) == 0xE7C5800);
+        NativeSink::gapFor(BSS_END, 2) == 0xE7C5F00 && NativeSink::gapFor(BSS_END, 3) == 0xE7C5800 &&
+        NativeSink::gapFor(BSS_END, 4) == 0xE7C7000 && NativeSink::gapFor(BSS_END, 5) == 0xE7C7200);
   CHECK(NativeSink::blockFor(BSS_END) == 0xE880000);
   CHECK(NativeSink::blockFor(BSS_END, 1) == 0xE8C0000 && NativeSink::blockFor(BSS_END, 3) == 0xE940000);
 

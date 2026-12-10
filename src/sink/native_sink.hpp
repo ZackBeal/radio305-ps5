@@ -114,11 +114,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // 256 KB slot after the image (0xE880000; VI-Patch's block takes the first), or, if something
   // else holds that one, one of the next kBlockChoices - 1 slots.
   static uint64_t gapFor(uint64_t bssEnd) { return ((bssEnd + 0xFF) & ~0xFFull) + 0x800; }
-  // ...and fallbacks in the same page if another mod uses that one (statically unreferenced, not
-  // in the patch set, all zero live 2026-12-10; docs/gta6-radio-re.md task C).
-  static constexpr int kGapChoices = 4;
+  // ...and fallbacks in the same page if something uses that one (all statically unreferenced and
+  // not in the patch set; docs/gta6-radio-re.md task C). The first four were zero in normal
+  // sessions; with the frame-gen patch profile 0xE7C5400..0xE7C6000 held live objects (2026-12-10),
+  // so two more sit in the upper part, 0x500 below ps5-fg-ng's launch data at 0xE7C7800.
+  static constexpr int kGapChoices = 6;
   static uint64_t gapFor(uint64_t bssEnd, int i) {
-    static constexpr uint64_t kOff[kGapChoices] = {0x800, 0x600, 0xA00, 0x300};
+    static constexpr uint64_t kOff[kGapChoices] = {0x800, 0x600, 0xA00, 0x300, 0x1B00, 0x1D00};
     return ((bssEnd + 0xFF) & ~0xFFull) + kOff[i];
   }
   static uint64_t blockFor(uint64_t bssEnd) { return ((((bssEnd + 0x3FFF) & ~0x3FFFull) + 0x3FFFF) & ~0x3FFFFull) + 0x80000; }
