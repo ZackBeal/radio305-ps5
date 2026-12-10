@@ -22,6 +22,10 @@ class Leveler {
   void setBoostDb(float db) { gain_ = std::pow(10.0f, std::clamp(db, -24.0f, 18.0f) / 20.0f); }
   float boost() const { return gain_; }
   float limiterGain() const { return lim_; }
+  // Lowest limiter gain and highest input peak (0..32768) since the last call; resets both.
+  // Same thread as process().
+  float takeMinLimiter() { const float m = minLim_; minLim_ = 1.0f; return m; }
+  int takePeak() { const int p = peakIn_; peakIn_ = 0; return p; }
 
   void process(int16_t* s, size_t frames) {
     const float gain = gain_;
@@ -34,6 +38,7 @@ class Leveler {
       int16_t* b = s + off * 2;
       int peak = 0;
       for (size_t i = 0; i < n * 2; ++i) peak = std::max(peak, std::abs(int(b[i])));
+      peakIn_ = std::max(peakIn_, peak);
       const float g0 = prev_;
       float target = lim_;
       if (float(peak) * gain * target > kCeiling) target = kCeiling / (float(peak) * gain);
@@ -48,6 +53,7 @@ class Leveler {
         }
       }
       prev_ = g1;
+      minLim_ = std::min(minLim_, target);
       lim_ = target + (1.0f - target) * 0.01f;  // ~1 s release at 48 kHz / 256
     }
   }
@@ -56,6 +62,8 @@ class Leveler {
   std::atomic<float> gain_{1.0f};
   float lim_ = 1.0f;   // limiter gain, <= 1
   float prev_ = 1.0f;  // total gain applied at the end of the last block
+  float minLim_ = 1.0f;
+  int peakIn_ = 0;
 };
 
 }  // namespace sr

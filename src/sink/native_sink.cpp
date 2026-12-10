@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 
@@ -18,9 +19,12 @@ struct MixerState {
   uint32_t poolOff, tickOff, target, wpos, rpos, lastTick;
   float gain;
   uint32_t calls, hits, ticks, under, enabled;
+  uint64_t owner;  // at +0x48 (natural alignment, as in mixer.c)
+  uint32_t ownerTick, silenced, switches;
 };
 static_assert(offsetof(MixerState, wpos) == 0x24 && offsetof(MixerState, rpos) == 0x28 &&
-                  offsetof(MixerState, gain) == 0x30 && offsetof(MixerState, enabled) == 0x44,
+                  offsetof(MixerState, gain) == 0x30 && offsetof(MixerState, enabled) == 0x44 &&
+                  offsetof(MixerState, owner) == 0x48 && offsetof(MixerState, switches) == 0x58,
               "MixerState must match mixer.c");
 
 double steadyNow() {
@@ -307,6 +311,27 @@ void NativeSink::pollInput(double now) {
   inputCv_.notify_one();
 }
 
+// Loudness of what goes to the game, in 100 ms slices (RMS, dBFS): the quietest and loudest
+// slice per stats window, and every sudden jump (> 8 dB over the last ~3 s average, above
+// -40 dBFS) with its time, so a level spike someone hears can be told apart from the game's own
+// mixing (which happens after us).
+void NativeSink::meter(const int16_t* s, size_t frames, double now) {
+  for (size_t i = 0; i < frames; ++i) {
+    const double l = s[2 * i], r = s[2 * i + 1];
+    lvSum_ += l * l + r * r;
+    if (++lvN_ < 4800) continue;
+    const double db = 10.0 * std::log10(lvSum_ / (2.0 * lvN_) / (32768.0 * 32768.0) + 1e-12);
+    lvSum_ = 0, lvN_ = 0;
+    lvMin_ = std::min(lvMin_, db), lvMax_ = std::max(lvMax_, db);
+    if (db < -50) lvNextLog_ = std::max(lvNextLog_, now + 3);  // silence (a skip, a song's start): not a spike
+    if (lvAvg_ > -200 && db > -40 && db > lvAvg_ + 8 && now >= lvNextLog_) {
+      logf("native: LEVEL JUMP +%.1f dB (%.1f dBFS after ~%.1f dBFS)", db - lvAvg_, db, lvAvg_);
+      ++lvJumps_, lvNextLog_ = now + 1;
+    }
+    lvAvg_ = lvAvg_ < -200 ? db : lvAvg_ + (db - lvAvg_) * 0.033;  // ~3 s (30 slices)
+  }
+}
+
 void NativeSink::uninstall() {
   if (!block_) return;
   if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
@@ -390,6 +415,27 @@ void NativeSink::step(double now) {
     lastCalls_ = calls, lastTick_ = tick;
   }
   if (takeover_) stepTakeover(now), pollInput(now);
+  if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
+    nextStats_ = now + 5;
+    MixerState ms{};
+    if (mem_.read(block_ + kOffState, &ms, sizeof ms)) {
+      const uint32_t dt = ms.ticks - statTicks_, dh = ms.hits - statHits_, du = ms.under - statUnder_;
+      const uint32_t dsil = ms.silenced - statSil_, dsw = ms.switches - statSw_;
+      if (statTicks_ && (dsil || dsw))
+        logf("native: a second player of our station: %u call(s) given silence, %u owner change(s)", dsil, dsw);
+      statSil_ = ms.silenced, statSw_ = ms.switches;
+      const float lim = leveler_.takeMinLimiter();
+      const int peak = leveler_.takePeak();
+      // logged when something is off (a second player, underruns, a jump, hard limiting), else once a minute
+      const bool odd = dt && (dh != dt || du || lvJumps_ || lim < 0.7f);
+      if (statTicks_ && (dt || du) && (odd || now >= nextSummary_)) nextSummary_ = now + 60, logf("native: 5 s: %u ticks, %.2f players/tick, %u underrun(s), input peak %.1f dBFS, limiter down to %.1f dB, "
+             "output %.0f..%.0f dBFS (100 ms RMS), %u jump(s)",
+             dt, dt ? double(dh) / double(dt) : 0.0, du, peak ? 20.0 * std::log10(double(peak) / 32768.0) : -99.0,
+             20.0 * std::log10(double(lim)), lvMin_ < 900 ? lvMin_ : -99.0, lvMax_ > -900 ? lvMax_ : -99.0, lvJumps_);
+      lvMin_ = 999, lvMax_ = -999, lvJumps_ = 0;
+      statTicks_ = ms.ticks, statHits_ = ms.hits, statUnder_ = ms.under;
+    }
+  }
   if (gainDirty_.exchange(false)) {
     const float g = float(volume_.load()) / 100.0f / 32768.0f;
     mem_.write(block_ + kOffState + offsetof(MixerState, gain), &g, 4);
@@ -428,7 +474,7 @@ void NativeSink::step(double now) {
   }
   if (queued < kHighWater) {
     const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
-    if (got) leveler_.process(scratch_.data(), got);
+    if (got) leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
     if (got && !writeFrames(scratch_.data(), uint32_t(got))) {
       logf("native: ring write failed");
       block_ = 0;

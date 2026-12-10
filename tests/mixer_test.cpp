@@ -1,0 +1,123 @@
+// The in-game mixer image (src/game/mixer/mixer_bin.h), executed for real on the host: loaded
+// into an RWX block laid out like ours in the game (code +0, state +0x1000, float block +0x2000,
+// ring +0x4000), called as a wave player's GenerateFrame with fake players, mixer tick and
+// buffer pool. Checks: our frames land in the owner's buffers, the ring advances once per tick,
+// a second player of the station gets silence (the idle-camera spike), other stations are left
+// alone, the owner hands over when it stops, underruns give silence, disabled = pass-through.
+#include <sys/mman.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "game/mixer/mixer_bin.h"
+
+static int g_fail = 0;
+#define CHECK(c) \
+  do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
+
+namespace {
+struct St {  // = mixer.c
+  uint64_t old, mixer, engine;
+  uint32_t poolOff, tickOff, target, wpos, rpos, lastTick;
+  float gain;
+  uint32_t calls, hits, ticks, under, enabled;
+  uint64_t owner;
+  uint32_t ownerTick, silenced, switches;
+};
+static_assert(offsetof(St, owner) == 0x48 && offsetof(St, switches) == 0x58, "layout");
+
+int g_origCalls = 0;
+uint64_t origGenerate(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+  ++g_origCalls;
+  return 7;
+}
+
+struct Player {  // the fields the mixer reads: buffer ids +0x8, sound id +0x34, channel count +0x78
+  uint8_t b[0x100] = {};
+  Player(uint16_t sound, uint16_t buf0, uint16_t buf1) {
+    std::memcpy(b + 0x8, &buf0, 2), std::memcpy(b + 0xA, &buf1, 2);
+    std::memcpy(b + 0x34, &sound, 2);
+    const uint16_t n = 2;
+    std::memcpy(b + 0x78, &n, 2);
+  }
+};
+}  // namespace
+
+int main() {
+  const size_t kSize = 0x14000;
+  void* mem = mmap(nullptr, kSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mem == MAP_FAILED) return std::printf("SKIP: no RWX block on this host\n"), 0;
+  auto* B = static_cast<uint8_t*>(mem);
+  std::memcpy(B, kMixer, sizeof kMixer);
+  auto* st = reinterpret_cast<St*>(B + 0x1000);
+  auto* ring = reinterpret_cast<int16_t*>(B + 0x4000);
+  using Hook = uint64_t (*)(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+  const Hook hook = reinterpret_cast<Hook>(B);
+
+  // the game's globals: [mixer]+poolOff = buffer pool (0x400 bytes = 256 floats per id), [engine]+tickOff = tick
+  static float pool[16 * 256];
+  static uint8_t mixerObj[0x40], engineObj[0x40];
+  uint64_t mixerG = uint64_t(mixerObj), engineG = uint64_t(engineObj);
+  const uint64_t poolPtr = uint64_t(pool);
+  std::memcpy(mixerObj + 0x28, &poolPtr, 8);
+  uint32_t tick = 100;
+  auto setTick = [&](uint32_t t) { std::memcpy(engineObj + 0x10, &t, 4); };
+  setTick(tick);
+
+  st->old = uint64_t(&origGenerate);
+  st->mixer = uint64_t(&mixerG), st->engine = uint64_t(&engineG);
+  st->poolOff = 0x28, st->tickOff = 0x10, st->target = 52, st->gain = 1.0f / 32768.0f, st->enabled = 1;
+  // ring: frame i = (L i, R -i)
+  for (int i = 0; i < 4096; ++i) ring[2 * i] = int16_t(i), ring[2 * i + 1] = int16_t(-i);
+  st->wpos = 4096;
+
+  Player a(52, 0, 1), b(52, 2, 3), other(34, 4, 5);
+  auto buf = [&](int id, int i) { return pool[id * 256 + i] * 32768.0f; };
+  auto fill = [&](int id, float v) { for (int i = 0; i < 256; ++i) pool[id * 256 + i] = v; };
+
+  // 1. one player: our frames, the ring advances by one block per tick
+  CHECK(hook(a.b, 0, 0, 0, 0, 0) == 7 && g_origCalls == 1);
+  CHECK(buf(0, 5) == 5.0f && buf(1, 5) == -5.0f && st->rpos == 256 && st->owner == uint64_t(a.b));
+  // 2. a second player of the station in the same tick (the idle camera): silence, ring untouched
+  fill(2, 0.5f), fill(3, 0.5f);
+  hook(b.b, 0, 0, 0, 0, 0);
+  CHECK(buf(2, 5) == 0.0f && buf(3, 100) == 0.0f && st->rpos == 256 && st->silenced == 1);
+  // 3. another station: left as the game made it
+  fill(4, 0.25f);
+  hook(other.b, 0, 0, 0, 0, 0);
+  CHECK(pool[4 * 256 + 9] == 0.25f && st->hits == 2);
+  // 4. next tick, both again: only the owner gets the next block
+  setTick(++tick);
+  fill(2, 0.5f);
+  hook(b.b, 0, 0, 0, 0, 0);
+  hook(a.b, 0, 0, 0, 0, 0);
+  CHECK(buf(0, 0) == 256.0f && buf(2, 0) == 0.0f && st->rpos == 512 && st->switches == 1);
+  // 5. the owner stops (3 ticks without it): the other player takes over, the audio continues
+  tick += 3, setTick(tick);
+  hook(b.b, 0, 0, 0, 0, 0);
+  CHECK(st->owner == uint64_t(b.b) && st->switches == 2 && buf(2, 0) == 512.0f && st->rpos == 768);
+  // ...and the old owner, back now, is the second one: silence
+  fill(0, 0.5f);
+  hook(a.b, 0, 0, 0, 0, 0);
+  CHECK(buf(0, 0) == 0.0f && st->owner == uint64_t(b.b));
+  // 6. underrun: silence, nothing consumed
+  setTick(++tick);
+  st->wpos = st->rpos + 100;
+  fill(2, 0.5f);
+  hook(b.b, 0, 0, 0, 0, 0);
+  CHECK(buf(2, 7) == 0.0f && st->under == 1 && st->rpos == 768);
+  // 7. disabled: the game's own output stays
+  st->enabled = 0;
+  setTick(++tick);
+  fill(2, 0.5f);
+  hook(b.b, 0, 0, 0, 0, 0);
+  CHECK(pool[2 * 256 + 7] == 0.5f);
+  // the original ran on every call
+  CHECK(g_origCalls == int(st->calls) && st->calls == 9);
+
+  munmap(mem, kSize);
+  std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
+  return g_fail ? 1 : 0;
+}

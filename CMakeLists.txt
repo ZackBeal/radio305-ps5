@@ -131,6 +131,10 @@ add_executable(station_takeover_test tests/station_takeover_test.cpp src/game/st
 target_include_directories(station_takeover_test PRIVATE src)
 add_test(NAME station_takeover COMMAND station_takeover_test)
 
+add_executable(mixer_test tests/mixer_test.cpp)
+target_include_directories(mixer_test PRIVATE src)
+add_test(NAME mixer COMMAND mixer_test)
+
 add_executable(trigger_gesture_test tests/trigger_gesture_test.cpp)
 target_include_directories(trigger_gesture_test PRIVATE src)
 add_test(NAME trigger_gesture COMMAND trigger_gesture_test)

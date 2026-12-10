@@ -4,7 +4,13 @@
  *
  * Each call: run the slot's previous function (GenerateFrame, or another mod's hook) with all
  * arguments untouched, then, if this player plays our station, replace its channel buffers
- * with this mixer tick's 256 frames. All sources of the station in one tick get the same block.
+ * with this mixer tick's 256 frames.
+ *
+ * One player only: the game sometimes runs a second wave player of the same station (live
+ * 2026-12-09: the idle camera, 1.6 players per tick for ~10 s). Giving both our audio made the
+ * game sum it: a level spike of up to +6 dB. So the player that has been playing ours keeps it
+ * (the owner); any other player of the station gets silence (neither a second copy nor the
+ * station's own music). If the owner isn't called for 3 ticks, the next player takes over.
  * Freestanding: no imports; everything it needs is in the state the probe writes. */
 typedef unsigned long long u64;
 typedef unsigned int u32;
@@ -23,6 +29,10 @@ struct St {
   float gain;        /* +0x30 s16 -> float scale (volume / 32768) */
   u32 calls, hits, ticks, under; /* +0x34 +0x38 +0x3C +0x40 counters */
   u32 enabled;       /* +0x44 0 = pass-through only */
+  u64 owner;         /* +0x48 the wave player that gets our audio (0 = none yet) */
+  u32 ownerTick;     /* +0x50 the last tick the owner was called in */
+  u32 silenced;      /* +0x54 calls of other players of the station, given silence */
+  u32 switches;      /* +0x58 owner changes */
 };
 #define RING 16384u /* frames, power of two */
 
@@ -43,6 +53,26 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 
   const u64 mx = *(const u64*)st.mixer;
   if (!eng || !mx) return r;
   const u32 tick = *(const u32*)(eng + st.tickOff);
+  const u64 pool = *(const u64*)(mx + st.poolOff);
+  if (!pool) return r;
+  const u32 n = *(const u16*)(self + 0x78);
+  /* one player only (see the top) */
+  u64 own = __atomic_load_n(&st.owner, __ATOMIC_ACQUIRE);
+  if (own != a) {
+    const int busy = own && tick - __atomic_load_n(&st.ownerTick, __ATOMIC_ACQUIRE) < 3;
+    if (busy || !__atomic_compare_exchange_n(&st.owner, &own, a, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      st.silenced++;  /* someone else's: silence, never a second copy or the station's own music */
+      for (u32 ch = 0; ch < n && ch < 8; ++ch) {
+        const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
+        if (id == 0xFFFF) continue;
+        volatile float* out = (volatile float*)(pool + ((u64)id << 10));
+        for (u32 i = 0; i < 256; ++i) out[i] = 0.0f;
+      }
+      return r;
+    }
+    st.switches++;
+  }
+  __atomic_store_n(&st.ownerTick, tick, __ATOMIC_RELEASE);
   u32 last = __atomic_load_n(&st.lastTick, __ATOMIC_ACQUIRE);
   if (tick != last && __atomic_compare_exchange_n(&st.lastTick, &last, tick, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     /* first source this tick: the next 256 frames, or silence on underrun */
@@ -62,9 +92,6 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 
       for (u32 i = 0; i < 512; ++i) ((volatile float*)blk)[i] = 0.0f;
     }
   }
-  const u64 pool = *(const u64*)(mx + st.poolOff);
-  if (!pool) return r;
-  const u32 n = *(const u16*)(self + 0x78);
   for (u32 ch = 0; ch < n && ch < 8; ++ch) {
     const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
     if (id == 0xFFFF) continue;

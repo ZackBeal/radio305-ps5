@@ -2,7 +2,7 @@
 # Builds the in-game mixer as a flat image and writes mixer_bin.h (radio-probe embeds it).
 set -euo pipefail
 d=$(cd "$(dirname "$0")" && pwd)
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+t=$(mktemp -d -p "${HOSTBUILD:-$d}"); trap 'rm -rf "$t"' EXIT
 clang --target=x86_64-unknown-none -ffreestanding -fno-builtin -fPIC -fno-stack-protector -fno-exceptions \
   -fno-asynchronous-unwind-tables -fno-vectorize -fno-slp-vectorize -O2 -c "$d/mixer.c" -o "$t/m.o"
 ld.lld -T "$d/mixer.ld" --no-undefined -o "$t/m.elf" "$t/m.o"
