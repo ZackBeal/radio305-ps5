@@ -55,8 +55,9 @@ find_package(Threads REQUIRED)
 target_link_libraries(spotify-radio PRIVATE Threads::Threads)
 
 if(SR_PS5)
-  # Read-only check of the GTA VI signature table against the running game (docs/native-radio-plan.md)
-  add_executable(radio-probe tools/radio-probe/probe.cpp src/game/ps5_game_memory.cpp src/game/no_track.cpp src/art/bc7.cpp src/platform/platform.cpp)
+  # Read-only check of the GTA VI signature table against the running game (docs/history/native-radio-plan.md)
+  add_executable(radio-probe tools/radio-probe/probe.cpp src/game/ps5_game_memory.cpp src/game/no_track.cpp
+    src/game/track_info.cpp src/game/text_store.cpp src/art/bc7.cpp src/platform/platform.cpp)
   target_include_directories(radio-probe PRIVATE src)
   target_compile_definitions(radio-probe PRIVATE SR_PS5=1)
   set_target_properties(radio-probe PROPERTIES SUFFIX ".elf")
@@ -118,6 +119,10 @@ add_test(NAME wheel_refresh COMMAND wheel_refresh_test)
 add_executable(station_icon_test tests/station_icon_test.cpp src/game/station_icon.cpp src/platform/platform.cpp)
 target_include_directories(station_icon_test PRIVATE src)
 add_test(NAME station_icon COMMAND station_icon_test)
+
+add_executable(track_info_test tests/track_info_test.cpp src/game/track_info.cpp)
+target_include_directories(track_info_test PRIVATE src)
+add_test(NAME track_info COMMAND track_info_test)
 
 add_executable(embedded_art_test tests/embedded_art_test.cpp src/source/embedded_art.cpp)
 target_include_directories(embedded_art_test PRIVATE src)

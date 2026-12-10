@@ -38,7 +38,7 @@ struct TakeoverAddrs {  // absolute addresses (module base + signature value) an
   uint64_t mgrGlobal = 0;  // radio_mgr: the global holding the radio manager pointer
   uint32_t count = 0, list = 0, wheel = 0, callbacks = 0, asset = 0;
   uint64_t currentTrack = 0;  // station_current_track
-  uint64_t textVtable = 0;    // module base + kTextObjectVtable
+  uint64_t textVtable = 0;    // module base + text_object_vtable
   TextStoreAddrs text;
 };
 

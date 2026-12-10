@@ -38,6 +38,4 @@ class TextObjectScan {
 // Every text object for `hash`, across all live stores, in one go (tools; not for audio threads).
 std::vector<uint64_t> findTextObjects(GameMemory& m, const TextStoreAddrs& a, uint32_t hash);
 
-constexpr uint64_t kTextObjectVtable = 0xA3B7D20;  // module-relative (01.002.001; checked live)
-
 }  // namespace sr

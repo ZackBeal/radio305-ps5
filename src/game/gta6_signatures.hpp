@@ -11,6 +11,30 @@ namespace sr::gta6 {
 // them, so one changed function doesn't lose the address.
 inline std::vector<Signature> signatures() {
   using K = Signature::Kind;
+  // Read-only trackinfo probe: station_current_track's stream selection and ready check.
+  constexpr auto streamSelect =
+      "41 8B 46 ?? 48 85 C0 74 ?? 49 8B 4E ?? 4C 8B 74 C1 F8 41 8B 96 ?? ?? ?? ?? 83 E2 1F 83 FA 01 75 ?? 41 8B 56 ?? "
+      "83 FA 05 74 ?? 83 FA 04 74 ?? 83 C2 FE 83 FA 03 76 ?? 48 FF C8 75 ?? 45 31 F6";
+  constexpr auto streamReady =
+      "41 0F B7 76 ?? 66 81 FE FF 02 77 ?? 48 8B 15 ?? ?? ?? ?? 0F B7 F6 8B BC F2 ?? ?? ?? ?? F7 D7 F7 C7 FF 7F 00 00 75 ?? "
+      "41 80 7E ?? 00 75 ?? EB ?? 8B BA ?? ?? ?? ?? 3B BC F2 ?? ?? ?? ?? 73 ??";
+  // Song native: the low bytes of the RIP displacement to the scale distinguish it from
+  // the otherwise identical artist native. Re-cut this pattern if the code/data spacing changes.
+  constexpr auto songMarker =
+      "48 8B 00 4C 89 FF FF 90 ?? ?? ?? ?? 41 8B 87 ?? ?? ?? ?? 48 85 C0 74 ?? C5 FB 59 05 A0 21 ?? ?? "
+      "49 8B 8F ?? ?? ?? ?? C4 E1 FB 2C D0 39 11 77 ?? BE 01 00 00 00";
+  constexpr auto streamClock =
+      "55 48 89 E5 41 57 41 56 53 50 C5 FB 10 87 ?? ?? ?? ?? C5 F1 57 C9 C5 F9 2E C1 72 ?? 48 8B 47 ?? "
+      "0F B7 40 08 48 3D CC 00 00 00 77 ?? 48 8B 0D ?? ?? ?? ?? 48 69 C0 ?? ?? ?? ?? 80 BC 01 ?? ?? ?? ?? "
+      "01 75 ?? 48 8D 84 01 ?? ?? ?? ?? C5 FB 10 08 C5 F3 5C C0 C5 FB 58 8F ?? ?? ?? ??";
+  constexpr auto streamClockFallback =
+      "44 0F B7 B7 ?? ?? ?? ?? 8B 9F ?? ?? ?? ?? 49 89 FF 89 DF 44 89 F6 E8 ?? ?? ?? ?? 48 85 C0 74 ?? "
+      "0F B7 80 ?? ?? ?? ?? 25 00 06 00 00 66 3D 00 04 75 ?? 89 DF 44 89 F6 E8 ?? ?? ?? ?? C5 FB 10 80 ?? ?? ?? ?? "
+      "C5 FB 59 05 ?? ?? ?? ?? C4 E3 79 0B C0 0B C5 FB 59 05 ?? ?? ?? ?? EB ??";
+  constexpr auto soundHandle =
+      "48 8B 0D ?? ?? ?? ?? 48 85 C9 74 ?? BA 0B 04 00 00 0F B7 C0 C4 E2 68 F7 D6 66 85 F6 78 ?? 48 69 F2 ?? ?? ?? ?? "
+      "48 01 CE 39 BC 86 ?? ?? ?? ?? 75 ?? 48 69 D2 ?? ?? ?? ?? 0F AF 05 ?? ?? ?? ?? 48 03 84 11 ?? ?? ?? ?? C3 "
+      "48 69 F2 ?? ?? ?? ?? 48 01 CE 39 BC 86 ?? ?? ?? ?? 75 ?? EB ??";
   // Radio manager object pointer (a global): read all over the radio code.
   // (01.002.001: 0xDCEC6C0)
   std::vector<Signature> s = {
@@ -22,6 +46,13 @@ inline std::vector<Signature> signatures() {
       // ...the same site gives the radio manager's current-vehicle field (01.002.001: 0xF98)
       {"radio_mgr.vehicle", "48 8B 05 ?? ?? ?? ?? 48 8B 80 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 8B B8 9C 00 00 00",
        K::Imm32, 10, 0, 0, true},
+      // Tuned station object (+0xF68): read on vehicle change, or saved from the station lookup.
+      {"radio_mgr.tuned",
+       "48 85 C0 0F 95 C1 48 39 F0 0F 95 C0 20 C8 3C 01 75 ?? 48 8B 83 ?? ?? ?? ?? 48 85 C0 74 ?? 83 3D ?? ?? ?? ?? 00 7E ??",
+       K::Imm32, 21, 0, 0, true},
+      {"radio_mgr.tuned",
+       "48 89 DF 31 F6 E8 ?? ?? ?? ?? 48 89 83 ?? ?? ?? ?? 48 63 05 ?? ?? ?? ?? 48 85 C0 7E ?? 48 8B 35",
+       K::Imm32, 13, 0, 0, true},
       // UI texture vtable (lea rdx,[rip+vt] ; vmovups [rax+0x50],xmm0 ; mov [rax],rdx)  (0xA3E5C50)
       {"ui_texture_vtable", "48 8D 15 ?? ?? ?? ?? C5 F8 11 40 50 48 89 10 48 89 C2", K::Rip, 3, 7, 0, true},
 
@@ -65,6 +96,13 @@ inline std::vector<Signature> signatures() {
       {"text_store.bitmap", "89 F8 25 FF FF 3F 00 3D FF FF 3F 00 0F 84 ?? ?? ?? ?? 3B 05 ?? ?? ?? ?? 0F 83 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 89 C2 83 E7 07 C1 EA 03 0F B6 0C 11 0F A3 F9 0F 83 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C9 0F 84 ?? ?? ?? ?? 0F AF 05 ?? ?? ?? ?? 48 8B 04 01", K::Rip, 0x21, 0x25, 0, true},
       {"text_store.pool", "89 F8 25 FF FF 3F 00 3D FF FF 3F 00 0F 84 ?? ?? ?? ?? 3B 05 ?? ?? ?? ?? 0F 83 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 89 C2 83 E7 07 C1 EA 03 0F B6 0C 11 0F A3 F9 0F 83 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C9 0F 84 ?? ?? ?? ?? 0F AF 05 ?? ?? ?? ?? 48 8B 04 01", K::Rip, 0x3D, 0x41, 0, true},
       {"text_store.stride", "89 F8 25 FF FF 3F 00 3D FF FF 3F 00 0F 84 ?? ?? ?? ?? 3B 05 ?? ?? ?? ?? 0F 83 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 89 C2 83 E7 07 C1 EA 03 0F B6 0C 11 0F A3 F9 0F 83 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C9 0F 84 ?? ?? ?? ?? 0F AF 05 ?? ?? ?? ?? 48 8B 04 01", K::Rip, 0x4D, 0x51, 0, true},
+      // Text object initializer: lea rax,[rip+vt]; mov [rsi],rax; clear [rsi+8].
+      // The two adjacent functions distinguish it from other classes with the same initializer.
+      {"text_object_vtable",
+       "48 85 F6 74 ?? 48 8D 05 ?? ?? ?? ?? 48 89 06 48 83 66 08 00 C3 "
+       "CC CC CC CC CC CC CC CC CC CC CC 48 8B 05 ?? ?? ?? ?? C3 "
+       "CC CC CC CC CC CC CC CC 48 8B 3E 48 85 FF 0F 85",
+       K::Rip, 8, 12, 0, true},
 
       // Streaming icon slots: "image from icon key" (0x2402ED0) reads slot = [slots] + (u16 [row+6] << 4)
       //   {+0 texture, +0xC/+0xE in use}, then the texture at +0 (site 0x2402FB0)  (01.002.001: 0xE76F230)
@@ -85,7 +123,37 @@ inline std::vector<Signature> signatures() {
       {"station_current_track",
        "4C 8B B0 C0 01 00 00 4D 85 F6 0F 84 ?? ?? ?? ?? 4C 89 F7 E8 ?? ?? ?? ?? 48 85 C0 0F 85 ?? ?? ?? ?? 4C 89 F7 E8 ?? ?? ?? ?? "
        "48 85 C0 74 ?? 8B 90 F8 00 00 00",
-       K::Rip, 37, 41, 0, true},
+        K::Rip, 37, 41, 0, true},
+      {"track_info.stream_count", streamSelect, K::Imm8, 0x3},
+      {"track_info.streams", streamSelect, K::Imm8, 0xC},
+      {"track_info.stream_kind", streamSelect, K::Imm32, 0x15},
+      {"track_info.stream_state", streamSelect, K::Imm8, 0x24},
+      {"track_info.ready_slot", streamReady, K::Imm8, 0x4},
+      {"track_info.ready_flag", streamReady, K::Imm8, 0x2A},
+      {"track_info.ready_entries", streamReady, K::Imm32, 0x39},
+      {"track_info.clock_slot", songMarker, K::Imm32, 0x8},
+      {"track_info.marker_count", songMarker, K::Imm32, 0xF},
+      {"track_info.markers", songMarker, K::Imm32, 0x23},
+      {"track_info.stream_vtable",
+       "48 8D 05 ?? ?? ?? ?? 48 89 FB 48 89 07 E8 ?? ?? ?? ?? 4C 8D B3 ?? ?? ?? ?? 4C 89 F7 E8 ?? ?? ?? ??",
+       K::Rip, 3, 7},
+      {"track_info.clock_fn", streamClock, K::Match},
+      {"track_info.clock_start", streamClock, K::Imm32, 0xE},
+      {"track_info.clock_station", streamClock, K::Imm8, 0x1F},
+      {"track_info.clock_stride", streamClock, K::Imm32, 0x36},
+      {"track_info.clock_active", streamClock, K::Imm32, 0x3D},
+      {"track_info.clock_time", streamClock, K::Imm32, 0x48},
+      {"track_info.clock_offset", streamClock, K::Imm32, 0x58},
+      {"track_info.handle_ref", streamClockFallback, K::Imm32, 0x4},
+      {"track_info.handle_id", streamClockFallback, K::Imm32, 0xA},
+      {"track_info.sound_flags", streamClockFallback, K::Imm32, 0x23},
+      {"track_info.sound_time", streamClockFallback, K::Imm32, 0x40},
+      {"track_info.handle_banks", soundHandle, K::Rip, 0x3, 0x7},
+      {"track_info.bank_stride", soundHandle, K::Imm32, 0x21},
+      {"track_info.bank_keys", soundHandle, K::Imm32, 0x2B},
+      {"track_info.sound_stride", soundHandle, K::Rip, 0x3B, 0x3F},
+      {"track_info.bank_sounds", soundHandle, K::Imm32, 0x43},
+      {"track_info.bank_other_keys", soundHandle, K::Imm32, 0x55},
       {"wave_player_vtable", "48 8D 35 ?? ?? ?? ?? 48 C7 47 10 02 00 00 00", K::Rip, 3, 7, 0, true},
 
       // Station icons (album art). The radio manager's UI table: [mgr+ui] entries of 0x18

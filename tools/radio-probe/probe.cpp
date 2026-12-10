@@ -1,5 +1,5 @@
 // radio-probe.elf: READ-ONLY check of the GTA VI signature table against the running
-// game (phase 2 of docs/native-radio-plan.md). Writes nothing to the game.
+// game (phase 2 of docs/history/native-radio-plan.md). Writes nothing to the game.
 //
 // Input:  /data/sr/gta6-sigs.txt  (sigscan EBOOT export, on the PC)
 // Output: /data/sr/radio-probe.log
@@ -39,6 +39,8 @@
 #include <cctype>
 #include "game/game_memory.hpp"
 #include "game/no_track.hpp"
+#include "game/text_store.hpp"
+#include "game/track_info.hpp"
 
 extern "C" {
 typedef struct {
@@ -285,7 +287,7 @@ void hexdump(sr::GameMemory& m, const char* what, uint64_t va, size_t n) {
   }
 }
 // A printable C string at va (UTF-8 allowed), or "" if it doesn't look like one.
-std::string cstr(sr::GameMemory& m, uint64_t va) {
+std::string cstr(sr::GameMemory& m, uint64_t va, size_t minLength = 2) {
   char b[96] = {};
   if (va < 0x100000 || !m.read(va, b, sizeof b - 1)) return "";
   size_t n = 0;
@@ -294,7 +296,7 @@ std::string cstr(sr::GameMemory& m, uint64_t va) {
     if (c < 0x20 && c != 0) return "";
     ++n;
   }
-  return n >= 2 ? std::string(b, n) : "";
+  return n >= minLength ? std::string(b, n) : "";
 }
 void dumpObject(sr::GameMemory& m, const char* what, uint64_t obj) {
   if (!obj) return;
@@ -995,6 +997,114 @@ void peek(sr::GameMemory& m) {
   }
 }
 
+// ---- emulated title/artist natives (mode "trackinfo", read only) ----
+// Optional probe-arg.txt: address of the live UI hash pair (hex, not the object base).
+void trackInfo(sr::GameMemory& m) {
+  sr::TrackInfoAddrs a;
+  sr::TextStoreAddrs text;
+  uint64_t textVtable = 0;
+  uint64_t mgrGlobal = 0, tunedOffset = 0;
+  const struct {
+    const char* name;
+    uint64_t& value;
+  } offsets[] = {
+      {"radio_mgr", mgrGlobal}, {"radio_mgr.tuned", tunedOffset}, {"audio_engine", a.audioEngine},
+      {"audio_engine.tick", a.tick}, {"track_info.stream_count", a.streamCount}, {"track_info.streams", a.streams},
+      {"track_info.stream_kind", a.kind}, {"track_info.stream_state", a.state},
+      {"track_info.ready_slot", a.readySlot}, {"track_info.ready_flag", a.readyFlag},
+      {"track_info.ready_entries", a.readyEntries}, {"track_info.clock_slot", a.clockSlot},
+      {"track_info.marker_count", a.markerCount}, {"track_info.markers", a.markers},
+      {"track_info.stream_vtable", a.vtable}, {"track_info.clock_fn", a.clockFn},
+      {"track_info.clock_start", a.clockStart}, {"track_info.clock_station", a.clockStation},
+      {"track_info.clock_stride", a.clockStride}, {"track_info.clock_active", a.clockActive},
+      {"track_info.clock_time", a.clockTime}, {"track_info.clock_offset", a.clockOffset},
+      {"track_info.handle_id", a.handleId}, {"track_info.handle_ref", a.handleRef},
+      {"track_info.sound_flags", a.soundFlags}, {"track_info.sound_time", a.soundTime},
+      {"track_info.handle_banks", a.handleBanks}, {"track_info.bank_stride", a.bankStride},
+      {"track_info.bank_keys", a.bankKeys}, {"track_info.bank_other_keys", a.bankOtherKeys},
+      {"track_info.sound_stride", a.soundStride}, {"track_info.bank_sounds", a.bankSounds},
+      {"text_store.count", text.count}, {"text_store.bitmap", text.bitmap}, {"text_store.pool", text.pool},
+      {"text_store.stride", text.stride}, {"text_object_vtable", textVtable},
+  };
+  for (const auto& field : offsets)
+    if (!need(field.name, field.value)) return;
+  mgrGlobal += kBase;
+  a.audioEngine += kBase;
+  a.vtable += kBase;
+  a.clockFn += kBase;
+  a.handleBanks += kBase;
+  a.soundStride += kBase;
+  text.count += kBase;
+  text.bitmap += kBase;
+  text.pool += kBase;
+  text.stride += kBase;
+  textVtable += kBase;
+
+  const auto lookupText = [&](uint32_t hash) {
+    for (uint64_t obj : sr::findTextObjects(m, text, hash)) {
+      uint64_t fields[2]{};
+      if (!rd(m, obj, fields) || fields[0] != textVtable) continue;
+      std::string value = cstr(m, fields[1], 1);
+      if (!value.empty()) return value;
+    }
+    return std::string("(unresolved)");
+  };
+
+  unsigned long long uiPair = 0;
+  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+    if (std::fscanf(f, "%llx", &uiPair) != 1) uiPair = 0;
+    std::fclose(f);
+  }
+  if (uiPair)
+    L("trackinfo: comparing game UI hash pair at %#llx; keep the wheel on the tuned station", uiPair);
+  else
+    L("trackinfo: logging song text; put the current-session UI pair address in probe-arg.txt to compare hashes too");
+
+  using Status = sr::TrackInfo::Status;
+  constexpr const char* statuses[] = {"read failed", "no stream", "unknown clock", "no song", "song"};
+  constexpr const char* clocks[] = {"none", "station", "sound", "offset"};
+  uint32_t lastTitle = 0, lastArtist = 0;
+  std::string title, artist;
+  for (int second = 0; second < 600 && !quit(); ++second) {
+    uint64_t mgr = 0, tuned = 0;
+    if (rd(m, mgrGlobal, mgr) && mgr && rd(m, mgr + tunedOffset, tuned) && tuned) {
+      uint16_t sid = 0;
+      rd(m, tuned + 8, sid);
+      const sr::TrackInfo info = sr::readTrackInfo(m, a, tuned);
+      uint32_t ui[2]{};
+      const bool gotUi = uiPair && rd(m, uint64_t(uiPair), ui);
+      uint64_t stillTuned = 0;
+      if (!rd(m, mgr + tunedOffset, stillTuned) || stillTuned != tuned) {
+        L("trackinfo: tuned station changed during sample");
+      } else {
+        char comparison[96] = "ui unavailable";
+        if (gotUi) {
+          const bool comparable = info.status == Status::Song || info.status == Status::NoSong ||
+                                  info.status == Status::NoStream;
+          const bool same = ui[0] == info.title && ui[1] == info.artist;
+          std::snprintf(comparison, sizeof comparison, "ui %08x/%08x %s", ui[0], ui[1],
+                        !comparable ? "(no comparison)" : same ? "MATCH" : "DIFF");
+        }
+        L("trackinfo: sid %u station %#llx stream %#llx vt %#llx %s clock=%s ms=%u marker=%d emu %08x/%08x | %s",
+          sid, (unsigned long long)tuned, (unsigned long long)info.stream,
+          (unsigned long long)info.vtable, statuses[static_cast<unsigned>(info.status)],
+          clocks[static_cast<unsigned>(info.clock)], info.millis, info.marker, info.title, info.artist, comparison);
+        if (info.status == Status::Song && (title.empty() || info.title != lastTitle || info.artist != lastArtist)) {
+          if (title.empty() || info.title != lastTitle) title = lookupText(info.title);
+          if (info.title == info.artist) artist = title;
+          else if (artist.empty() || info.artist != lastArtist) artist = lookupText(info.artist);
+          lastTitle = info.title;
+          lastArtist = info.artist;
+          L("trackinfo: song \"%s\" / \"%s\" (marker %d)", title.c_str(), artist.c_str(), info.marker);
+        }
+      }
+    } else {
+      L("trackinfo: no tuned station");
+    }
+    sleepS(1);
+  }
+}
+
 // ---- the hidden station's stream list (mode "streams", read only) ----
 // "Current track of a station" (game 0x1B482B0) walks station+0x14 (u32 count) / +0x18 (array)
 // from the end for a stream with ([s+0x90] & 0x1F) == 1 and a playing state at +0x54. Dumps each
@@ -1007,9 +1117,9 @@ void streams(sr::GameMemory& m) {
     while (std::fscanf(f, "%x", &h) == 1) hs.push_back(h);
     std::fclose(f);
   }
-  uint64_t mgrG = 0, oCount = 0, oList = 0, oAsset = 0, mgr = 0;
+  uint64_t mgrG = 0, oCount = 0, oList = 0, oAsset = 0, oTuned = 0, mgr = 0;
   if (!need("radio_mgr", mgrG) || !need("radio_mgr.count", oCount) || !need("radio_mgr.list", oList) ||
-      !need("station.asset", oAsset) || !rd(m, kBase + mgrG, mgr) || !mgr)
+      !need("station.asset", oAsset) || !need("radio_mgr.tuned", oTuned) || !rd(m, kBase + mgrG, mgr) || !mgr)
     return;
   uint32_t n = 0;
   rd(m, mgr + oCount, n);
@@ -1022,7 +1132,7 @@ void streams(sr::GameMemory& m) {
   if (!st) return L("streams: hidden station not found");
   uint32_t cnt = 0;
   uint64_t arr = 0, tuned = 0;
-  rd(m, st + 0x14, cnt), rd(m, st + 0x18, arr), rd(m, mgr + 0xF68, tuned);
+  rd(m, st + 0x14, cnt), rd(m, st + 0x18, arr), rd(m, mgr + oTuned, tuned);
   L("streams: station %#llx (tuned: %s): %u stream(s) at %#llx", (unsigned long long)st, tuned == st ? "yes" : "no", cnt,
     (unsigned long long)arr);
   for (uint32_t i = 0; i < cnt && i < 32; ++i) {
@@ -1209,6 +1319,8 @@ void nowPlaying(sr::GameMemory& m) {
 // Our text goes into our block (made by bootMap if this game session has none yet); the hidden
 // station's text object(s) get their string pointer pointed at it. Kept until the game restarts.
 void nameTest(sr::GameMemory& m) {
+  uint64_t vt = 0;
+  if (!need("text_object_vtable", vt)) return;
   const int pid = m.pid();
   const uint64_t B = kBase + 0xE880000, kText = B + 0x30000;
   if (kernel_get_vmem_protection(pid, intptr_t(B), 0x1000) != 7) {
@@ -1227,7 +1339,7 @@ void nameTest(sr::GameMemory& m) {
     rd(m, o, f);
     L("nametest: text object %#llx (vtable %#llx) string %#llx \"%s\"", (unsigned long long)o,
       (unsigned long long)(f[0] >= kBase ? f[0] - kBase : f[0]), (unsigned long long)f[1], cstr(m, f[1]).c_str());
-    if (f[0] != kBase + 0xA3B7D20) {  // the text object class (docs: vtable 0xA3B7D20)
+    if (f[0] != kBase + vt) {
       L("nametest: unexpected vtable: skipped");
       continue;
     }
@@ -1410,10 +1522,10 @@ void stationDump(sr::GameMemory& m) {
 // user is tuned to for 15 s. Then the slot is put back (only if it still holds ours) and the
 // mixer disabled; the block stays for the next run.
 void mixNative(sr::GameMemory& m) {
-  uint64_t vt = 0, gen = 0, mixG = 0, pool = 0, engG = 0, tickOff = 0, mgrG = 0;
+  uint64_t vt = 0, gen = 0, mixG = 0, pool = 0, engG = 0, tickOff = 0, mgrG = 0, oTuned = 0;
   if (!need("wave_player_vtable", vt) || !need("wave_player_generate", gen) || !need("mixer", mixG) ||
       !need("mixer.pool", pool) || !need("audio_engine", engG) || !need("audio_engine.tick", tickOff) ||
-      !need("radio_mgr", mgrG))
+      !need("radio_mgr", mgrG) || !need("radio_mgr.tuned", oTuned))
     return;
   const int pid = m.pid();
   const uint64_t slotVa = kBase + vt, block = kBase + 0xE880000, size = 0x40000;
@@ -1422,11 +1534,11 @@ void mixNative(sr::GameMemory& m) {
   uint64_t old = 0, mgr = 0;
   rd(m, slotVa, old);
   rd(m, kBase + mgrG, mgr);
-  // +0xF68 = the tuned station object; its u16 sound id is at +8 (as in watch())
+  // The tuned station object's u16 sound id is at +8.
   uint64_t stObj = 0;
   uint16_t sid = 0;
   uint8_t on = 0;
-  if (mgr) rd(m, mgr + 0xF68, stObj), rd(m, mgr + 0x1008, on);
+  if (mgr) rd(m, mgr + oTuned, stObj), rd(m, mgr + 0x1008, on);
   if (stObj) rd(m, stObj + 8, sid);
   const uint32_t tuned = sid;
   const bool oldOk = old == kBase + gen || (old >= kBase + 0x8F692DC && old < kBase + 0x10000000 && old != block);
@@ -1757,6 +1869,12 @@ int main() {
   }
   if (!std::strcmp(mode, "nowplaying")) {
     nowPlaying(*mem);
+    L("done");
+    if (g_log) std::fclose(g_log);
+    return 0;
+  }
+  if (!std::strcmp(mode, "trackinfo")) {
+    trackInfo(*mem);
     L("done");
     if (g_log) std::fclose(g_log);
     return 0;

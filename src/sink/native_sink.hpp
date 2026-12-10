@@ -1,6 +1,6 @@
 #pragma once
 // sink=native: our own audio path into GTA VI's radio, without ever stopping the game (see
-// docs/gta6-radio-re.md and docs/native-radio-plan.md).
+// docs/gta6-radio-re.md and docs/history/native-radio-plan.md).
 //
 // Once the game's radio is live, BlockMapper gives us an RWX block at a fixed address right after
 // the image (made through a one-shot bootstrap the game's own audio thread runs; reused if an
@@ -61,7 +61,6 @@ class NativeSink final : public PcmSink, public MetadataSink {
 
   void setVolume(int v) { volume_ = v < 0 ? 0 : v > 100 ? 100 : v; gainDirty_ = true; }
   void setBoostDb(float db) { leveler_.setBoostDb(db); }
-  static constexpr uint64_t kOffTuned = 0xF68;  // radio_mgr: the tuned station object (live 2026-12-09)
   // Our station takeover (unlock, name + song text, no game song line, triggers, icon). Set
   // before start().
   void setTakeover(bool on) { takeover_ = on; }
@@ -127,6 +126,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
     uint64_t vt = 0, gen = 0, mixer = 0, pool = 0, engine = 0, tick = 0, mgr = 0, count = 0, list = 0, asset = 0;
     uint64_t bssEnd = 0, gotMprot = 0, gotErr = 0;
     uint64_t wheel = 0, callbacks = 0, currentTrack = 0, tCount = 0, tBitmap = 0, tPool = 0, tStride = 0;  // takeover
+    uint64_t tuned = 0, textVtable = 0;
     uint64_t pad0 = 0, padHeld = 0, cbVtable = 0;                                                         // input
     uint64_t events = 0;  // live label (optional)
     uint64_t ui = 0, uiCount = 0, iconBuckets = 0, iconCounts = 0, iconPages = 0, iconSlots = 0, iconVt = 0;  // icon (optional)

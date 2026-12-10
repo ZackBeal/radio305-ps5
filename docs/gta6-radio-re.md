@@ -26,7 +26,15 @@ Where VI-Patch's source pointed at a place in the game, that was used as a lead 
 | station count (141) | +0x840 **sig** | the same loop's bound |
 | stations on the wheel (22) | +0x964 **sig** | a wheel loop: `cmp r13, [mgr+0x964]` (0x66B0126) |
 | current vehicle | +0xF98 **sig** | `mov rax,[mgr+0xF98]; test rax,rax` (0x2DB3932) |
-| tuned station / emitter / radio on | +0xF68 / +0xF90 / +0x1008 | live diag (2026-12-08); no sig yet |
+| tuned station | +0xF68 **sig** `radio_mgr.tuned` | `mov rax,[rbx+0xF68]` (0x2CB08A) and `mov [rbx+0xF68],rax` (0x2C8E12), both extracting the disp32 |
+| emitter / radio on | +0xF90 / +0x1008 | live diag (2026-12-08); no sig yet |
+
+Both tuned-station sites are in the radio update code, which loads `rbx` from `[radio_mgr]` at
+0x2C8B66. The read at 0x2CB08A follows a non-null check on the previous vehicle and a comparison
+against the current vehicle; 0x2CB0C0 copies the station pointer into the event passed to
+0x173A420. On the update path, 0x2C8E0D calls the station lookup (0x2C83F0, returns the
+vehicle's station pointer from +0x1C0 at 0x2C84EE, or NULL), and 0x2C8E12 saves the result.
+Each pattern matches once and both resolve to +0xF68, the field already observed following wheel selection.
 
 Station: +0x8 = u16 sound id (Custom/hidden = 52 on the console); +0x368 = asset pointer **sig**. Asset: +0x8 = u32 name hash, +0xC = wheel order. The hidden station's hash is 0xFD094486.
 
@@ -111,6 +119,54 @@ The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a stat
   - 188 ticks/s (2,628 in 14 s), ~48,000 frames/s, **0 underruns**; 23,000–26,000 slot calls/s. No crash in the kernel log.
   - **The whole audio path is native now:** no ptrace stop, no VI-Patch, no caves in the text. Phase 3b is done.
 
+### Bootstrap fallback windows (task C, static audit)
+
+The writable eboot `PT_LOAD` starts at `0xA3F0000`, has `p_filesz=0x7EE4B6`
+and `p_memsz=0x43D54E8`, and uses 0x4000 alignment. Its declared data/bss ends
+at `0xE7C54E8` (`image.bss_end`); rounding up gives `0xE7C8000`. The current
+window was already tested in that live page (`bssexec` above). The ELF also has
+a flags-zero segment starting at `0xE7C54F0` that covers its relocation tables;
+its file contents are not evidence of a writable runtime mapping. All candidates
+are in the same expected writable tail page and inside the previously noted
+`0xE7C56D0..0xE7C6000` gap in VI-Patch's map.
+
+| Order | RVA range (end exclusive) | Offset from `alignUp(bssEnd, 0x100)` |
+|---|---|---|
+| Existing | `0xE7C5D00..0xE7C5E00` | `0x800` |
+| Fallback 1 | `0xE7C5B00..0xE7C5C00` | `0x600` |
+| Fallback 2 | `0xE7C5F00..0xE7C6000` | `0xA00` |
+| Fallback 3 | `0xE7C5800..0xE7C5900` | `0x300` |
+
+**Evidence for all four ranges (01.002.001):**
+
+- Scanned every byte position in the executable segment for candidate RIP/EIP-relative
+  ModR/M `disp32` operands (allowing 0, 1, 2 or 4 bytes after the displacement) and
+  rel32 direct calls/jumps/conditional branches. There were zero raw hits into
+  these ranges, even before filtering invalid instruction boundaries.
+- Scanned all file-backed `PT_LOAD` segments with nonzero permissions for
+  unaligned absolute address bytes, both RVA and RVA + `0x400000`. There were zero
+  32-bit hits, which also excludes a literal 64-bit pointer at those addresses.
+  The 621,619 `DT_RELA` and 730 `DT_JMPREL` records had no additive target or
+  overlapping relocation destination in the windows.
+- Read all 69 byte writes in the user's `PPSA38500.xml`. Neither treating the
+  recorded addresses as RVAs nor subtracting the eboot image base produced an
+  overlapping write. The patch bytes also had no raw absolute or relative target
+  into a candidate, including across adjacent writes in one patch.
+
+**Proposal only:** `gapFor(bssEnd, i)` looks up `{0x800, 0x600, 0xA00, 0x300}`,
+adds it to the next 0x100-aligned RVA at or after `bssEnd`, and rejects an out-of-range
+index or any full 0x100-byte window that extends past the rounded-up 0x4000 page end.
+Try the next window only on pre-write rejection (unreadable or nonzero); do not
+try another if publishing the bootstrap has already started. One page's protection
+failure is not a reason to try another address in that same page. Re-audit on each
+eboot or patch-set update. The static checks exclude direct references in the
+checked files; they cannot exclude computed addresses or an unlisted mod. For a
+read-only live check with the intended patches active, use `vmwhere` at absolute
+`0xEBC5D00` and confirm the mapping also contains all three fallback spans.
+Use `peek` with `ebc5b00 100`, `ebc5f00 100`, and `ebc5800 100` on separate lines:
+each available fallback should read as 256 zero bytes. Zeroes are necessary but
+do not prove that no other code will claim the space later.
+
 ### The console freezes of 2026-12-09, and the kernel R/W lock
 - **Symptom (3 times, each needing a hard power-off):** shortly after spotify-radio started next to VI-Patch and the game, the system shell froze (ShellCore heartbeat, later Shell UI), ftpsrv hung on file commands, payload log files stopped growing, and the kernel log went quiet. The game kept running. The 17:16 run used the old VI-Patch-sink build, so not the native code.
 - **Isolation:** VI-Patch alone with the game, fine. spotify-radio alone without the game, fine. Without PS Patch System, spotify-radio's game reads failed at random ("wave player slot 0 unreadable") while radio-probe, single-threaded, read the same address fine.
@@ -154,6 +210,13 @@ The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a stat
 ## Station name and song line — solved (read side)
 
 - The wheel shows the text object for the station's asset hash. **A text object is `{vtable 0xA3B7D20, const char* string}`** (16 bytes, in arrays). The label is that string, formatted "name~n~title~n~artist" (VI-Patch points it at its own buffer holding "Custom" or "Custom~n~song").
+- **sig** `text_object_vtable`: the initializer at 0x8BC5D00 loads the vtable with `lea rax,[rip+...]`
+  at 0x8BC5D05, stores it at `[rsi]` (0x8BC5D0C), and clears the string field at `[rsi+8]`
+  (0x8BC5D0F). The allocating constructor independently requests 16 bytes at 0x8BC5CDA
+  and stores the same vtable and null string (0x8BC5CE4–0x8BC5CEE). With relocations applied,
+  vtable slot 2 points at 0x8BCDBE0, which reads `[rdi+8]` and copies the string pointer into
+  `[rdx+0x18]` at 0x8BCDBE8. The signature includes the adjacent functions at 0x8BC5D20 and
+  0x8BC5D30 to distinguish this initializer from other classes.
 - Lookup (0x1F6B340): first a small override table (Swiss table, 16 groups; **sig** `text_map.*`; station names aren't in it), then text dictionaries that each call the per-store lookup **0x8BE9B30(store handle, hash)**:
   - The handle's low 22 bits are the store index: index < `text_store.count`, with its bit set in `text_store.bitmap`.
   - Store = `*(text_store.pool + index * text_store.stride)`, and table = `*store`: `{u32 groupCount, …, +8 groups}`.
@@ -194,11 +257,195 @@ The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a stat
 - **Gaps fade (2026-12-10, host-tested, not live yet):** a skip or an input switch empties the ring (the payload sets wpos = rpos), and an underrun used to switch to silence mid-waveform. Now the first silent block fades from the last frame given out to zero and the first block after silence fades in, one tick (256 frames, 5 ms) each. State +0x94 / +0x98 the last frame (L, R), +0x9C quiet.
   - Live after the fix: idle camera again at 1.64 / 1.54 players per tick, 599 + 503 calls silenced, 1 owner change, output level unchanged (−12..−7 dBFS); the user heard no spike and no dip.
   - The sink now logs audio health (players/tick, underruns, input peak, limiter, 100 ms output RMS range, sudden jumps) when something is off, else once a minute.
-- **Live label refresh (VI-Patch facts, method credited there to lowbit's viradio):** a selection change is a queued script event for listener 0x2C790E9C in the queued-script-event manager [0xE7688E0] (+0x10 lock, +0x30 bucket count low 28 bits, +0x38 buckets of 0x210 B: 16 control bytes + 16 slots {u32 key (+4 junk), u32 cap, u32 count, u32 head, u32 tail, u64 ring of 24-B events}). The game's push is 0x2FAE110 (ring[tail], tail = (tail+1) % cap, count+1), the dispatcher 0x524FD30 pops under the lock. Event {u32 0x984750E7, u32 index in the radio list (+0x40), u64 list (low half 0x25F3C684; high half per launch: copy it from the wheel's own last event), u32 0, u32 7}; tab events have list low half 0x77D5B725. One "focus" event for the already selected index rebuilds its label in ~65 ms. VI-Patch writes it into the ring from outside without the lock (hence its many guards and its head/tail bug). Our idea for later: call the game's push from inside the game instead (to verify: does it take the lock, which thread may call it).
+- **Live label refresh (VI-Patch facts, method credited there to lowbit's viradio):** a selection change is a queued script event for listener 0x2C790E9C in the queued-script-event manager [0xE7688E0] (+0x10 lock, +0x30 bucket count low 28 bits, +0x38 buckets of 0x210 B: 16 control bytes + 16 slots {u32 key (+4 junk), u32 cap, u32 count, u32 head, u32 tail, u64 ring of 24-B events}). The game's push is 0x2FAE110 (queue path: ring[tail], tail = (tail+1) % cap, count+1), the dispatcher 0x524FD30 pops under the lock. Event {u32 0x984750E7, u32 index in the radio list (+0x40), u64 list (low half 0x25F3C684; high half per launch: copy it from the wheel's own last event), u32 0, u32 7}; tab events have list low half 0x77D5B725. One "focus" event for the already selected index rebuilds its label in ~65 ms. VI-Patch writes it into the ring from outside without the lock (hence its many guards and its head/tail bug). See task D below for the game's lock and why the mixer should not call the push.
   - Verified ourselves: the dispatcher at 0x524FD58 loads [0xE7688E0], locks +0x10, walks +0x30 (count, shl 4 = slots) / +0x38 (table, 0x210-byte buckets, control byte per slot). Signature `script_events`.
   - **Proven live, our own implementation (`src/game/wheel_refresh.*`, 2026-12-10 01:03–01:05):** watch mode first (read only): the queue at 0x1014D84530 this session, cap 6, head = tail, empty; the wheel's own last event = a selection of index 22 (our station), list 0xBAAC2D0D'25F3C684 (high half per launch), arg 7. Then `live_label=1`: 6 refreshes, each served by the game in 24–46 ms, no failure; the user saw the name and song switch with the wheel held open, no jump, no flicker.
   - Our rules: only with the wheel open on our station, the queue empty and unchanged for 150 ms, the pad's buttons unchanged for 150 ms with L2/R2 up, once per text change, 0.6 s apart; the wheel's last event must select our station (we copy its list value and arg); the event slot first, then count/head/tail in one 12-byte write (a push by the game in between leaves the same values); not served in 2 s = taken back out; 2 failures = off for the session; a broken queue (empty, head != tail) is left alone. Text changes settle 0.1 s first, so a channel switch is one write.
 - VI-Patch facts (leads): "list changed" flag at `radio_mgr+0x978` (set it after a list change); asset+0x3C = track count, 12-byte entries from +0x40. With 0 tracks the station builds no streams, so it gets **no wave player, and our mixer would have nothing to ride on**: keep the tracks.
+
+### Calling the game's script-event push from the mixer (task D)
+
+**It takes the same lock as the dispatcher.** `0x2FAE110` receives the manager
+in `rdi`, the listener hash in `esi`, and the event pointer in `rdx`
+(0x2FAE12B–0x2FAE141). With a non-null context in `[fs:[0]-0x180]` it locks
+`manager+0x10` at 0x2FAE16F–0x2FAE17A and first consults the listener metadata
+at `+0x40/+0x48`. If that lookup misses, it unlocks at 0x2FAE4AF and takes the
+same lock again via the queue path at 0x2FAE4BB–0x2FAE4C6. A null TLS context
+goes straight to the queue path. The queue lookup uses `+0x30/+0x38` at
+0x2FAE513–0x2FAE549. It writes the 24-byte event, advances tail, increments count
+(0x2FAEC89–0x2FAECE9), then unlocks (0x2FAECFA).
+
+**Who calls it:** there are 20 statically visible direct call sites. The
+selection path is a game UI callback: the relocated callback table contains
+`0x359FEF0` at `0xA0C9940` and `0x51EBC70` at `0xA0C99A0`. The first calls
+`0x51EBAC0` with the selection event ID at 0x359FFFB–0x35A0002; the second
+tail-calls it with the same ID at 0x51EBCB5–0x51EBCC2. At 0x51EBC18–0x51EBC29
+it fills the event from the UI object's selection and listener fields and calls
+the push. `0x5203F27–0x5203F3A` is another selection-event producer. The manager
+loaded through `0xAFB1B28` on those paths is the same one the dispatcher loads
+through `0xE7688E0` (the two stores at 0x30212E1/0x30212E8). Producers are
+not limited to selection: 0x2FADC43–0x2FADC7C emits a notification after removing
+an entry under a separate lock, and 0x8C21365–0x8C21397 builds an event from
+script/UI input data. The dispatcher is reached from game update work, including
+callbacks registered at 0x42EC384–0x42EC3CE and 0x423F08D–0x423F0E3
+(dispatch calls at 0x627DD8D/0x6E52CA9); another caller at 0x449D965–0x449D996
+checks and records thread ownership before dispatch. These establish the
+UI, notification and scheduled-update contexts; they do not establish the
+runtime OS thread for every producer. No mixer-side producer was identified.
+
+**Race/deadlock verdict: no-go from the audio thread.** Normal queue publication
+and pop for the same manager are serialized: `0x524FD60–0x524FD79` takes the
+lock, `0x524FE6F–0x524FEAD` copies the event and changes head/count, and
+`0x525067C–0x5250683` releases it. That protects the ring, not the wheel state
+used to decide whether an event is still current. It also means the audio thread
+could wait for the entire dispatcher pass. The lock is recursive for its owner
+(0x108E–0x1096), but contending threads enter the wait path at 0x1101 →
+0x847E289. The dispatcher holds the lock across other locks and script-context
+work (0x524FED6, 0x5250180, 0x5250348/0x525038D). The push itself can reallocate
+a full ring at 0x2FAECA4 → 0x3DE604A and takes other locks on the non-null TLS
+path (e.g. 0x2FAE248); that path can also do script-context work before unlocking.
+No audio-to-dispatcher lock cycle was proved, but an uncontended test cannot rule
+out blocking, priority inversion or an audio deadline miss. Keep the game's
+push off the mixer callback. No live experiment is needed for that no-go.
+
+### Bottom line: the song and artist natives (task A)
+
+**1. `station_current_track` returns a music stream (`Station* → MusicStream*`).** It locks
+`station+0x160` (0x1B482C8–0x1B482D2), reads a u32 count at +0x14 and a pointer to the
+stream pointer array at +0x18, then starts at its last entry (0x1B482D7–0x1B482E4). It
+accepts only `([stream+0x90] & 0x1F) == 1` (0x1B482E9–0x1B482F6). State u32
+`stream+0x54` equal to 5 passes unconditionally; states 2 and 3 need a nonzero byte
+at +0x62. State 4 also passes if u16 slot at +0x50 is ≤0x2FF, the audio-engine entry
+`+0x1B80+slot*8` has `(flags & 0x7FFF) != 0x7FFF` at +4, and the engine tick is at
+least the entry's u32 tick at +0 (0x1B482F8–0x1B48365). Otherwise state 4 falls back
+to +0x62. The selected pointer, or NULL if none qualifies, is returned in `rax` after
+unlock (0x1B48313–0x1B48325). No RTTI name is established. For the music stream class
+constructed at 0x6D3736–0x6D37BC, the vtable is 0xA331668; its relocated +0x90
+clock slot is 0xF5FB60.
+
+This is not a title/artist record. The 19 direct call sites have NULL branches; their
+non-NULL paths use the stream for several different purposes:
+
+| Stream field or operation | Evidence |
+|---|---|
+| Vtable at +0, playback time via +0x90, a second timing operation via +0x98 | 0x6AD3E48–0x6AD3E4E, 0x6AE133B–0x6AE1352 |
+| `+0xBC` u32 marker count and `+0xC0` pointer to song markers | 0x6AD3E54, 0x6AD3E68, 0x6AD6894, 0x6AD68A8 |
+| Separate collections at `+0xAC/+0xB0` (12-byte entries), `+0xDC/+0xE0` (8-byte entries), and `+0xF8/+0x100` (hash groups) | 0xF5F898–0xF5F8D8 and 0x451F782–0x451F7AD; helper reached at 0x6AD51B9 reads 0xF5F716–0xF5F764; 0x1B48147–0x1B48173 |
+| Asset/reference pointer at `+0x2F8`; u32 read at the pointee's +8 | 0x106E556–0x106E55D, 0x6AD14FE–0x6AD150A; 0x4A0C108 compares the pointer itself |
+| Other state and timing | `+0xCC`, float `+0x360/+0x364` at 0x1B48FFC–0x1B4902B; doubles `+0x70/+0x80/+0x88` at 0x4A2DD5A–0x4A2DD93; `+0x328/+0x350` at 0x6AD9AB4–0x6AD9ABC; clock uses `+0x78` and `+0x340/+0x344` as detailed below |
+| Mutating paths also receive the stream | 0x4A2DF24–0x4A2DF27 passes it to 0x3452FD0, which can set `stream+0x63`, `+0x18`, `+0x30` and `+0x48` at 0x3452FFD–0x3453041, and dispatch via vtable +0x30/+0x68 at 0x3452FE5/0x3452FFA. |
+
+**2. Native path and pair derivation.** Two script natives at 0x6AD3D60 (song) and
+0x6AD67A0 (artist) resolve the input entity through 0x6CCC70 (calls at
+0x6AD3DB4/0x6AD67F4). On the vehicle branch they obtain the station from the
+audio entity's +0x1C0 (0x6AD3E27/0x6AD6867) and call `station_current_track`
+(0x6AD3E37/0x6AD6877). These return into the script context's result pointer at
+`[ctx+8]` (0x6AD3F16–0x6AD3F1A and 0x6AD6956–0x6AD695A).
+
+- The natives sample the stream's virtual clock at vtable +0x90
+  (0x6AD3E4E/0x6AD688E). The known implementation reads the station pointer at
+  stream+0x78 and u16 sound ID at station+8 (0xF5FB7C–0xF5FB84). If start ≥0,
+  ID ≤0xCC and `audio_engine+id*0x468+0x4A08` is 1, time in seconds is
+  `max(0, double[engine+id*0x468+0x45A8] - double[stream+0x80] + double[stream+0x88])`
+  (0xF5FB6A–0xF5FBC6). Otherwise it resolves the ID/ref at +0x340/+0x344
+  (0xF5FBD5–0xF5FBEB). The ref's low 11 bits are the slot, bits 11–14 the bank,
+  and bit 15 switches the key array (0xE66EE0–0xE66F33 and 0xE66F53–0xE66F64).
+  The key must equal the ID; the sound object is the bank's array pointer plus
+  `slot * [0xDD42BB8]` (0xE66F33–0xE66F52). For a valid sound with
+  `(u16[sound+0xFC]&0x600)==0x400`, the clock uses `trunc(double[sound+0x170]*1000)*0.001`;
+  otherwise it returns the offset at stream+0x88 (0xF5FBF5–0xF5FC3A).
+- Multiply that time by 1000 and truncate to milliseconds (0x6AD3E60–0x6AD3E6F).
+  Select the **last** `{u32 start_ms, i32 id}` marker whose start is at or before
+  that time. The count/pointer are in the stream, not the station asset; note the
+  8-byte step, first-start check, and unsigned `ja` on the next marker at
+  0x6AD3E54–0x6AD3EA6 / 0x6AD6894–0x6AD68E6. A missing stream or marker, or marker
+  ID 0 or 1, yields zero (0x6AD3E3F, 0x6AD3EAC–0x6AD3F1A;
+  0x6AD687F, 0x6AD68EC–0x6AD695A).
+- The native formats that ID as **`"%dS"`** for the title (0x6AD3FA6–0x6AD3FB7,
+  string at 0x9C645A2) or **`"%dA"`** for artist (0x6AD69E6–0x6AD69F7,
+  string at 0x9C68DCB). The case-folded Jenkins one-at-a-time hash uses the byte
+  map at 0x9EB82D0 and the add/shift/xor loop and finalization at
+  0x6AD4002–0x6AD4075 / 0x6AD6A42–0x6AD6AB5. The alternate hash callback exists
+  (0x6AD4296/0x6AD6CD6); the case-folded path reproduces all three earlier observed
+  pairs with IDs 5042 → `1882e3b3/af9191d2`, 5068 → `ceb4879e/9578152a`,
+  and 1409 → `337d6d4e/c5691133`. These are matching examples, not readings of
+  the IDs from the live stream.
+- **Unproven UI handoff:** the script return stores above are proven; the instruction
+  that writes those values to the observed UI `+0xB8/+0xBC` pair is not. The only
+  executable available here is the eboot; the earlier live vtable is outside it.
+  The hypothesis is that the wheel consumes these two script results and caches
+  them in that record. Matching the pairs live across song changes supports the
+  hypothesis; it cannot by itself identify the final writer or prove the calls
+  are exclusive to the wheel.
+
+**3. Design decision.** Keep the real stream. After confirming the UI handoff,
+prefer a wheel-scoped override of the two metadata results and their text resolution,
+if a wheel-specific consumer is found. Leave the stream selector alone. This is a
+candidate design, not a proven write path.
+
+- **(a) Fake return from `station_current_track`: no.** It would be consumed as the
+  full stream, including virtual calls and the mutating helper above (0x6AE1341,
+  0x4A2DF27). The text remap is also not a `hash → text object` map. The reader
+  at 0x1F6B407–0x1F6B4BB loads a dynamic group count and base, probes
+  `(hash >> 7) & (groups-1)`, and compares the low 7 bits in 16 control bytes per
+  0x190-byte group. The `vpsignb`/`vpmovmskb` at 0x1F6B479–0x1F6B484 stops on
+  a `0x80` control byte. Capacity is `groups * 16` physical slots
+  (256 at the 16 groups recorded earlier); that does not establish spare capacity
+  or an insertion protocol. Each slot points to `{u32 replacement_hash, u32 mask}`
+  entries, filtered by `(mask & ~textMask) == 0` and nonzero replacement
+  (0x1F6B505–0x1F6B535). The replacement still goes through the text stores
+  (0x1F6B835 → 0x1F6B550 → 0x1F6B60F or 0x1F6B6B6).
+  The game initializes the table header at 0x4096D03. Its loader passes the
+  table address through the `pmt` descriptor at 0x3E46FB7–0x3E46FED, from a
+  path that locks/unlocks 0xE76B330 at 0x7C4479B/0x7C4483E. The ordinary read
+  path at 0x1F6B407–0x1F6B535 takes no such lock. The table's registered
+  cleanup (0x3D3C3B2–0x3D3C3B9) writes `0x80`, frees entry arrays and frees/zeros
+  the groups at 0x8BC5773–0x8BC578B and 0x8BC5A1D–0x8BC5A28. We have not
+  proved insertion, growth, or lifetime rules for foreign entries. Even spare
+  slots would not make publishing external pointers safe.
+- **(b) Repoint the real text objects: possible in principle, poor default.**
+  Unrelated callers of the same hash/store resolve the same text object
+  (0x1F6B60F/0x1F6B6B6 → 0x8BE9B30; the text object reads its string at
+  0x8BCDBE0). Old overrides must be restored as the song changes, including
+  shared artist keys and potentially multiple stores. Any other station or UI
+  rendering the same keys can pick up our strings. The earlier 53 rewrites in 30 s
+  rule out fighting the UI pair directly. Repointing text avoids that specific
+  fight, but there may still be a frame with stock/mixed metadata at a marker
+  transition, or cached text until a refresh; those are live questions.
+- **Lifecycle and updates:** a clean stop of a future override must restore the
+  original result/text path and leave the game's normal label working, even
+  mid-song. A payload crash cannot run its cleanup: (b) can leave shared text
+  pointers changed; (a) can leave an invalid stream in use or entries the game's
+  cleanup tries to free. For the wheel-scoped candidate, stale custom text after a
+  crash is still a risk unless the in-game path expires back to stock without the
+  payload, and any cached strings must remain valid until the game releases them.
+  Updates can move the natives, change the vtable/clock or replace the UI consumer;
+  require unique signatures, live data checks and a fresh `trackinfo` comparison
+  before considering writes on a new build.
+
+**Read-only live check:** `src/game/track_info.*` emulates stream selection, the
+known virtual clock and marker hashes. `track_info.*` signatures are exported for
+the probe; the playback payload does not consume them. The probe samples once per
+second for up to 10 minutes, or until `probe-quit`. Use a stock station in a
+vehicle with the wheel open (without the no-track hook for that station). Set
+`probe-mode.txt` to `trackinfo` and leave `probe-arg.txt` empty. Compare
+`trackinfo: song "Title" / "Artist" (marker N)` against the wheel before and after
+a song change. The probe uses `findTextObjects` and the known text-object vtable
+to find a readable string (up to 95 bytes) for each hash. It walks the stores
+only on a changed song pair and reuses unchanged text. `(unresolved)` means the
+walk found no readable matching string; `ui unavailable` is normal without a UI address.
+
+For an exact hash comparison, supply the current session's **title word address**
+in hex in `probe-arg.txt`. If the address is unknown, use the read-only `heapscan`
+mode with the two emulated hashes on separate lines of `probe-arg.txt`; look for
+adjacent title and artist hits four bytes apart while the wheel displays that song.
+Return to `trackinfo` with just that address and expect `emu TITLE/ARTIST | ui
+TITLE/ARTIST MATCH` during settled playback across a song change. A one-sample
+`DIFF` at the transition may be the UI's refresh lag; sustained `DIFF`, `unknown
+clock`, or an unreadable supplied address needs the logged addresses, status and
+hashes checked. Re-find the address after a game restart. The probe does not
+acquire the game's stream lock; it samples the native's repeated clock reads as
+one snapshot and reports unreadable data rather than guessing.
 
 ## Album art (read side mapped; write side = phase 3)
 

@@ -70,7 +70,8 @@ bool NativeSink::resolve() {
               {"station_current_track", &a_.currentTrack}, {"text_store.count", &a_.tCount},
               {"text_store.bitmap", &a_.tBitmap},      {"text_store.pool", &a_.tPool},
               {"text_store.stride", &a_.tStride},      {"pad0", &a_.pad0},
-              {"pad.held", &a_.padHeld},               {"callback_vtable", &a_.cbVtable}};
+              {"pad.held", &a_.padHeld},               {"callback_vtable", &a_.cbVtable},
+              {"radio_mgr.tuned", &a_.tuned},           {"text_object_vtable", &a_.textVtable}};
     for (const auto& x : tk)
       if (!sigs_.get(x.n, *x.v)) {
         logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
@@ -306,7 +307,7 @@ void NativeSink::stepTakeover(double now) {
     t.count = uint32_t(a_.count), t.list = uint32_t(a_.list), t.wheel = uint32_t(a_.wheel);
     t.callbacks = uint32_t(a_.callbacks), t.asset = uint32_t(a_.asset);
     t.currentTrack = kModuleBase + a_.currentTrack;
-    t.textVtable = kModuleBase + kTextObjectVtable;
+    t.textVtable = kModuleBase + a_.textVtable;
     t.text = {kModuleBase + a_.tCount, kModuleBase + a_.tBitmap, kModuleBase + a_.tPool, kModuleBase + a_.tStride};
     tk_ = std::make_unique<StationTakeover>(mem_, t, block_, hash_);
     tkTextGen_ = 0, tkWhy_ = nullptr;
@@ -348,7 +349,7 @@ void NativeSink::stepTakeover(double now) {
 
 // The radio wheel is open (its script's station callback is registered: count > 0 and an entry
 // of the callback class; none for the weapon wheel, phone, map or pause menu) and our station is
-// the one tuned / highlighted in it ([mgr+0xF68]).
+// the one tuned / highlighted in it.
 bool NativeSink::wheelOnOurs() {
   uint64_t mgr = 0, arr = 0, tuned = 0;
   uint32_t count = 0;
@@ -364,7 +365,7 @@ bool NativeSink::wheelOnOurs() {
     uint64_t vt = 0;
     open = ent[i] && mem_.read(ent[i], &vt, 8) && vt == kModuleBase + a_.cbVtable;
   }
-  return open && mem_.read(mgr + kOffTuned, &tuned, 8) && tuned == tk_->station();
+  return open && mem_.read(mgr + a_.tuned, &tuned, 8) && tuned == tk_->station();
 }
 
 // Every 20 ms with the station ours: the wheel state, and the pad only while it matters.

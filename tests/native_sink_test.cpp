@@ -126,7 +126,7 @@ static const char kSigs[] =
     "radio_mgr.list=0x40\nstation.asset=0x368\nimage.bss_end=0xe7c54e8\n"
     "import.sceKernelMprotect=0xa3ea9a8\nimport.__error=0xa3ea5f0\n# comment\nbad line\n";
 
-static SigValues sigs(const char* extra = "") {
+static SigValues sigs(const std::string& extra = {}) {
   SigValues s;
   CHECK(s.parse(std::string(kSigs) + extra));
   return s;
@@ -286,11 +286,18 @@ int main() {
     g.put<uint64_t>(B + VT, B + GEN);
   }
 
-  {  // takeover on, but a signature file without its values: refuses to start, writes nothing
+  const std::string takeoverSigs =
+      "radio_mgr.wheel=0x964\nradio_mgr.callbacks=0xd78\nstation_current_track=0x1b482b0\n"
+      "text_store.count=0xa0000\ntext_store.bitmap=0xa0008\ntext_store.pool=0xa0010\n"
+      "text_store.stride=0xa0018\npad0=0xadb0000\npad.held=0x30\ncallback_vtable=0xa2ee5a8\n";
+  const char* tunedSig = "radio_mgr.tuned=0xf68\n";
+  const char* textVtableSig = "text_object_vtable=0xa3b7d20\n";
+  for (const auto& values : {std::string{}, takeoverSigs + tunedSig, takeoverSigs + textVtableSig}) {
+    // Missing the takeover signatures, or either new value on its own: refuses to start, writes nothing.
     FakeKernel k12;
     FakeGame g12(k12);
     setupGame(g12, k12);
-    NativeSink s12(g12, k12, sigs());
+    NativeSink s12(g12, k12, sigs(values));
     s12.setTakeover(true);
     PcmPipeline p12(48000, {48000, 2});
     const int w = g12.writes;
@@ -301,10 +308,7 @@ int main() {
     FakeKernel k13;
     FakeGame g13(k13);
     setupGame(g13, k13);
-    NativeSink s13(g13, k13,
-                   sigs("radio_mgr.wheel=0x964\nradio_mgr.callbacks=0xd78\nstation_current_track=0x1b482b0\n"
-                        "text_store.count=0xa0000\ntext_store.bitmap=0xa0008\ntext_store.pool=0xa0010\n"
-                        "text_store.stride=0xa0018\npad0=0xadb0000\npad.held=0x30\ncallback_vtable=0xa2ee5a8\n"));
+    NativeSink s13(g13, k13, sigs(takeoverSigs + tunedSig + textVtableSig));
     fakeTime(s13);
     s13.setTakeover(true);
     PcmPipeline p13(48000, {48000, 2});
