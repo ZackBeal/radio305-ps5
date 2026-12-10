@@ -325,6 +325,7 @@ push off the mixer callback. No live experiment is needed for that no-go.
 - **Talk stations:** marker 3102 had no title text, only the artist line "Hit The Bricks". The user confirmed it's a talk-show station: its wheel line shows the show's name alone. So a segment's `<id>s` text may not exist; a song-line override must handle a missing title (and leave talk stations alone).
 - While the wheel is open the station clock stands still (slow motion); harmless.
 - Not checked: the wheel UI object's own pair (`ui unavailable`, no heapscan this time). With 5/5 text matches the chain marker → hashes → wheel text is confirmed in practice; the exact instruction that copies the pair into the UI object is still unproven statically.
+- **Wired in (2026-12-10, host-tested):** `NativeSink::gapFor(bssEnd, i)` gives the four windows in this order; `BlockMapper` picks the first that reads all zero before writing anything (none free = refused, as before).
 - **Bootstrap fallback windows, live (`peek`, 16:51):** 0xEBC5D00 (current, cleaned after use), 0xEBC5B00, 0xEBC5F00, 0xEBC5800 (absolute): all 256 bytes zero.
 - Raw log: `<ps5-work>/radio-probe.trackinfo-20261210.log` (local, not in the repo).
 

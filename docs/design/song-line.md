@@ -113,6 +113,18 @@ Both ranges are free today (the name buffers end at +0x30800; the takeover state
     Rollback: stop the payload cleanly, then restart with `song_line=0`.
 3. **Default on** once it's proven; docs.
 
+## Stage 2 live result (2026-12-10 17:29–17:35): v1 can't refresh the line
+
+- With `song_line=1`, the first song appeared in the game's own line ("song line active" 6 s after start, the name text reduced to "Spotify" + hint).
+- **After that the line never changed.** Not with the wheel open on skips (each skip published new strings and queued a label refresh), not after closing and reopening the wheel, not after scrolling away and back. It kept showing the first song.
+- **Conclusion:** the game copies the song strings when it first resolves a title/artist hash pair, and doesn't read them again while that pair stays the same. Swapping the text behind unchanged hashes (the core of v1) can't refresh it.
+  - miami-ytradio confirms this indirectly: it forces a re-read by making the hashes change, alternating the marker ID (see `docs/research/miami-ytradio.md`).
+- **No bug after all (most likely):** the peek showed the text objects on slot 0 ("The Box" / Roddy Ricch) and "Dancing Queen" / ABBA in slot 1. Two consecutive publishes, the last one being the switch back from Local to Spotify, so the pointers were right. The run's log was lost to the restart (the log is truncated at each start), so this can't be confirmed; v2 logs one line per publish / hide.
+- **Rollback:**
+  - the clean stop restored both originals and cleared the journal (checked with `peek`);
+  - the radio runs with `song_line=0` again (the old layout).
+- **Next:** v2 (below, question 2): our station's song-text natives return a hash pair that changes with every song of ours.
+
 ## Stage 0 result (live, 2026-12-10 17:13–17:24)
 
 - 10 minutes tuned to our station, `song_line=0`, radio-probe `trackinfo`: three Thrillbilly streams ("Freewheel Burning" / JUDAS PRIEST 1440, "Master Of Puppets" / METALLICA 1409, "Payback" / SLAYER 1415).
