@@ -34,6 +34,7 @@
 #include "../game/sig_values.hpp"
 #include "../game/station_takeover.hpp"
 #include "../game/trigger_gesture.hpp"
+#include "../game/wheel_refresh.hpp"
 #include "sinks.hpp"
 
 namespace sr {
@@ -80,6 +81,10 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel
   // (TriggerGesture). The handler runs on its own thread, never on the audio one.
   void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
+  // The trigger hint line (the game's button glyphs) under the song; off = plain text only.
+  void setHint(bool on) { hint_ = on; ++textGen_; }
+  // Rebuild the open wheel's label when our text changes (WheelRefresh): Off, Watch (log only), On.
+  void setLiveLabel(WheelRefresh::Mode m) { liveLabel_ = m; }
   // Channels behind the station (> 1 adds the L2+R2 hint to the station's text).
   void setChannelCount(int n) { channels_ = n; ++textGen_; }
   bool installed() const { return block_ != 0; }
@@ -105,6 +110,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
     uint64_t bssEnd = 0, gotMprot = 0, gotErr = 0;
     uint64_t wheel = 0, callbacks = 0, currentTrack = 0, tCount = 0, tBitmap = 0, tPool = 0, tStride = 0;  // takeover
     uint64_t pad0 = 0, padHeld = 0, cbVtable = 0;                                                         // input
+    uint64_t events = 0;  // live label (optional)
   };
   void stepTakeover(double now);
   void pollInput(double now);
@@ -137,6 +143,11 @@ class NativeSink final : public PcmSink, public MetadataSink {
   double nextPoll_ = 0;
   bool wasOpen_ = false;
   std::function<void(TriggerGesture::Event)> onInput_;
+  std::atomic<bool> hint_{true};
+  WheelRefresh::Mode liveLabel_ = WheelRefresh::Mode::On;
+  std::unique_ptr<WheelRefresh> wr_;
+  uint64_t pendGen_ = 0;  // the text generation waiting to settle, since pendSince_
+  double pendSince_ = 0;
   std::thread inputThread_;
   std::mutex inputMu_;
   std::condition_variable inputCv_;

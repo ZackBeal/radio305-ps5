@@ -173,6 +173,11 @@ static void testLibrary(const std::string& r) {
   rmdir((r + "/Spotify").c_str());
   lib2.scan(r, {}, "Spotify", art);
   CHECK(lib2.folders()[0].shown == "Spotify" && lib2.folders()[0].cover == art);
+  // Without VI-Patch the songs right in radio/ get our own name (local_name).
+  MusicLibrary lib3;
+  lib3.setRootName("Local");
+  lib3.scan(r, {}, "Spotify", {});
+  CHECK(lib3.folders().size() == 3 && lib3.folders()[1].name == "Local" && lib3.folders()[1].shown == "Local");
 }
 
 struct RecMeta : MetadataSink {
@@ -214,7 +219,7 @@ static void testSwitch(const std::string& r) {
   FilePlayer files(lib, [&](const NowPlaying& np) {
     if (swp) swp->onFileTrack(np);
   });
-  StationSwitch sw(lib, files, pipe, {&out}, nullptr, {}, "");
+  StationSwitch sw(lib, files, pipe, {&out}, {}, {}, "");
   swp = &sw;
   RecSpotify sp;
   sw.setSpotify(&sp, &muted);
@@ -270,6 +275,19 @@ static void testSwitch(const std::string& r) {
   CHECK(sp.plays == 1);
   sw.selectFolder(5);  // out of range: ignored
   CHECK(sw.folder() == 0);
+
+  // L2+R2 (nextFolder): every channel in turn, back to Spotify; the choice is remembered.
+  const std::string mem = r + "/last-channel.txt";
+  sw.setRememberPath(mem);
+  sw.setPaused(false);
+  sw.nextFolder();
+  CHECK(sw.folder() == 1);
+  sw.nextFolder();
+  CHECK(sw.folder() == 2);
+  CHECK(lib.startFolder(mem) == 2);
+  sw.nextFolder();
+  CHECK(sw.folder() == 0 && !muted);
+  CHECK(lib.startFolder(mem) == 0);
 
   running = false;
   ft.join();

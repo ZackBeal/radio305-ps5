@@ -141,6 +141,11 @@ int main() {
   tk.setText("Spotify", "Master of Puppets", "Metallica");
   tk.step(t += 0.01);
   CHECK(nameShown(g) == "Spotify~n~Master of Puppets~n~Metallica" && g.get<uint64_t>(TEXTOBJ + 8) != p0);
+  {  // an open wheel still holding the old pointer reads the new song too
+    std::string old;
+    for (uint64_t a = p0; char c = char(g.get<uint8_t>(a)); ++a) old += c;
+    CHECK(old == "Spotify~n~Master of Puppets~n~Metallica");
+  }
   // the same text again: no writes
   int w0 = g.writes;
   tk.step(t += 0.01);

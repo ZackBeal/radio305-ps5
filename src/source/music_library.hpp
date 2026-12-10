@@ -33,13 +33,17 @@ class MusicLibrary {
 
   // radioDir: /data/vi-patch/radio. extraRoots: USB radio dirs. spotifyName: folder 0.
   // spotifyCover: cover for folder 0 when radio/<spotifyName>/ has none (last album art).
+  // The name of the songs right in radio/ (default "Custom", VI-Patch's); call before scan.
+  void setRootName(std::string n) { if (!n.empty()) rootName_ = std::move(n); }
   void scan(const std::string& radioDir, const std::vector<std::string>& extraRoots, const std::string& spotifyName,
             const std::vector<uint8_t>& spotifyCover);
   // radio/folders.txt + radio/covers/<k>.rgba, exactly as VI-Patch's player writes them.
   bool writeForVipatch(std::string& err) const;
   // The folder VI-Patch starts on at game start: last-folder.txt by shown name,
   // else the first folder with songs (its fic_load).
-  int startFolder() const;
+  // The folder to start on: the one named in lastFile (default radio_dir/last-folder.txt,
+  // VI-Patch's), if it still exists and can play; else Spotify.
+  int startFolder(const std::string& lastFile = "") const;
 
   const std::vector<MusicFolder>& folders() const { return folders_; }
   const RadioSettings& settings() const { return settings_; }
@@ -47,6 +51,7 @@ class MusicLibrary {
 
  private:
   void scanDir(const std::string& dir, const std::string& folderName);
+  std::string rootName_ = "Custom";
   int folderIndex(const std::string& name);
   void stationInfo(MusicFolder& f) const;
 

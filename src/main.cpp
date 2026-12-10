@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
 
   // what the controls act on (set once the source runs)
   std::atomic<sr::Controllable*> target{nullptr};
-  std::atomic<sr::StationSwitch*> stations{nullptr};  // music=1: Spotify + VI-Patch's music folders
+  std::atomic<sr::StationSwitch*> stations{nullptr};  // music=1: Spotify + the music folders
 
   // ---- sink ----
   std::unique_ptr<sr::GameMemory> gameMem, nativeMem;
@@ -165,12 +165,20 @@ int main(int argc, char** argv) {
       }
       native->setTakeover(true);
       native->setStationHash(cfg.radioStation);
-      native->setOnInput([&target](sr::TriggerGesture::Event e) {  // the wheel's L2 / R2 on our station
+      native->setHint(cfg.wheelHint);
+      native->setLiveLabel(cfg.liveLabel == 0 ? sr::WheelRefresh::Mode::Off
+                           : cfg.liveLabel == 1 ? sr::WheelRefresh::Mode::Watch
+                                                : sr::WheelRefresh::Mode::On);
+      native->setOnInput([&target, &stations](sr::TriggerGesture::Event e) {  // the wheel's triggers on our station
+        if (e == sr::TriggerGesture::Event::NextChannel) {
+          if (auto* s = stations.load()) s->nextFolder();
+          else sr::logf("native: L2+R2: only one channel (Spotify; music=0 or not sink=net)");
+          return;
+        }
         auto* t = target.load();
         if (!t) return;
         if (e == sr::TriggerGesture::Event::Next) t->next();
         else if (e == sr::TriggerGesture::Event::Previous) t->previous();
-        else sr::logf("native: L2+R2: only one channel so far (Spotify)");
       });
       sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x unlocked, named and labelled by us (no VI-Patch)",
                cfg.volume, cfg.boostDb, cfg.radioStation);
@@ -274,14 +282,17 @@ int main(int argc, char** argv) {
     for (auto* m : meta) m->onNowPlaying({cfg.title, cfg.artist, "", "", "wav", 0});
     wav->run(pipe, g_running);
   } else if (cfg.source == "net") {
-    // music=1: Spotify becomes folder 0 of VI-Patch's Custom radio, the music folders
-    // follow (we write folders.txt as VI-Patch's player would; L3 switches).
+    // music=1: Spotify is channel 0, the music folders follow. With VI-Patch: on its Custom
+    // radio (we write folders.txt as VI-Patch's player would; L3 switches). Without it
+    // (sink=native vipatch=0): on our station, L2+R2 switches, the choice is remembered.
     std::unique_ptr<sr::MusicLibrary> lib;
     std::unique_ptr<sr::FilePlayer> files;
     std::unique_ptr<sr::StationSwitch> sw;
     std::thread filesThread;
     std::vector<sr::MetadataSink*> spotifyMeta = meta;
-    if (cfg.music && vipatch) {
+    const bool ownChannels = native && !vipatch;
+    const std::string lastChannel = std::string(sr::kDataDir) + "/last-channel.txt";
+    if (cfg.music && (vipatch || ownChannels)) {
       const std::string coverPath = std::string(sr::kDataDir) + "/spotify-cover.rgba";
       std::string last;
       std::vector<uint8_t> lastCover;
@@ -289,6 +300,7 @@ int main(int argc, char** argv) {
       std::vector<std::string> usb;
       for (int u = 0; u < 8; ++u) usb.push_back("/mnt/usb" + std::to_string(u) + "/radio");
       lib = std::make_unique<sr::MusicLibrary>();
+      if (ownChannels) lib->setRootName(cfg.localName);
       lib->scan(cfg.radioDir, usb, cfg.spotifyFolder, lastCover);
       for (size_t k = 0; k < lib->folders().size(); ++k) {
         const auto& f = lib->folders()[k];
@@ -297,11 +309,24 @@ int main(int argc, char** argv) {
                  f.cover.empty() ? "VI icon" : "yes");
       }
       std::string err;
-      if (!lib->writeForVipatch(err)) sr::logf("radio: %s", err.c_str());
+      if (vipatch && !lib->writeForVipatch(err)) sr::logf("radio: %s", err.c_str());
+      sr::StationSwitch::Display show;
+      if (vipatch) {
+        show.setName = [vipatch](const std::string& n) { vipatch->setStation(n); };
+        show.setBoostDb = [vipatch](float db) { vipatch->setBoostDb(db); };
+        show.folderPicture = [vipatch] { vipatch->clearCover(); };
+      } else {
+        show.setName = [native](const std::string& n) { native->setChannel(n); };
+        show.setBoostDb = [native](float db) { native->setBoostDb(db); };
+        int playable = 0;
+        for (const auto& f : lib->folders()) playable += f.spotify || !f.tracks.empty();
+        native->setChannelCount(playable);
+        sr::logf("radio: %d channel(s) on our station; L2+R2 switches", playable);
+      }
       files = std::make_unique<sr::FilePlayer>(*lib, [&](const sr::NowPlaying& np) {
         if (auto* s = stations.load()) s->onFileTrack(np);
       });
-      sw = std::make_unique<sr::StationSwitch>(*lib, *files, pipe, meta, vipatch,
+      sw = std::make_unique<sr::StationSwitch>(*lib, *files, pipe, meta, std::move(show),
                                                sr::StationSwitch::Gains{cfg.boostDb, cfg.musicBoostDb}, coverPath);
       spotifyMeta = {&sw->spotifyMeta()};
       filesThread = std::thread([&] { files->run(pipe, g_running); });
@@ -317,12 +342,18 @@ int main(int argc, char** argv) {
     }
     if (sw) {
       sw->setSpotify(spotify, &net.muted);
-      sw->start(lib->startFolder());
+      if (ownChannels) {
+        sw->setRememberPath(lastChannel);
+        sw->start(lib->startFolder(lastChannel));
+      } else {
+        sw->start(lib->startFolder());
+      }
       stations = sw.get();
       // A new game starts on VI-Patch's last-folder.txt choice: follow it.
-      vipatch->setOnRingReady([&] {
-        if (auto* s = stations.load()) s->selectFolder(lib->startFolder());
-      });
+      if (vipatch)
+        vipatch->setOnRingReady([&] {
+          if (auto* s = stations.load()) s->selectFolder(lib->startFolder());
+        });
       target = sw.get();
     } else {
       target = spotify;

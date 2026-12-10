@@ -17,6 +17,9 @@
 //   radio_station=thrillbilly sink=native: the hidden station we take over: thrillbilly
 //                             (Thrillbilly Mud Club Radio, default), vault (The Vault Radio,
 //                             unproven) or a station name hash in hex
+//   wheel_hint=1              sink=native vipatch=0: the L2/R2 button hint under the song
+//   live_label=1              sink=native vipatch=0: the open wheel shows a new song / channel at
+//                             once (one queued "select" event); watch = log only, 0 = off
 //   wav=/data/spotify-radio/test.wav
 //   title=...  artist=...     wheel label for the wav source
 //   cover=/data/spotify-radio/cover.jpg   wheel icon for tone/wav (Spotify uses album art)
@@ -36,6 +39,8 @@
 //   radio_dir=/data/vi-patch/radio
 //   spotify_folder=Spotify    the Spotify folder's name on the wheel (a radio_dir/<name>/ folder
 //                             can hold its station.txt and cover.png)
+//   local_name=Local          the channel name of the songs right in radio_dir (without VI-Patch;
+//                             with it they stay "Custom", VI-Patch's name)
 //   music_boost_db=0          make-up gain for music files (boost_db is Spotify's)
 #include <cstdint>
 #include <string>
@@ -60,9 +65,12 @@ struct Config {
   std::string sigs = "/data/sr/gta6-sigs.txt";  // sink=native: sigscan export of the game's addresses
   int nativeStation = -1;  // sink=native: station sound id to play on (-1 = the hidden station, -2 = tuned)
   bool vipatch = true;     // sink=native: VI-Patch unlocks/labels the station (stage 1); 0 = we do
+  bool wheelHint = true;
+  int liveLabel = 2;                    // live_label=1 (2 = default on) | watch (1: log only) | 0                // wheel_hint=0: no trigger glyph line under the song
   uint32_t radioStation = 0xFD094486u;  // sink=native: the hidden station taken over (Thrillbilly)
   std::string radioDir = "/data/vi-patch/radio";
   std::string spotifyFolder = "Spotify";
+  std::string localName = "Local";
   float musicBoostDb = 0.0f;
   std::string dns;  // DNS server for cover downloads (the payload has no resolver)
 

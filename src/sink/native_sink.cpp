@@ -64,6 +64,10 @@ bool NativeSink::resolve() {
         logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
         return false;
       }
+    if (liveLabel_ != WheelRefresh::Mode::Off && !sigs_.get("script_events", a_.events)) {
+      logf("native: signature value 'script_events' missing: no live label (the wheel shows a new song when reopened)");
+      liveLabel_ = WheelRefresh::Mode::Off;
+    }
   }
   // The bootstrap must fit in the bss's last page, after its end.
   const uint64_t gap = gapFor(a_.bssEnd), pageEnd = (a_.bssEnd + 0x3FFF) & ~0x3FFFull;
@@ -248,17 +252,26 @@ void NativeSink::stepTakeover(double now) {
     t.text = {kModuleBase + a_.tCount, kModuleBase + a_.tBitmap, kModuleBase + a_.tPool, kModuleBase + a_.tStride};
     tk_ = std::make_unique<StationTakeover>(mem_, t, block_, hash_);
     tkTextGen_ = 0, tkWhy_ = nullptr;
+    wr_.reset();
+    if (liveLabel_ != WheelRefresh::Mode::Off)
+      wr_ = std::make_unique<WheelRefresh>(
+          mem_, WheelRefresh::Addrs{kModuleBase + a_.events, kModuleBase + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
+          liveLabel_);
   }
   {
     std::lock_guard<std::mutex> l(textMu_);
-    if (tkTextGen_ != textGen_) {
+    // a change goes out once it has held for 0.1 s: a channel switch sets the name, then the song
+    // (one write, never "new channel / old song")
+    if (tkTextGen_ != textGen_ && pendGen_ != textGen_) pendGen_ = textGen_, pendSince_ = now;
+    if (tkTextGen_ != textGen_ && now - pendSince_ >= 0.1) {
       // the trigger hint with the game's own glyphs, as VI-Patch shows it (only when we handle them)
       std::string hint;
-      if (onInput_)
+      if (onInput_ && hint_)
         hint = channels_ > 1 ? "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Channel"
                              : "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip song";
       tk_->setText(channel_, title_, artist_, hint);
       tkTextGen_ = textGen_;
+      if (wr_) wr_->request();  // the open wheel keeps its label until told to rebuild it
     }
   }
   tkStatus_ = tk_->step(now);
@@ -294,12 +307,13 @@ void NativeSink::pollInput(double now) {
   const bool open = tkStatus_ == StationTakeover::Status::Active && wheelOnOurs();
   if (open != wasOpen_) logf("native: radio wheel %s on our station", open ? "open" : "closed");
   wasOpen_ = open;
+  uint32_t held = 0;
+  if (open || gesture_.active()) mem_.read(kModuleBase + a_.pad0 + a_.padHeld, &held, 4);
+  if (wr_) wr_->step(now, open, tk_ ? tk_->station() : 0, held);
   if (!open && !gesture_.active()) {
     gesture_.feed(int64_t(now * 1000), false, 0);
     return;
   }
-  uint32_t held = 0;
-  mem_.read(kModuleBase + a_.pad0 + a_.padHeld, &held, 4);
   const TriggerGesture::Event e = gesture_.feed(int64_t(now * 1000), open, held);
   if (e == TriggerGesture::Event::None) return;
   static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next channel"};

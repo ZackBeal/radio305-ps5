@@ -189,6 +189,16 @@ bool StationTakeover::writeText() {
     uint64_t vt = 0;
     if (m_.read(s_.textObj[i], &vt, 8) && vt == a_.textVtable) m_.write(s_.textObj[i] + 8, &p, 8);
   }
+  // An open wheel keeps the char* it read when it opened (live 2026-12-10: the song changed only
+  // after reopening), but reads the string itself every frame (radio-probe `nameupdate`): so the
+  // old buffer gets the new text too. A reader can never run off it: byte kTextMax-1 is always 0.
+  m_.write(buf(s_.active), t.c_str(), t.size() + 1);
+  {
+    uint64_t now = 0;
+    const bool rd = s_.nText && m_.read(s_.textObj[0] + 8, &now, 8);
+    logf("takeover: text written to both buffers (now %#llx%s): \"%.60s\"", (unsigned long long)(rd ? now : 0),
+         rd && now == p ? "" : ", NOT our pointer", t.c_str());
+  }
   s_.active = spare;
   save();
   shown_ = want_;

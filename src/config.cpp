@@ -34,6 +34,8 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "sigs") sigs = v;
   else if (key == "native_station") nativeStation = v.empty() ? -1 : v == "tuned" ? -2 : std::atoi(v.c_str());
   else if (key == "vipatch") vipatch = v != "0";
+  else if (key == "wheel_hint") wheelHint = v != "0";
+  else if (key == "live_label") liveLabel = v == "0" ? 0 : v == "watch" ? 1 : 2;
   else if (key == "radio_station") {
     if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
     else if (v == "vault") radioStation = 0x914C61B6u;
@@ -50,6 +52,7 @@ bool Config::set(const std::string& key, const std::string& v) {
   }
   else if (key == "radio_dir") radioDir = v;
   else if (key == "spotify_folder") spotifyFolder = v;
+  else if (key == "local_name") localName = v;
   else if (key == "music_boost_db") musicBoostDb = float(std::atof(v.c_str()));
   else if (key == "debug") debug = v == "1" || v == "true";
   else return false;

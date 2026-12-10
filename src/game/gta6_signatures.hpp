@@ -88,6 +88,10 @@ inline std::vector<Signature> signatures() {
        K::Rip, 37, 41, 0, true},
       {"wave_player_vtable", "48 8D 35 ?? ?? ?? ?? 48 C7 47 10 02 00 00 00", K::Rip, 3, 7, 0, true},
 
+      // Queued-script-event manager (the radio wheel's selections go through it): its dispatcher
+      // loads it and takes the lock at +0x10 (test al,al ; je ; mov r15,[rip+mgr] ; mov byte [rip+..],1 ;
+      // lea rdi,[r15+0x10])  (01.002.001: 0xE7688E0)
+      {"script_events", "84 C0 0F 84 ?? ?? ?? ?? 4C 8B 3D ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 01 49 8D 7F 10", K::Rip, 11, 15, 0, true},
       // Controllers: all four CPad::Update calls (lea rdi,[rip+pad_i] ; xor esi,esi ; call), then mov rdi,[rip+..]
       //   (01.002.001: pad 0 = 0xE063630, stride 0x5C0)
       {"pad0", "48 8D 3D ?? ?? ?? ?? 31 F6 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 31 F6 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 31 F6 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 31 F6 E8 ?? ?? ?? ?? 48 8B 3D", K::Rip, 3, 7, 0, true},

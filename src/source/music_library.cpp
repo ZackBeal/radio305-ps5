@@ -139,7 +139,7 @@ void MusicLibrary::scan(const std::string& radioDir, const std::vector<std::stri
   roots.insert(roots.end(), extraRoots.begin(), extraRoots.end());
   for (const auto& root : roots) {
     if (!isDir(root)) continue;
-    scanDir(root, "Custom");
+    scanDir(root, rootName_);
     for (const auto& n : listDir(root)) {
       const std::string p = root + "/" + n;
       if (n == spotifyName || n == "covers" || n.size() >= 64 || !isDir(p)) continue;
@@ -196,11 +196,11 @@ bool MusicLibrary::writeForVipatch(std::string& err) const {
   return true;
 }
 
-int MusicLibrary::startFolder() const {
+int MusicLibrary::startFolder(const std::string& lastFile) const {
   int k = 0;  // VI-Patch: the first folder with songs; Spotify (folder 0) always counts
   if (folders_.size() > 1) {
     std::string last;
-    if (readFile(radioDir_ + "/last-folder.txt", last)) {
+    if (readFile(lastFile.empty() ? radioDir_ + "/last-folder.txt" : lastFile, last)) {
       last = last.substr(0, last.find_first_of("\r\n"));
       for (size_t i = 0; i < folders_.size(); ++i)
         if (!last.empty() && folders_[i].shown == last && (folders_[i].spotify || !folders_[i].tracks.empty()))

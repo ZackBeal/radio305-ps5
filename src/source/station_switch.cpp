@@ -4,14 +4,13 @@
 
 #include "../art/cover_art.hpp"
 #include "../platform/platform.hpp"
-#include "../sink/vipatch_sink.hpp"
 
 namespace sr {
 
 StationSwitch::StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipeline& pipe,
-                             std::vector<MetadataSink*> outs, VipatchSink* vipatch, Gains gains,
+                             std::vector<MetadataSink*> outs, Display display, Gains gains,
                              std::string spotifyCoverPath)
-    : lib_(lib), files_(files), pipe_(pipe), outs_(std::move(outs)), vipatch_(vipatch), gains_(gains),
+    : lib_(lib), files_(files), pipe_(pipe), outs_(std::move(outs)), display_(std::move(display)), gains_(gains),
       spotifyCoverPath_(std::move(spotifyCoverPath)) {}
 
 void StationSwitch::setSpotify(Controllable* c, std::atomic<bool>* netMuted) {
@@ -58,10 +57,8 @@ void StationSwitch::onFileTrack(const NowPlaying& np) {
 void StationSwitch::enter(int k, bool announce) {
   const MusicFolder& f = lib_.folders()[size_t(k)];
   cur_ = k;
-  if (vipatch_) {
-    vipatch_->setStation(f.shown);
-    vipatch_->setBoostDb(f.spotify ? gains_.spotifyDb : gains_.musicDb);
-  }
+  if (display_.setName) display_.setName(f.shown);
+  if (display_.setBoostDb) display_.setBoostDb(f.spotify ? gains_.spotifyDb : gains_.musicDb);
   if (f.spotify) {
     files_.activate(-1);
     if (netMuted_) *netMuted_ = false;
@@ -78,7 +75,7 @@ void StationSwitch::enter(int k, bool announce) {
     resumeSpotify_ = false;
   } else {
     if (netMuted_) *netMuted_ = true;
-    if (vipatch_) vipatch_->clearCover();  // VI-Patch shows the folder's picture
+    if (display_.folderPicture) display_.folderPicture();  // VI-Patch shows the folder's picture
     files_.setPaused(userPaused_);
     files_.activate(k);
     if (announce) files_.reannounce();
@@ -103,6 +100,26 @@ void StationSwitch::selectFolder(int k) {
   }
   pipe_.requestFlush();  // the old folder's buffered audio must not play under the new name
   enter(k, true);
+  if (!rememberPath_.empty())
+    if (FILE* f = std::fopen(rememberPath_.c_str(), "wb")) {
+      std::fprintf(f, "%s\n", lib_.folders()[size_t(k)].shown.c_str());
+      std::fclose(f);
+    }
+}
+
+void StationSwitch::nextFolder() {
+  int k = -1;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    const int n = int(lib_.folders().size());
+    for (int i = 1; i < n && k < 0; ++i) {
+      const int c = (cur_ + i) % n;
+      const MusicFolder& f = lib_.folders()[size_t(c)];
+      if (f.spotify || !f.tracks.empty()) k = c;
+    }
+  }
+  if (k >= 0) selectFolder(k);
+  else logf("radio: L2+R2: no other channel to switch to");
 }
 
 void StationSwitch::next() {
