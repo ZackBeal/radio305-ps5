@@ -46,6 +46,20 @@ bool NativeSink::resolve() {
       logf("native: signature value '%s' missing (gta6-sigs.txt from sigscan export)", x.n);
       return false;
     }
+  if (takeover_) {
+    const struct {
+      const char* n;
+      uint64_t* v;
+    } tk[] = {{"radio_mgr.wheel", &a_.wheel},          {"radio_mgr.callbacks", &a_.callbacks},
+              {"station_current_track", &a_.currentTrack}, {"text_store.count", &a_.tCount},
+              {"text_store.bitmap", &a_.tBitmap},      {"text_store.pool", &a_.tPool},
+              {"text_store.stride", &a_.tStride}};
+    for (const auto& x : tk)
+      if (!sigs_.get(x.n, *x.v)) {
+        logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
+        return false;
+      }
+  }
   // The bootstrap must fit in the bss's last page, after its end.
   const uint64_t gap = gapFor(a_.bssEnd), pageEnd = (a_.bssEnd + 0x3FFF) & ~0x3FFFull;
   if (gap + 0x100 > pageEnd) {
@@ -76,7 +90,7 @@ int NativeSink::targetSoundId() {
     uint64_t asset = 0;
     uint32_t hash = 0;
     uint16_t id = 0;
-    if (st && mem_.read(st + a_.asset, &asset, 8) && asset && mem_.read(asset + 8, &hash, 4) && hash == kStationHash &&
+    if (st && mem_.read(st + a_.asset, &asset, 8) && asset && mem_.read(asset + 8, &hash, 4) && hash == hash_ &&
         mem_.read(st + 8, &id, 2))
       return id;
   }
@@ -93,7 +107,7 @@ bool NativeSink::install(double now) {
   if (gate_)
     if (const char* wait = gate_()) return why(wait);
   const int target = targetSoundId();
-  if (target < 0) return why("radio not loaded (no station 0xFD094486 in the list yet)");
+  if (target < 0) return why("radio not loaded (our station isn't in the list yet)");
   const uint64_t slotVa = kModuleBase + a_.vt, block = kModuleBase + blockFor(a_.bssEnd);
   uint64_t old = 0;
   if (!mem_.read(slotVa, &old, 8) || !old) return why("wave player slot 0 unreadable");
@@ -204,8 +218,45 @@ bool NativeSink::install(double now) {
   return true;
 }
 
+void NativeSink::setChannel(const std::string& name) {
+  std::lock_guard<std::mutex> l(textMu_);
+  channel_ = name;
+  ++textGen_;
+}
+
+void NativeSink::onNowPlaying(const NowPlaying& np) {
+  std::lock_guard<std::mutex> l(textMu_);
+  title_ = np.title, artist_ = np.artist;
+  ++textGen_;
+}
+
+// The station takeover, once our block is in the game: made per game session, stepped from
+// the sink thread (it throttles its own checks; a new song goes out at once).
+void NativeSink::stepTakeover(double now) {
+  if (!tk_) {
+    TakeoverAddrs t;
+    t.mgrGlobal = kModuleBase + a_.mgr;
+    t.count = uint32_t(a_.count), t.list = uint32_t(a_.list), t.wheel = uint32_t(a_.wheel);
+    t.callbacks = uint32_t(a_.callbacks), t.asset = uint32_t(a_.asset);
+    t.currentTrack = kModuleBase + a_.currentTrack;
+    t.textVtable = kModuleBase + kTextObjectVtable;
+    t.text = {kModuleBase + a_.tCount, kModuleBase + a_.tBitmap, kModuleBase + a_.tPool, kModuleBase + a_.tStride};
+    tk_ = std::make_unique<StationTakeover>(mem_, t, block_, hash_);
+    tkTextGen_ = 0, tkWhy_ = nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> l(textMu_);
+    if (tkTextGen_ != textGen_) tk_->setText(channel_, title_, artist_), tkTextGen_ = textGen_;
+  }
+  tkStatus_ = tk_->step(now);
+  if (tk_->why() != tkWhy_ && tk_->why()) logf("native: station takeover: %s", tk_->why());
+  tkWhy_ = tk_->why();
+}
+
 void NativeSink::uninstall() {
   if (!block_) return;
+  if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
+  tk_.reset();
   if (mem_.attached() && mem_.pid() == pid_) {
     const uint64_t slotVa = kModuleBase + a_.vt;
     uint64_t cur = 0;
@@ -246,6 +297,7 @@ void NativeSink::step(double now) {
     block_ = 0;
   }
   if (!block_) {
+    tk_.reset();  // a new block (or game) gets a new takeover; its saved state is in the block
     if (now >= nextTry_) {
       nextTry_ = now + 3;
       if (!install(now)) mem_.attach();  // a closed game can keep "reading" zeros: look it up again
@@ -283,6 +335,7 @@ void NativeSink::step(double now) {
     }
     lastCalls_ = calls, lastTick_ = tick;
   }
+  if (takeover_) stepTakeover(now);
   if (gainDirty_.exchange(false)) {
     const float g = float(volume_.load()) / 100.0f / 32768.0f;
     mem_.write(block_ + kOffState + offsetof(MixerState, gain), &g, 4);

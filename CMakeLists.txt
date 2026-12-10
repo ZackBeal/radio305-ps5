@@ -33,6 +33,9 @@ add_executable(spotify-radio
   src/game/ps5_game_kernel.cpp
   src/game/block_mapper.cpp
   src/game/sig_values.cpp
+  src/game/no_track.cpp
+  src/game/text_store.cpp
+  src/game/station_takeover.cpp
 )
 target_include_directories(spotify-radio PRIVATE src)
 find_package(Threads REQUIRED)
@@ -40,7 +43,7 @@ target_link_libraries(spotify-radio PRIVATE Threads::Threads)
 
 if(SR_PS5)
   # Read-only check of the GTA VI signature table against the running game (docs/native-radio-plan.md)
-  add_executable(radio-probe tools/radio-probe/probe.cpp src/game/ps5_game_memory.cpp src/art/bc7.cpp src/platform/platform.cpp)
+  add_executable(radio-probe tools/radio-probe/probe.cpp src/game/ps5_game_memory.cpp src/game/no_track.cpp src/art/bc7.cpp src/platform/platform.cpp)
   target_include_directories(radio-probe PRIVATE src)
   target_compile_definitions(radio-probe PRIVATE SR_PS5=1)
   set_target_properties(radio-probe PROPERTIES SUFFIX ".elf")
@@ -113,10 +116,20 @@ target_link_libraries(vipatch_sink_test PRIVATE Threads::Threads)
 add_test(NAME vipatch_sink COMMAND vipatch_sink_test)
 
 add_executable(native_sink_test tests/native_sink_test.cpp src/sink/native_sink.cpp src/game/sig_values.cpp src/game/block_mapper.cpp
+  src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp
   src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
 target_include_directories(native_sink_test PRIVATE src)
 target_link_libraries(native_sink_test PRIVATE Threads::Threads)
 add_test(NAME native_sink COMMAND native_sink_test)
+
+add_executable(no_track_test tests/no_track_test.cpp src/game/no_track.cpp)
+target_include_directories(no_track_test PRIVATE src)
+add_test(NAME no_track COMMAND no_track_test)
+
+add_executable(station_takeover_test tests/station_takeover_test.cpp src/game/station_takeover.cpp src/game/no_track.cpp
+  src/game/text_store.cpp src/platform/platform.cpp)
+target_include_directories(station_takeover_test PRIVATE src)
+add_test(NAME station_takeover COMMAND station_takeover_test)
 
 add_executable(bc7_test tests/bc7_test.cpp src/art/bc7.cpp src/art/cover_art.cpp src/platform/platform.cpp)
 target_include_directories(bc7_test PRIVATE src)

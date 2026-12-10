@@ -72,6 +72,20 @@ inline std::vector<Signature> signatures() {
 
       // Radio wave player vtable: slot 0 = GenerateFrame (01.002.001: vtable 0xA395598, slot 0 = 0x6049F0).
       // lea rsi,[rip+vt] ; mov qword [rdi+0x10],2  (the constructor)
+      // "Current track of a station" (rdi = station; NULL = no track): walks station+0x14/+0x18 from
+      // the end for a music stream (type & 0x1F == 1) that is playing. The wheel's now-playing line
+      // comes from it; all 19 callers handle NULL. A twin (0xF5F630) differs only in the tail
+      // (xor r14d,r14d here). (01.002.001: 0x1B482B0)
+      {"station_current_track",
+       "55 48 89 E5 41 56 53 48 83 3D ?? ?? ?? ?? 00 49 89 FE 0F 85 ?? ?? ?? ?? 49 8D 9E ?? ?? ?? ?? 48 89 DF E8 ?? ?? ?? ?? "
+       "41 8B 46 ?? 48 85 C0 74 ?? 49 8B 4E ?? 4C 8B 74 C1 F8 41 8B 96 ?? ?? ?? ?? 83 E2 1F 83 FA 01 75 ?? 41 8B 56 ?? "
+       "83 FA 05 74 ?? 83 FA 04 74 ?? 83 C2 FE 83 FA 03 76 ?? 48 FF C8 75 ?? 45 31 F6",
+       K::Match, 0, 0, 0, true},
+      // ...one of its callers: mov r14,[rax+0x1C0] ; ... ; mov rdi,r14 ; call <it> ; test rax,rax ; je
+      {"station_current_track",
+       "4C 8B B0 C0 01 00 00 4D 85 F6 0F 84 ?? ?? ?? ?? 4C 89 F7 E8 ?? ?? ?? ?? 48 85 C0 0F 85 ?? ?? ?? ?? 4C 89 F7 E8 ?? ?? ?? ?? "
+       "48 85 C0 74 ?? 8B 90 F8 00 00 00",
+       K::Rip, 37, 41, 0, true},
       {"wave_player_vtable", "48 8D 35 ?? ?? ?? ?? 48 C7 47 10 02 00 00 00", K::Rip, 3, 7, 0, true},
 
       // Controllers: all four CPad::Update calls (lea rdi,[rip+pad_i] ; xor esi,esi ; call), then mov rdi,[rip+..]

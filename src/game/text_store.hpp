@@ -1,0 +1,43 @@
+#pragma once
+// The game's localized text, looked up by hash the way the game does it (docs/gta6-radio-re.md,
+// "Station name"): a pool of text stores (signatures text_store.*; live ones marked in a bitmap),
+// each a Swiss table {u32 group count, u64 groups}; a group is 16 control bytes (h & 0x7F, high
+// bit = empty) and 16 slots {u32 key, u32 pad, u64 object}. A text object is {vtable, char*}:
+// redirecting its char* renames that text everywhere the game shows it.
+//
+// A full lookup touches every live store (~4,000 reads, ~0.8 s through the kernel on the
+// console), so TextObjectScan does it in slices: callers that also feed audio never stall.
+#include <cstdint>
+#include <vector>
+
+namespace sr {
+
+class GameMemory;
+
+struct TextStoreAddrs {  // absolute addresses of the globals (module base + signature value)
+  uint64_t count = 0, bitmap = 0, pool = 0, stride = 0;
+};
+
+class TextObjectScan {
+ public:
+  // Reads the pool's globals and live bitmap; false (and not running) if they aren't plausible.
+  bool begin(GameMemory& m, const TextStoreAddrs& a, uint32_t hash);
+  // Looks at up to maxStores more live stores; true once all have been seen (then not running).
+  bool step(GameMemory& m, unsigned maxStores);
+  bool running() const { return running_; }
+  const std::vector<uint64_t>& found() const { return found_; }
+
+ private:
+  bool running_ = false;
+  uint32_t hash_ = 0, count_ = 0, stride_ = 0, next_ = 0;
+  uint64_t pool_ = 0;
+  std::vector<uint8_t> bits_;
+  std::vector<uint64_t> found_;
+};
+
+// Every text object for `hash`, across all live stores, in one go (tools; not for audio threads).
+std::vector<uint64_t> findTextObjects(GameMemory& m, const TextStoreAddrs& a, uint32_t hash);
+
+constexpr uint64_t kTextObjectVtable = 0xA3B7D20;  // module-relative (01.002.001; checked live)
+
+}  // namespace sr

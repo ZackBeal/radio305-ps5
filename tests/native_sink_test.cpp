@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <string>
 #include <vector>
 
 #include "audio/pcm_pipeline.hpp"
@@ -117,12 +118,15 @@ static void setupGame(FakeGame& g, FakeKernel& k) {
   g.put<uint16_t>(st1 + 8, 52);
 }
 
-static SigValues sigs() {
+static const char kSigs[] =
+    "wave_player_vtable=0xa395598\nwave_player_generate=0x6049f0\nmixer=0xdd42b98\nmixer.pool=0x28\n"
+    "audio_engine=0xe7bb860\naudio_engine.tick=0x1548\nradio_mgr=0xdcec6c0\nradio_mgr.count=0x840\n"
+    "radio_mgr.list=0x40\nstation.asset=0x368\nimage.bss_end=0xe7c54e8\n"
+    "import.sceKernelMprotect=0xa3ea9a8\nimport.__error=0xa3ea5f0\n# comment\nbad line\n";
+
+static SigValues sigs(const char* extra = "") {
   SigValues s;
-  CHECK(s.parse("wave_player_vtable=0xa395598\nwave_player_generate=0x6049f0\nmixer=0xdd42b98\nmixer.pool=0x28\n"
-                "audio_engine=0xe7bb860\naudio_engine.tick=0x1548\nradio_mgr=0xdcec6c0\nradio_mgr.count=0x840\n"
-                "radio_mgr.list=0x40\nstation.asset=0x368\nimage.bss_end=0xe7c54e8\n"
-                "import.sceKernelMprotect=0xa3ea9a8\nimport.__error=0xa3ea5f0\n# comment\nbad line\n"));
+  CHECK(s.parse(std::string(kSigs) + extra));
   return s;
 }
 
@@ -310,6 +314,38 @@ int main() {
     open = true;
     s11.step(1103.1);
     CHECK(s11.installed());
+  }
+  {  // takeover on, but a signature file without its values: refuses to start, writes nothing
+    FakeKernel k12;
+    FakeGame g12(k12);
+    setupGame(g12, k12);
+    NativeSink s12(g12, k12, sigs());
+    s12.setTakeover(true);
+    PcmPipeline p12(48000, {48000, 2});
+    const int w = g12.writes;
+    CHECK(!s12.prepare(p12) && g12.writes == w);
+  }
+  {  // takeover on with all values: the mixer still installs; the takeover waits (no text store
+     // in this fake game) and its undo on uninstall leaves the game's slot as it was
+    FakeKernel k13;
+    FakeGame g13(k13);
+    setupGame(g13, k13);
+    NativeSink s13(g13, k13,
+                   sigs("radio_mgr.wheel=0x964\nradio_mgr.callbacks=0xd78\nstation_current_track=0x1b482b0\n"
+                        "text_store.count=0xa0000\ntext_store.bitmap=0xa0008\ntext_store.pool=0xa0010\n"
+                        "text_store.stride=0xa0018\n"));
+    fakeTime(s13);
+    s13.setTakeover(true);
+    PcmPipeline p13(48000, {48000, 2});
+    CHECK(s13.prepare(p13));
+    s13.step(1200);
+    s13.step(1203.1);
+    CHECK(s13.installed());
+    s13.onNowPlaying({"Song", "Artist", "", "", "id", 0});
+    s13.step(1205);
+    CHECK(s13.takeoverStatus() == StationTakeover::Status::Waiting);
+    s13.uninstall();
+    CHECK(g13.get<uint64_t>(B + VT) == B + GEN);
   }
   {  // the tuned station ([mgr+0xF68] -> sound id at +8); waits while nothing is tuned
     FakeKernel k10;

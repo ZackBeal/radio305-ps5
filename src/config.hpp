@@ -10,6 +10,13 @@
 //   native_station=31         sink=native: replace this station (sound id) instead of using the
 //                             hidden one, e.g. to test without VI-Patch's unlock; "tuned" =
 //                             whichever station is tuned when the mixer installs
+//   vipatch=1                 sink=native: VI-Patch unlocks the station and shows its label, icon
+//                             and controls (stage 1). 0 = no VI-Patch: we unlock the station, write
+//                             its name and song, and keep the game's own song line off it
+//                             (wheel controls and icon not yet without VI-Patch)
+//   radio_station=thrillbilly sink=native: the hidden station we take over: thrillbilly
+//                             (Thrillbilly Mud Club Radio, default), vault (The Vault Radio,
+//                             unproven) or a station name hash in hex
 //   wav=/data/spotify-radio/test.wav
 //   title=...  artist=...     wheel label for the wav source
 //   cover=/data/spotify-radio/cover.jpg   wheel icon for tone/wav (Spotify uses album art)
@@ -30,6 +37,7 @@
 //   spotify_folder=Spotify    the Spotify folder's name on the wheel (a radio_dir/<name>/ folder
 //                             can hold its station.txt and cover.png)
 //   music_boost_db=0          make-up gain for music files (boost_db is Spotify's)
+#include <cstdint>
 #include <string>
 
 namespace sr {
@@ -51,6 +59,8 @@ struct Config {
   bool music = true;
   std::string sigs = "/data/sr/gta6-sigs.txt";  // sink=native: sigscan export of the game's addresses
   int nativeStation = -1;  // sink=native: station sound id to play on (-1 = the hidden station, -2 = tuned)
+  bool vipatch = true;     // sink=native: VI-Patch unlocks/labels the station (stage 1); 0 = we do
+  uint32_t radioStation = 0xFD094486u;  // sink=native: the hidden station taken over (Thrillbilly)
   std::string radioDir = "/data/vi-patch/radio";
   std::string spotifyFolder = "Spotify";
   float musicBoostDb = 0.0f;

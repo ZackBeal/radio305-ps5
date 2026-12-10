@@ -127,8 +127,9 @@ int main(int argc, char** argv) {
   sr::VipatchSink* vipatch = nullptr;
   sr::NativeSink* native = nullptr;
   if (cfg.sink == "native") {
-    // Our own mixer in the game for the audio; VI-Patch still unlocks the station and shows
-    // its name and icon, so its sink runs in metadata-only mode beside it.
+    // Our own mixer in the game for the audio. vipatch=1 (stage 1): VI-Patch still unlocks the
+    // station and shows its name and icon, so its sink runs in metadata-only mode beside it.
+    // vipatch=0: our station takeover does that part too.
     gameMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
     nativeMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
     if (!gameMem || !nativeMem) {
@@ -153,17 +154,28 @@ int main(int argc, char** argv) {
     }
     native = ns.get();
     sink = std::move(ns);
-    vipatchMeta = std::make_unique<sr::VipatchSink>(*gameMem);
-    vipatchMeta->setAudio(false);
-    if (cfg.nativeStation == -1) {  // Custom: VI-Patch unlocks it, so it must hook slot 0 before us
-      auto* vp = vipatchMeta.get();
-      native->setInstallGate([vp]() -> const char* {
-        return vp->ringReady() ? nullptr : "waiting for VI-Patch's radio inject (it must hook the wave player first)";
-      });
+    if (!cfg.vipatch) {  // no VI-Patch: the station takeover is ours too
+      if (cfg.nativeStation != -1) {
+        sr::logf("native: vipatch=0 takes over the hidden station: native_station ignored");
+        native->setStation(-1);
+      }
+      native->setTakeover(true);
+      native->setStationHash(cfg.radioStation);
+      sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x unlocked, named and labelled by us (no VI-Patch)",
+               cfg.volume, cfg.boostDb, cfg.radioStation);
+    } else {
+      vipatchMeta = std::make_unique<sr::VipatchSink>(*gameMem);
+      vipatchMeta->setAudio(false);
+      if (cfg.nativeStation == -1) {  // Custom: VI-Patch unlocks it, so it must hook slot 0 before us
+        auto* vp = vipatchMeta.get();
+        native->setInstallGate([vp]() -> const char* {
+          return vp->ringReady() ? nullptr : "waiting for VI-Patch's radio inject (it must hook the wave player first)";
+        });
+      }
+      vipatchMeta->setVolume(cfg.volume);
+      vipatch = vipatchMeta.get();
+      sr::logf("native: volume %d, boost %+.1f dB (limited); label/icon via VI-Patch", cfg.volume, cfg.boostDb);
     }
-    vipatchMeta->setVolume(cfg.volume);
-    vipatch = vipatchMeta.get();
-    sr::logf("native: volume %d, boost %+.1f dB (limited); label/icon via VI-Patch", cfg.volume, cfg.boostDb);
   } else if (cfg.sink == "vipatch") {
     gameMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
     if (!gameMem) {
@@ -229,6 +241,7 @@ int main(int argc, char** argv) {
   sr::NotificationMetadataSink toast;
   std::vector<sr::MetadataSink*> meta{&toast};
   if (vipatch) meta.push_back(vipatch);
+  if (native && !vipatch) meta.push_back(native);  // vipatch=0: the song goes into our station's name
 
   if (cfg.source != "spotify" && !cfg.cover.empty()) {
     std::string bytes, err;

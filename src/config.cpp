@@ -33,6 +33,21 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "music") music = v != "0";
   else if (key == "sigs") sigs = v;
   else if (key == "native_station") nativeStation = v.empty() ? -1 : v == "tuned" ? -2 : std::atoi(v.c_str());
+  else if (key == "vipatch") vipatch = v != "0";
+  else if (key == "radio_station") {
+    if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
+    else if (v == "vault") radioStation = 0x914C61B6u;
+    else {
+      char* end = nullptr;
+      const unsigned long h = std::strtoul(v.c_str(), &end, 16);
+      if (!end || *end || !h || h > 0xFFFFFFFFul) {
+        logf("config: radio_station=%s: not thrillbilly, vault or a hex hash; using thrillbilly", v.c_str());
+        radioStation = 0xFD094486u;
+      } else {
+        radioStation = uint32_t(h);
+      }
+    }
+  }
   else if (key == "radio_dir") radioDir = v;
   else if (key == "spotify_folder") spotifyFolder = v;
   else if (key == "music_boost_db") musicBoostDb = float(std::atof(v.c_str()));

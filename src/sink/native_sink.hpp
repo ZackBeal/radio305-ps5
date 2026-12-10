@@ -12,11 +12,16 @@
 // (flush), other mods re-hooking and game restarts. On stop it puts the old pointer back and
 // disables the mixer; the block stays (the game's process owns it) for the next run.
 //
-// Target station: the hidden station 0xFD094486 (sound id read from the station list), whose
-// unlock, name and icon are still VI-Patch's (stage 1), or a fixed sound id for tests.
+// Target station: a hidden station (default Thrillbilly 0xFD094486; sound id read from the
+// station list), or a fixed sound id for tests. Its unlock, name and now-playing line are either
+// VI-Patch's (stage 1) or, with setTakeover(true), ours: StationTakeover (src/game/), which
+// this sink then also feeds with the track info (it is a MetadataSink too).
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -25,13 +30,14 @@
 #include "../game/game_kernel.hpp"
 #include "../game/game_memory.hpp"
 #include "../game/sig_values.hpp"
+#include "../game/station_takeover.hpp"
 #include "sinks.hpp"
 
 namespace sr {
 
-class NativeSink final : public PcmSink {
+class NativeSink final : public PcmSink, public MetadataSink {
  public:
-  static constexpr uint32_t kStationHash = 0xFD094486u;  // the hidden station Custom uses
+  static constexpr uint32_t kStationHash = 0xFD094486u;  // Thrillbilly Mud Club Radio (VI-Patch's Custom)
   static constexpr uint64_t kBlockSize = 0x40000;
   static constexpr uint64_t kOffState = 0x1000, kOffRing = 0x4000;
   static constexpr uint32_t kRingFrames = 16384;  // = mixer.c RING
@@ -60,6 +66,14 @@ class NativeSink final : public PcmSink {
   // slot 0 first; if it finds our mixer there it takes the game for another build and turns its
   // radio side off (no unlock refresh, label or L3). Called from the sink thread.
   void setInstallGate(std::function<const char*()> gate) { gate_ = std::move(gate); }
+  // Our own station takeover (unlock, name + song text, no game song line) instead of VI-Patch's.
+  // Set before start().
+  void setTakeover(bool on) { takeover_ = on; }
+  void setStationHash(uint32_t h) { hash_ = h; }
+  void setChannel(const std::string& name);  // first line of the station's name ("Spotify")
+  // MetadataSink: the song shown under the channel name (takeover only).
+  void onNowPlaying(const NowPlaying& np) override;
+  StationTakeover::Status takeoverStatus() const { return tkStatus_; }
   bool installed() const { return block_ != 0; }
   bool offAir() const { return offAir_; }
 
@@ -81,7 +95,9 @@ class NativeSink final : public PcmSink {
   struct Addrs {  // module-relative values from the signature table
     uint64_t vt = 0, gen = 0, mixer = 0, pool = 0, engine = 0, tick = 0, mgr = 0, count = 0, list = 0, asset = 0;
     uint64_t bssEnd = 0, gotMprot = 0, gotErr = 0;
+    uint64_t wheel = 0, callbacks = 0, currentTrack = 0, tCount = 0, tBitmap = 0, tPool = 0, tStride = 0;  // takeover
   };
+  void stepTakeover(double now);
   bool resolve();
   bool install(double now);
   bool writeFrames(const int16_t* f, uint32_t n);
@@ -95,6 +111,14 @@ class NativeSink final : public PcmSink {
   Addrs a_;
   bool resolved_ = false;
   int fixedStation_ = -1;
+  uint32_t hash_ = kStationHash;
+  bool takeover_ = false;
+  std::unique_ptr<StationTakeover> tk_;
+  std::atomic<StationTakeover::Status> tkStatus_{StationTakeover::Status::Waiting};
+  const char* tkWhy_ = nullptr;
+  std::mutex textMu_;  // the track info, from the metadata threads
+  std::string channel_ = "Spotify", title_, artist_;
+  uint64_t textGen_ = 1, tkTextGen_ = 0;
   std::function<const char*()> gate_;
   PcmPipeline* pipe_ = nullptr;
   std::thread thread_;

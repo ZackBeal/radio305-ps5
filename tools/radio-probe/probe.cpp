@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cctype>
 #include "game/game_memory.hpp"
+#include "game/no_track.hpp"
 
 extern "C" {
 typedef struct {
@@ -1389,6 +1390,92 @@ void streams(sr::GameMemory& m) {
   }
 }
 
+// ---- "no track" for the hidden station (mode "notrack"; src/game/no_track.*) ----
+// probe-arg.txt: "check" (read only: entry bytes, stub, counters), "test" (install, watch the
+// counters for 60 s, remove), "keep" (install and leave it), "remove".
+void noTrack(sr::GameMemory& m) {
+  char arg[16] = "check";
+  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+    if (std::fscanf(f, "%15s", arg) != 1) std::strcpy(arg, "check");
+    std::fclose(f);
+  }
+  const int pid = m.pid();
+  const uint64_t B = kBase + 0xE880000, kStub = B + 0x38000;
+  uint64_t fnRva = 0, mgrG = 0, oCount = 0, oList = 0, oAsset = 0, mgr = 0;
+  if (!need("station_current_track", fnRva) || !need("radio_mgr", mgrG) || !need("radio_mgr.count", oCount) ||
+      !need("radio_mgr.list", oList) || !need("station.asset", oAsset) || !rd(m, kBase + mgrG, mgr) || !mgr)
+    return;
+  const uint64_t fn = kBase + fnRva;
+  uint32_t n = 0;
+  rd(m, mgr + oCount, n);
+  uint64_t st = 0;
+  for (uint32_t i = 0; i < n && i < 512 && !st; ++i) {
+    uint64_t s = 0, a = 0;
+    uint32_t h = 0;
+    if (rd(m, mgr + oList + 8u * i, s) && s && rd(m, s + oAsset, a) && a && rd(m, a + 8, h) && h == 0xFD094486u) st = s;
+  }
+  const int prot = kernel_get_vmem_protection(pid, intptr_t(B), 0x1000);
+  uint8_t e8[8] = {};
+  const bool er = m.read(fn, e8, 8);
+  sr::NoTrackHook h(m, fn, kStub);
+  static const char* const kEntry[] = {"original", "OURS", "FOREIGN (another hook)", "unreadable"};
+  L("notrack: function %#llx entry %s %02x %02x %02x %02x %02x %02x %02x %02x = %s; station %#llx; block prot %d",
+    (unsigned long long)fn, er ? "" : "(read failed)", e8[0], e8[1], e8[2], e8[3], e8[4], e8[5], e8[6], e8[7],
+    kEntry[int(h.entry())], (unsigned long long)st, prot);
+  sr::NoTrackHook::Stats s;
+  if (prot == 7 && h.stats(s)) L("notrack: stub counters: calls %llu, null answers %llu, table %u", (unsigned long long)s.calls,
+                                 (unsigned long long)s.nulls, s.count);
+  if (!std::strcmp(arg, "check")) return;
+  if (!std::strcmp(arg, "remove")) {
+    std::string why;
+    return L("notrack: remove %s %s", h.remove(&why) ? "ok" : "FAILED:", why.c_str());
+  }
+  if (!st || prot != 7) return L("notrack: no hidden station or no block in this session: nothing done");
+  if (!countdown(probeDelay(), "no-track hook (open the wheel on Thrillbilly)")) return;
+  std::string why;
+  const double t0 = now();
+  if (!h.install({st}, &why)) return L("notrack: install FAILED: %s", why.c_str()), toast("Radio probe: no-track install failed");
+  L("notrack: installed in %.1f ms (entry now %s)", (now() - t0) * 1000.0, kEntry[int(h.entry())]);
+  toast("Radio probe: no-track hook on. Is the line under the station name empty?");
+  for (int t = 0; t < 60 && !quit(); t += 5) {
+    sleepS(5);
+    if (h.stats(s)) L("notrack: t=%2ds calls %llu, null answers %llu", t + 5, (unsigned long long)s.calls, (unsigned long long)s.nulls);
+  }
+  if (!std::strcmp(arg, "keep")) return L("notrack: left installed (keep)");
+  L("notrack: remove %s %s", h.remove(&why) ? "ok" : "FAILED:", why.c_str());
+  toast("Radio probe: no-track hook removed (the song line should come back)");
+}
+
+// ---- which module holds an address? (mode "vmwhere", read only: only the kernel's map) ----
+// probe-arg.txt: one address (hex). Logs the game's map entries within 64 MB below / 16 MB above
+// it, with protection and path, and the one that contains it.
+void vmWhere(sr::GameMemory& m) {
+  unsigned long long t = 0;
+  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+    if (std::fscanf(f, "%llx", &t) != 1) t = 0;
+    std::fclose(f);
+  }
+  if (!t) return L("vmwhere: probe-arg.txt needs an address");
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, m.pid()};
+  size_t sz = 0;
+  if (sysctl(mib, 4, nullptr, &sz, nullptr, 0) || !sz) return L("vmwhere: vmmap size failed (errno %d)", errno);
+  sz += sz / 4;
+  std::vector<uint8_t> mb(sz);
+  if (sysctl(mib, 4, mb.data(), &sz, nullptr, 0)) return L("vmwhere: vmmap read failed (errno %d)", errno);
+  int n = 0;
+  for (size_t o = 0; o + sizeof(kinfo_vmentry) <= sz;) {
+    const auto* e = reinterpret_cast<const kinfo_vmentry*>(mb.data() + o);
+    if (e->kve_structsize <= 0) break;
+    o += size_t(e->kve_structsize);
+    ++n;
+    const uint64_t s = e->kve_start, en = e->kve_end;
+    if (en + 0x4000000ull < t || s > t + 0x1000000ull) continue;
+    L("vmwhere: %#llx..%#llx prot %d off %#llx %s%s", (unsigned long long)s, (unsigned long long)en, e->kve_protection,
+      (unsigned long long)e->kve_offset, e->kve_path[0] ? e->kve_path : "(no path)", t >= s && t < en ? "   <== CONTAINS" : "");
+  }
+  L("vmwhere: %d map entries", n);
+}
+
 // ---- who points at an object? (mode "findptr", read only) ----
 // probe-arg.txt: "LO HI" (hex): finds 8-aligned qwords in [LO, HI) in the eboot's data+bss and
 // in the UI heap region 0xF000000000..0xF000D00000 (this session's), prints where.
@@ -1981,6 +2068,18 @@ int main() {
   }
   if (!std::strcmp(mode, "streams")) {
     streams(*mem);
+    L("done");
+    if (g_log) std::fclose(g_log);
+    return 0;
+  }
+  if (!std::strcmp(mode, "notrack")) {
+    noTrack(*mem);
+    L("done");
+    if (g_log) std::fclose(g_log);
+    return 0;
+  }
+  if (!std::strcmp(mode, "vmwhere")) {
+    vmWhere(*mem);
     L("done");
     if (g_log) std::fclose(g_log);
     return 0;
