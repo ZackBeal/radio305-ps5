@@ -29,12 +29,23 @@ add_executable(spotify-radio
   src/game/ps5_game_memory.cpp
   src/sink/vipatch_sink.cpp
   src/sink/vipatch_control.cpp
+  src/sink/native_sink.cpp
+  src/game/ps5_game_kernel.cpp
+  src/game/block_mapper.cpp
+  src/game/sig_values.cpp
 )
 target_include_directories(spotify-radio PRIVATE src)
 find_package(Threads REQUIRED)
 target_link_libraries(spotify-radio PRIVATE Threads::Threads)
 
 if(SR_PS5)
+  # Read-only check of the GTA VI signature table against the running game (docs/native-radio-plan.md)
+  add_executable(radio-probe tools/radio-probe/probe.cpp src/game/ps5_game_memory.cpp src/art/bc7.cpp src/platform/platform.cpp)
+  target_include_directories(radio-probe PRIVATE src)
+  target_compile_definitions(radio-probe PRIVATE SR_PS5=1)
+  set_target_properties(radio-probe PROPERTIES SUFFIX ".elf")
+  target_link_libraries(radio-probe PRIVATE kernel)
+
   target_compile_definitions(spotify-radio PRIVATE SR_PS5=1)
   set_target_properties(spotify-radio PROPERTIES SUFFIX ".elf")
   # libkernel provides sceKernelSendNotificationRequest
@@ -100,6 +111,24 @@ add_executable(vipatch_sink_test tests/vipatch_sink_test.cpp src/audio/pcm_pipel
 target_include_directories(vipatch_sink_test PRIVATE src)
 target_link_libraries(vipatch_sink_test PRIVATE Threads::Threads)
 add_test(NAME vipatch_sink COMMAND vipatch_sink_test)
+
+add_executable(native_sink_test tests/native_sink_test.cpp src/sink/native_sink.cpp src/game/sig_values.cpp src/game/block_mapper.cpp
+  src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
+target_include_directories(native_sink_test PRIVATE src)
+target_link_libraries(native_sink_test PRIVATE Threads::Threads)
+add_test(NAME native_sink COMMAND native_sink_test)
+
+add_executable(bc7_test tests/bc7_test.cpp src/art/bc7.cpp src/art/cover_art.cpp src/platform/platform.cpp)
+target_include_directories(bc7_test PRIVATE src)
+add_test(NAME bc7 COMMAND bc7_test ${CMAKE_SOURCE_DIR}/tests/assets/cover_src.jpg)
+
+add_executable(sig_scan_test tests/sig_scan_test.cpp src/game/sig_scan.cpp)
+target_include_directories(sig_scan_test PRIVATE src)
+add_test(NAME sig_scan COMMAND sig_scan_test)
+
+# Host RE tool: sigscan EBOOT find|xref|resolve (not part of the payload)
+add_executable(sigscan tools/sigscan/sigscan.cpp src/game/sig_scan.cpp)
+target_include_directories(sigscan PRIVATE src)
 
 add_executable(music_test tests/music_test.cpp src/source/audio_decoder.cpp src/source/decoders_impl.c
   src/source/music_library.cpp src/source/file_player.cpp src/source/station_switch.cpp

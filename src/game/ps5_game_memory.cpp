@@ -5,10 +5,14 @@
 #include <sys/sysctl.h>
 #include <sys/user.h>
 
+#include <time.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#include "../platform/platform.hpp"
 
 // VI-Patch uses OnionHEN's onion_proc_copyin/out. Under elfldr + ps5-payload-sdk
 // v0.50 the equivalent is kernel_proc_copyin/out from <ps5/kernel.h> (crt1.o):
@@ -20,11 +24,56 @@
 // multi-page copy can run past the buffer. We therefore never pass a range that
 // crosses a 4 KiB boundary.
 #include <ps5/kernel.h>
+#include <ps5/mdbg.h>
+
+#include "kernel_lock.hpp"
 
 extern "C" int sceKernelGetAppInfo(int pid, void* info);
 
 namespace sr {
+
+std::mutex& kernelLock() {
+  static std::mutex m;
+  return m;
+}
+
 namespace {
+KernelRwStats g_stats;  // under kernelLock()
+}
+
+KernelRwStats kernelRwStats() {
+  std::lock_guard<std::mutex> lk(kernelLock());
+  return g_stats;
+}
+
+namespace {
+
+// Once a minute: which path game memory took (the pipe fallback is what can collide with other
+// processes using the same primitive, e.g. VI-Patch).
+void statsTick() {
+  static time_t next = 0;
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  if (ts.tv_sec < next) return;
+  if (next) logf("kernel rw: %llu via mdbg, %llu via the pipe fallback, %llu failed", (unsigned long long)g_stats.mdbg,
+                 (unsigned long long)g_stats.fallback, (unsigned long long)g_stats.failed);
+  next = ts.tv_sec + 60;
+}
+
+// mdbg first (a system call, nothing shared), then the SDK's pipe fallback; serialized.
+bool copyOut(pid_t pid, uint64_t a, void* d, size_t k) {
+  std::lock_guard<std::mutex> lk(kernelLock());
+  statsTick();
+  if (mdbg_copyout(pid, static_cast<intptr_t>(a), d, k) == 0) return ++g_stats.mdbg, true;
+  if (kernel_proc_copyout(pid, static_cast<intptr_t>(a), d, k) == 0) return ++g_stats.fallback, true;
+  return ++g_stats.failed, false;
+}
+bool copyIn(pid_t pid, uint64_t a, const void* s, size_t k) {
+  std::lock_guard<std::mutex> lk(kernelLock());
+  if (mdbg_copyin(pid, s, static_cast<intptr_t>(a), k) == 0) return ++g_stats.mdbg, true;
+  if (kernel_proc_copyin(pid, s, static_cast<intptr_t>(a), k) == 0) return ++g_stats.fallback, true;
+  return ++g_stats.failed, false;
+}
 
 // Same approach as VI-Patch's title_of_pid: scan app info for a "XXXX00000" title id.
 bool titleOfPid(pid_t pid, char out[16]) {
@@ -70,17 +119,14 @@ class Ps5GameMemory final : public GameMemory {
     return pid_ > 0;
   }
   bool attached() const override { return pid_ > 0; }
+  int pid() const override { return int(pid_); }
   bool read(uint64_t va, void* dst, size_t n) override {
     auto* d = static_cast<uint8_t*>(dst);
-    return paged(va, n, [&](uint64_t a, size_t off, size_t k) {
-      return kernel_proc_copyout(pid_, static_cast<intptr_t>(a), d + off, k) == 0;
-    });
+    return paged(va, n, [&](uint64_t a, size_t off, size_t k) { return copyOut(pid_, a, d + off, k); });
   }
   bool write(uint64_t va, const void* src, size_t n) override {
     auto* s = static_cast<const uint8_t*>(src);
-    return paged(va, n, [&](uint64_t a, size_t off, size_t k) {
-      return kernel_proc_copyin(pid_, s + off, static_cast<intptr_t>(a), k) == 0;
-    });
+    return paged(va, n, [&](uint64_t a, size_t off, size_t k) { return copyIn(pid_, a, s + off, k); });
   }
 
  private:

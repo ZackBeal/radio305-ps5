@@ -1,0 +1,80 @@
+/* Our mixer, run inside GTA VI as slot 0 of the radio wave player's vtable (see
+ * docs/gta6-radio-re.md). It lives in a block the probe allocates in the game (remote mmap),
+ * linked flat: code at +0, state at +0x1000, float block at +0x2000, ring at +0x4000.
+ *
+ * Each call: run the slot's previous function (GenerateFrame, or another mod's hook) with all
+ * arguments untouched, then, if this player plays our station, replace its channel buffers
+ * with this mixer tick's 256 frames. All sources of the station in one tick get the same block.
+ * Freestanding: no imports; everything it needs is in the state the probe writes. */
+typedef unsigned long long u64;
+typedef unsigned int u32;
+typedef unsigned short u16;
+
+struct St {
+  u64 old;           /* +0x00 previous slot 0 */
+  u64 mixer;         /* +0x08 VA of the mixer global      ([[mixer]+poolOff] = buffer pool) */
+  u64 engine;        /* +0x10 VA of the audio engine global ([[engine]+tickOff] = mixer tick) */
+  u32 poolOff;       /* +0x18 */
+  u32 tickOff;       /* +0x1C */
+  u32 target;        /* +0x20 station sound id */
+  u32 wpos;          /* +0x24 frames written by the payload */
+  u32 rpos;          /* +0x28 frames consumed here */
+  u32 lastTick;      /* +0x2C */
+  float gain;        /* +0x30 s16 -> float scale (volume / 32768) */
+  u32 calls, hits, ticks, under; /* +0x34 +0x38 +0x3C +0x40 counters */
+  u32 enabled;       /* +0x44 0 = pass-through only */
+};
+#define RING 16384u /* frames, power of two */
+
+extern struct St st __attribute__((visibility("hidden")));
+extern float blk[512] __attribute__((visibility("hidden")));     /* L[256], R[256] */
+extern short ring[2 * RING] __attribute__((visibility("hidden"))); /* s16 stereo */
+
+typedef u64 (*fn6)(u64, u64, u64, u64, u64, u64);
+
+__attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+  const u64 r = ((fn6)st.old)(a, b, c, d, e, f);
+  st.calls++;
+  if (!st.enabled) return r;
+  const unsigned char* self = (const unsigned char*)a;
+  if (*(const u16*)(self + 0x34) != st.target) return r;
+  st.hits++;
+  const u64 eng = *(const u64*)st.engine;
+  const u64 mx = *(const u64*)st.mixer;
+  if (!eng || !mx) return r;
+  const u32 tick = *(const u32*)(eng + st.tickOff);
+  u32 last = __atomic_load_n(&st.lastTick, __ATOMIC_ACQUIRE);
+  if (tick != last && __atomic_compare_exchange_n(&st.lastTick, &last, tick, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    /* first source this tick: the next 256 frames, or silence on underrun */
+    st.ticks++;
+    const u32 w = __atomic_load_n(&st.wpos, __ATOMIC_ACQUIRE);
+    u32 rp = st.rpos;
+    if (w - rp >= 256 && w - rp <= RING) {
+      const float g = st.gain;
+      for (u32 i = 0; i < 256; ++i) {
+        const u32 k = ((rp + i) & (RING - 1)) * 2;
+        blk[i] = (float)ring[k] * g;
+        blk[256 + i] = (float)ring[k + 1] * g;
+      }
+      __atomic_store_n(&st.rpos, rp + 256, __ATOMIC_RELEASE);
+    } else {
+      st.under++;
+      for (u32 i = 0; i < 512; ++i) ((volatile float*)blk)[i] = 0.0f;
+    }
+  }
+  const u64 pool = *(const u64*)(mx + st.poolOff);
+  if (!pool) return r;
+  const u32 n = *(const u16*)(self + 0x78);
+  for (u32 ch = 0; ch < n && ch < 8; ++ch) {
+    const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
+    if (id == 0xFFFF) continue;
+    volatile float* out = (volatile float*)(pool + ((u64)id << 10));
+    if (n == 1) {
+      for (u32 i = 0; i < 256; ++i) out[i] = (blk[i] + blk[256 + i]) * 0.5f;
+    } else {
+      const float* src = blk + (ch & 1) * 256;
+      for (u32 i = 0; i < 256; ++i) out[i] = src[i];
+    }
+  }
+  return r;
+}

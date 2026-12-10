@@ -55,6 +55,8 @@ class VipatchSink final : public PcmSink, public MetadataSink {
   int volume() const { return volume_; }
   // Make-up gain (dB) with a peak limiter; call before start().
   void setBoostDb(float db) { leveler_.setBoostDb(db); }
+  // false: label, icon and gain only; the audio goes another way (sink=native).
+  void setAudio(bool on) { audio_ = on; }
   // diag_onfoot: log the game's vehicle-radio state and hook counters (read only).
   void setRadioDiag(bool on) { diag_ = on; }
 
@@ -91,7 +93,7 @@ class VipatchSink final : public PcmSink, public MetadataSink {
   std::atomic<bool> titleDirty_{true};
 
   // sink-thread state
-  uint64_t ring_ = 0;
+  std::atomic<uint64_t> ring_{0};  // read by other threads (ringReady)
   uint32_t w_ = 0;
   uint64_t seenFlushGen_ = 0;
   uint32_t lastRpos_ = 0, lastRposMs_ = 0, drainMs_ = 0;
@@ -101,6 +103,7 @@ class VipatchSink final : public PcmSink, public MetadataSink {
   std::vector<int16_t> scratch_;
   Leveler leveler_;
   bool diag_ = false;
+  bool audio_ = true;
   double nextDiag_ = 0, nextDiagRate_ = 0;
   std::string lastDiag_;
   uint32_t lastCalls_ = 0, lastHits_ = 0, lastRpos_d_ = 0;

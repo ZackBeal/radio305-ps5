@@ -1,0 +1,222 @@
+# GTA VI radio: reverse-engineering notes (phase 1)
+
+Game: PPSA38500 v01.002.001 (the decrypted backport eboot). Addresses are module-relative; the eboot loads at 0x400000. Every item marked **sig** is resolved by `src/game/gta6_signatures.hpp`: run `sigscan EBOOT resolve` after a game update.
+
+Where VI-Patch's source pointed at a place in the game, that was used as a lead only. Every fact here was checked in the executable itself, and no VI-Patch code is used.
+
+## Tools
+
+- `sigscan EBOOT resolve | find PAT | xref VA [N] | calls VA | q VA [N]`. The image has the eboot's 621,613 R_X86_64_RELATIVE relocations applied (base 0), so pointer tables read correctly.
+- `tools/sigscan/dis.sh EBOOT VA [BYTES]` gives raw disassembly. The eboot's section headers are bogus and llvm-objdump refuses the file; text is at file offset VA + 0x4000.
+
+## Memory map (program headers)
+
+| VA | Size | Flags | Contents |
+|---|---|---|---|
+| 0x0 | 0x8F692DC | X only | code (execute-only on the console: a payload can't read it) |
+| 0x8F6C000 | 0xF5CEC0 | R | read-only data |
+| 0x9ECC000 | 0x5219E0 | RW + RELRO | data that becomes read-only after relocation: **vtables live here** |
+| 0xA3F0000 | 0x43D54E8 | RW | data + bss (globals below) |
+
+## Radio manager — **sig** `radio_mgr` = 0xDCEC6C0 (a global pointer)
+
+| Field | Offset | Evidence |
+|---|---|---|
+| station pointer array | +0x40 **sig** | `[mgr + i*8 + 0x40]` in the station lookup loop (0x7121A2) |
+| station count (141) | +0x840 **sig** | the same loop's bound |
+| stations on the wheel (22) | +0x964 **sig** | a wheel loop: `cmp r13, [mgr+0x964]` (0x66B0126) |
+| current vehicle | +0xF98 **sig** | `mov rax,[mgr+0xF98]; test rax,rax` (0x2DB3932) |
+| tuned station / emitter / radio on | +0xF68 / +0xF90 / +0x1008 | live diag (2026-12-08); no sig yet |
+
+Station: +0x8 = u16 sound id (Custom/hidden = 52 on the console); +0x368 = asset pointer **sig**. Asset: +0x8 = u32 name hash, +0xC = wheel order. The hidden station's hash is 0xFD094486.
+
+The wheel shows the first `wheel` (+0x964) entries of the list. Unlocking a station therefore means bringing it into that range (with an order after the others) and increasing the count. **Not yet verified in code:** what else (UI table entry, name text) must agree.
+
+## Audio — **sig** `wave_player_vtable` = 0xA395598
+
+- Slot 0 = **GenerateFrame** (0x6049F0), confirmed with relocations applied.
+- `GenerateFrame(this)`: `this+0x78` u16 = channel count; `this+0x8+i*2` u16 = channel i's mixer buffer id (0xFFFF = none). Buffer = `[[0xDD42B98]+0x28] + id*0x400`: 256 floats. It zeroes each buffer, then decodes the stream into them: one call = 256 frames per channel.
+- `this+0x34` u16 = the station sound id being played **sig** (`wave_player.sound_id`; compared against 0xCC in GenerateFrame).
+- Mixer tick: `[[audio_engine]+0x1548]` **sig** (0xE7BB860, +0x1548). Every source of one station (car, portable radio, each channel) in the same tick must get the same 256-frame block.
+- Hook plan (ours): replace vtable slot 0 with our function. It calls the original, then, if `this+0x34` == target id, overwrites the channel buffers with the tick's block from our ring. The vtable is in RELRO (read-only at runtime), so the slot write needs kernel/physical-memory writes (phase 3a).
+
+### Audio-hook prerequisites (2026-12-08, from the SDK's crt1.o and VI-Patch's caves.map)
+
+- **Writing read-only / execute-only game pages works with the SDK as is.**
+  - `kernel_proc_copyin(pid, …)` first tries `mdbg_copyin`. If that fails, it translates the page (`kernel_proc_getpaddr`) and writes through `KERNEL_ADDRESS_DMAP_BASE` with `kernel_copyin`, a physical write that ignores page protection (VI-Patch's `phys_rw` idea).
+  - `kernel_set_vmem_protection(pid, addr, len, prot)` (= `kernel_mprotect`) edits the protection byte of the game's vm_map entry (+0x64) directly.
+  - So the RELRO vtable slot can be written. The read side (`kernel_proc_copyout`) should take the same path, which could let a payload read the execute-only code. Both to be confirmed live.
+- **Don't use the eboot's slack for our code.** The text tail 0x8F692DC..0x8F6C000 (11.5 KB) and the bss tail 0xE7C54E8..0xE7C8000 are crowded: VI-Patch's features, plus HSgod/ViceTuner frame gen and 120 Hz, LPZ Framegen, rawaim and vice-mod-menu, some of them in the user's XML. VI-Patch's "own" block 0xE800000 comes from its own code hook (`ownload.asm` in CPad::Update makes the game call mmap).
+- **Plan: allocate our own block by calling `mmap` inside the game through ptrace** (attach with the debugger authid as `port/slx/sup.c` does, save registers, call libkernel's mmap, catch the return, restore, detach). elfldr injects payloads into other processes the same way. If a retail game refuses ptrace, the fallback is a one-shot hook like VI-Patch's.
+  - Making it executable: map it RW, set the vm_map entry's protection to RWX with `kernel_set_vmem_protection` before touching the pages, and copy our code in.
+  - Our mixer function, its state and the ring all go in that block, so nothing of ours lands in shared caves.
+- **Live results (2026-12-08, game running, VI-Patch active), radio-probe modes `hookprep`, `ptrace`, `mmaptest`:**
+  - The RELRO vtable slot (0xA795598, holding VI-Patch's hook 0xEC02800) accepted a same-value `kernel_proc_copyin` write and read back unchanged.
+  - **Execute-only code is readable** from a payload: GenerateFrame's first 24 bytes match the eboot. So signatures can also be checked live.
+  - **ptrace into the game works** (debugger authid + all caps, as in `port/slx/sup.c`): attach, GETREGS, detach, with the game paused 0.4 ms. The stopped thread was in libkernel.
+  - **Our own block inside the game:**
+    1. Remote `mmap` (FreeBSD 477; 256 KB, RW, ANON|PRIVATE) through a `syscall` instruction in libkernel near the stopped rip, with registers saved and restored and one PT_STEP. Returned 0x20015C000, with the game paused 2.7 ms.
+    2. `kernel_set_vmem_protection` changed it from 3 to 7 (RWX).
+    3. A 4 KB pattern was written and read back.
+    4. Remote `munmap` (73) returned 0.
+  - **Both audio-hook prerequisites are met without caves or hooks.**
+- **Pass-through hook: works (radio-probe `hooktest`, 2026-12-08 20:44).**
+  - 30 bytes in our own ptrace-mmapped block: count all calls; count calls with `[rdi+0x34] == 52`; tail-jump to the old slot 0 (VI-Patch's hook, so VI-Patch kept working).
+  - Installed and removed with the game stopped under ptrace.
+  - All wave players: 12,000–26,000 calls/s. **Station 52: 188 calls/s = 48000/256, exactly one GenerateFrame per mixer tick for the car radio on Custom.**
+  - Uninstalled cleanly and the block freed.
+  - (An earlier run ended when the user closed the game: a normal KillApp, not a crash.)
+- **OUR MIXER WORKS (radio-probe `mixtest`, 2026-12-08 20:53): the user heard a 440 Hz tone on Custom.**
+  - `tools/radio-probe/mixer/mixer.c`: 692 B, freestanding, flat-linked by `build.sh` into `mixer_bin.h`.
+  - Block layout (256 KB, remote mmap, RWX): code +0, state +0x1000, float block +0x2000, ring +0x4000 (16384 s16 stereo frames).
+  - Each call: run the old slot 0 (VI-Patch's hook, chained), then if `[this+0x34]` == 52 take one 256-frame block per mixer tick (CAS on the tick) and write it as floats into the channel buffers `[[mixer]+0x28] + id*0x400` (**sig** `mixer` 0xDD42B98, `mixer.pool` 0x28). One channel = mono mix.
+  - Results: 188 ticks/s, ~48,100 frames/s consumed (real time), **0 underruns in 15 s**. Installed and removed under ptrace; block freed.
+- **Next:** wire it into spotify-radio as a `NativeRadioHost`.
+  - Feed the ring from the Spotify pipeline instead of the tone.
+  - Keep the hook installed while the payload runs, reinstalling after a game restart.
+  - Then the station unlock (no VI-Patch), the name write and album art on Custom's own icon.
+
+### No ptrace on the game (2026-12-08) and lessons from VI-Patch (facts only)
+
+- **Plain ptrace ATTACH/DETACH breaks GTA** (radio-probe `glitchtest-attach`, 20 stops): the pause menu no longer loads, resume is slow and animations break until a restart. VI-Patch's notes record the same: a ptrace-made block "worked, but the next save load never finished: the hijacked thread was left broken". **Never stop the game.**
+- VI-Patch writes vtable slot 0 **while the game runs**, with an 8-byte physical write (VA→PA, `kernel_copyin` to DMAP). Our `kernel_proc_copyin` does the same (physical fallback).
+- VI-Patch's own block: a one-shot loader run by a real game thread (CPad::Update site → text-tail cave) calls libkernel `mmap(0xE800000, 0x40000, 7, MAP_ANON|MAP_PRIVATE|MAP_FIXED|MAP_EXCL, -1, 0)`.
+  - The fixed address sits right after the image (nothing mapped from 0xE7C8000 to 0x10000000), so it's in rel32 reach and a restarted payload finds the block.
+  - Every page is written once afterwards so the physical write path finds it.
+  - Made only once the game has finished starting; prot 7 may be refused (then 3 + kernel_mprotect).
+  - Its loader keeps every caller-saved register and runs once (lock cmpxchg on a request word).
+- Free space: the text tail is fully claimed (VI-Patch plus HSgod/ViceTuner, LPZ Framegen, rawaim, vice-mod-menu), and the game has **no int3 padding runs >= 32 B**. The data/bss tail has a ~2.3 KB gap 0xE7C56D0–0xE7C6000 not in VI-Patch's map (other mods' data use isn't fully documented: check for zeros, restore after).
+- **Plan:**
+  1. Bootstrap in that bss gap, with the bss vm entry made RWX by the kernel (unproven: its max protection may forbid execute).
+  2. A temporary atomic slot swap, so the audio thread runs it once: libkernel `mmap(MAP_FIXED|MAP_EXCL)` at our own address (e.g. 0xE880000, clear of VI-Patch's 0xE800000–0xE840000), touch the pages, swap back.
+  3. Mixer into that block.
+  - First test: a 6-byte `jmp [old]` in the gap as slot 0 for 10 s.
+- **Code runs from the bss gap, no ptrace (radio-probe `bssexec`, 2026-12-09 18:11; VI-Patch not loaded, PS Patch System loaded):**
+  - Gap 0xE7C5D00 was all zeros; slot 0 held the game's own GenerateFrame (0x6049F0).
+  - `kernel_set_vmem_protection` changed the bss entry from 3 to 7 and it read back 7.
+  - 14-byte stub (`lock inc [counter]; jmp [old]`), then slot 0 swapped to it with one live 8-byte write.
+  - 275,590 calls in 10 s (25,000–29,000/s): the game executed our code from bss with no fault.
+  - Slot restored (checked it still held our stub first), protection restored to 3, stub zeroed. No crash in the kernel log.
+  - **Step 1 of the plan is proven.** Next: the bootstrap that has the audio thread call libkernel `mmap` once.
+- **Our own block, no ptrace (radio-probe `bootmap`, 2026-12-09 18:21; VI-Patch not loaded):**
+  - The eboot imports no `mmap`/`sceKernelMmap` (only direct-memory calls, `sceKernelMprotect`, `sceKernelMunmap`, …). NIDs computed as SHA-1(name + SDK suffix key), checked on `scePadReadState` (stub 0x8F67390).
+  - `kernel_dynlib_handle(pid, "libkernel.sprx")` = 0x2001, base 0x800000000; `kernel_dynlib_resolve` gives mmap 0x800012970 (a `jmp` thunk). Cross-check: its `sceKernelMprotect` and `__error` equal the game's GOT slots 0xA3EA9A8 / 0xA3EA5F0.
+  - Bootstrap `src/game/boot/boot.s` (256 B) in the bss gap, slot 0 swapped live: **one call after 5.1 ms**, `mmap(0xEC80000, 256 KB, RW, ANON|PRIVATE|FIXED|EXCL)` = 0xEC80000, errno 0; slot restored, bootstrap removed, gap back to 3.
+  - Block made RWX by `kernel_set_vmem_protection` (3 → 7); write/read OK in every 64 KB. Left mapped for the mixer. No crash in the kernel log; the user noticed nothing.
+  - **Steps 1 and 2 of the plan are proven.** Next: the mixer into 0xEC80000 and slot 0 → mixer, still without ptrace.
+- **NATIVE AUDIO, NO PTRACE, NO VI-PATCH (radio-probe `mixnative`, 2026-12-09 18:25): the user heard the 440 Hz tone on the station they were tuned to.**
+  - Tuned station = `[radio_mgr+0xF68]` (a station object pointer; u16 sound id at +8): sound id 31, radio on.
+  - Mixer image + state + ring written into the bootmap block 0xEC80000, slot 0 swapped live, 15 s, then slot restored (checked first) and the mixer disabled. Block kept.
+  - 188 ticks/s (2,628 in 14 s), ~48,000 frames/s, **0 underruns**; 23,000–26,000 slot calls/s. No crash in the kernel log.
+  - **The whole audio path is native now:** no ptrace stop, no VI-Patch, no caves in the text. Phase 3b is done.
+
+### The console freezes of 2026-12-09, and the kernel R/W lock
+- **Symptom (3 times, each needing a hard power-off):** shortly after spotify-radio started next to VI-Patch and the game, the system shell froze (ShellCore heartbeat, later Shell UI), ftpsrv hung on file commands, payload log files stopped growing, and the kernel log went quiet. The game kept running. The 17:16 run used the old VI-Patch-sink build, so not the native code.
+- **Isolation:** VI-Patch alone with the game, fine. spotify-radio alone without the game, fine. Without PS Patch System, spotify-radio's game reads failed at random ("wave player slot 0 unreadable") while radio-probe, single-threaded, read the same address fine.
+- **Cause (from the SDK's crt1.o):** `kernel_copyin/out` and everything built on them use one pipe plus an overlapped socket pair per process (`rw_pipe`, `rw_pair`, `pipe_addr`) with **no lock**. Each call points the pipe at a kernel address, then reads or writes through it, so two threads interleaving send one thread's data to the other's address. spotify-radio has two sink threads (native and VI-Patch metadata) doing game I/O concurrently.
+- **Fix:** `src/game/kernel_lock.hpp`, one process-wide mutex around every SDK kernel call (`ps5_game_memory.cpp`, `ps5_game_kernel.cpp`). Game memory now calls `mdbg_copyout/in` directly first and the SDK's `kernel_proc_copy*` only as a fallback, with counters logged once a minute.
+- **Live (21:09):** **49,721 game-memory accesses in 2.5 min, all through mdbg; 0 through the pipe, 0 failed.** Shell, FTP and kernel log stayed healthy.
+- **Native, no VI-Patch, end to end:** `native_station=tuned` took over station sound id 34, the game's mmap gave the block in 4.7 ms, and **the user heard the local song (Dancing Queen) through our mixer.**
+- **Stage 1, full set (21:24): Spotify on Custom through our mixer**, with VI-Patch's unlock, label and L3 folders, and Soloist. The user switched folders with L3 and heard Spotify. The shell stayed healthy, and kernel access was 100% mdbg.
+  - **Order matters:** VI-Patch checks slot 0 when it injects. If it finds our mixer there, it logs "wave player slot reads ec80000 (want a049f0): other game build, off" and turns its radio side off (no label, no L3). So `sink=native` aiming at Custom waits for VI-Patch's ring (`VipatchSink::ringReady`) before installing, then chains in front of VI-Patch's hook (0xEC02800). `NativeSink::setInstallGate`.
+  - VI-Patch's unlock, as a lead for ours: the hidden station is in the list at index 39 even without VI-Patch; VI-Patch changes its flags 0xAAAAA012 → 0xAAAAA002 and order 13500 → 24000 (wheel max 23000), sets the station effect at asset+0x2C 0x0020283C → none (stereo), and gives UI entry 13 the donor icon key (station 0x914C61B6).
+  - A reused block that something still calls (another hook chained to us after an earlier run) is refreshed in place, never put in front of that hook.
+
+## Station unlock: the data (radio-probe `stationdump`, 2026-12-09 21:5x, VI-Patch's unlock applied)
+- **Hidden flag = bit 0x10 of the byte at asset+1.** Every wheel station has it clear (asset+0 = `…aaaaa00010`, `…aaaaa00210`, `…aaaaa00110`); every hidden one has it set (`…aaaaa01010`, `…01110`, `…01210`, `…41010`). VI-Patch's "flags aaaaa012 → aaaaa002" is the u32 at asset+1.
+- Wheel order = u32 asset+0xC (wheel stations 1000…23000 in steps of 1000). VI-Patch sets 24000.
+- Station effect = u32 asset+0x2C; `0xFFFFFFFF` = none. The hidden station's 0x0020283C folds it to mono.
+- **List:** the wheel shows entries [0, `radio_mgr+0x964`) of the station list. Before the unlock the hidden station was at index 39 with 22 on the wheel; after, at index 22 with 23. Index 23 is The Vault Radio (0x914C61B6: byte+1 0x06, bit 0x10 clear, order 17000, not on the wheel; probably bit 0x04 = locked by story).
+- **Our unlock (data only):** clear the bit, order = highest wheel order + 1000, effect = none, move the station pointer to index `wheel` (shifting the entries in between up by one), then wheel count + 1. Do it while the radio wheel is closed (no callback at `radio_mgr+0xD78`).
+- **UNLOCK WORKS, NO VI-PATCH (radio-probe `unlocktest`, 2026-12-09 21:39):** in a game session with VI-Patch never loaded (killed, then the game restarted). Before: index 39, wheel 22, byte+1 0x12, order 13500, effect 0x0020283C. After the five writes: wheel 23, list[22] = the hidden station, byte+1 0x02, order 24000, effect none. **The user saw a new station at the end of the wheel: "Thrillbilly Mud Club Radio"**, the hidden station's own name and icon (VI-Patch renames it "Custom"). It is a real in-game station with its own audio, heard near a location in the world: our mixer replaces it everywhere, in-world speakers included. Only the player's own radio would need knowing which wave player belongs to the player's vehicle or phone (to do). The game kept every value unchanged for the 60 s watched. No crash, shell healthy. (The probe's "wheel open" stayed 0 while the user had the wheel open: the callback check needs a second look.)
+
+## Controllers — **sig** `pad0` = 0xE063630, `pad1` = 0xE063BF0 (stride 0x5C0)
+
+- CPad::Update (0x84123B0): `this+0x5B0` = pad handle, then `scePadReadState` (stub 0x8F67390).
+- `+0x30` = held buttons, `+0x34` = previous held **sig**.
+- **Live (radio-probe, 2026-12-08):** pad 0 is the active controller (pads 1-3 stay 0). Held bits: R2 0x2, L2 0x1, L3 0x200, D-pad right 0x2000, D-pad left 0x8000 (the run read 0x9000: probably D-pad up 0x1000 pressed with it).
+
+## Live checks (radio-probe, 2026-12-08, VI-Patch running)
+
+- 8/8 checks pass:
+  - The vtable slot holds VI-Patch's hook (0xEC02800 = base + its block at 0xE802800), which confirms the slot.
+  - The station list has 141 stations, 23 on the wheel (VI-Patch's unlock), and every station has a hashed asset.
+  - 0xFD094486 is at index 22 on the wheel, with sound id 52 and order 24000. Unlocking = the last wheel slot with the highest order.
+  - The mixer tick runs at 188 per second.
+- `radio_mgr+0xF68` (tuned station) follows scrolling on the wheel: 52, then 34 down to 13, then back to 52. `+0x1008` (radio on) stays 1.
+- **Radio wheel open, solved (run 3):** the radio wheel's script registers a station callback on the radio manager while the wheel is open.
+  - Location: container `radio_mgr+0xD78` **sig** (`radio_mgr.callbacks`), list `{u32 cap, u32 count, u64 entries}` at +0x10. Entry `{vtable, i32 kind, u32 script thread, u32 function handle, i32 id}`, vtable 0xA2EE5A8 **sig** (`callback_vtable`).
+  - Closed: count 0. Radio wheel: count 1 (kind 1, script thread 7, a new id each time). Weapon wheel: count 0, although the slow-time bit (0xADB71AC & 0x04) is set by both.
+  - So: radio wheel open = an entry with that vtable and kind 1. On foot: not yet confirmed.
+  - (The earlier globals diff was a dead end: its top candidates are frame-time steps that follow the slow motion.)
+
+## Station name and song line — solved (read side)
+
+- The wheel shows the text object for the station's asset hash. **A text object is `{vtable 0xA3B7D20, const char* string}`** (16 bytes, in arrays). The label is that string, formatted "name~n~title~n~artist" (VI-Patch points it at its own buffer holding "Custom" or "Custom~n~song").
+- Lookup (0x1F6B340): first a small override table (Swiss table, 16 groups; **sig** `text_map.*`; station names aren't in it), then text dictionaries that each call the per-store lookup **0x8BE9B30(store handle, hash)**:
+  - The handle's low 22 bits are the store index: index < `text_store.count`, with its bit set in `text_store.bitmap`.
+  - Store = `*(text_store.pool + index * text_store.stride)`, and table = `*store`: `{u32 groupCount, …, +8 groups}`.
+  - Groups are 0x110 bytes: 16 control bytes (h7 = hash & 0x7F), then 16 slots `{u32 hash, …, +8 u64 text object}`; group = (hash >> 7) & (groupCount − 1), linear probing.
+  - All **sig** (`text_store.count/bitmap/pool/stride`).
+- **Live (2026-12-08):** 2,750 stores, 2,347 in use. Walking them finds:
+  - 0xFD094486 → store 964, object 0x80616726D10: exactly the object VI-Patch captured;
+  - 0xF3992334 → "AfroBank FM";
+  - 0x914C61B6 → "The Vault Radio".
+  - 0xF60CF1EA ("vip_radio_custom") is in no store.
+- **Native plan:** find the object this way (read only), then write its string pointer to our own text, "Spotify~n~title~n~artist". That's an 8-byte data write and no code hook. It needs a string buffer inside the game's memory (phase 3, with the hook installer's allocation).
+- **NAME + SONG LINE WORK, NO VI-PATCH (radio-probe `nametest`, 2026-12-09 21:46):** our block mapped by bootmap (4.6 ms), "Spotify~n~Test title~n~Test artist" written at block+0x30000, and the station's text object 0x80616726D10 (vtable 0xA3B7D20; original string "Thrillbilly Mud Club Radio") pointed at it. **The wheel showed "Spotify", "Test title", "Test artist".** The game kept our pointer for the 60 s watched.
+- **The line refreshes live (radio-probe `nameupdate`, 21:48):** rewriting only our text (pointer unchanged) every 5 s, the user saw "Update 1…6" change **while the wheel stayed open**. So track changes need nothing more than a text rewrite in our block. (VI-Patch's notes thought a new song only showed when the wheel moved back onto the station.)
+- **Still the game's:** the wheel's bottom line shows the station's own now-playing song and artist (a real Thrillbilly track), separate from the name text.
+- **Now-playing record found (radio-probe `findtext`/`findhash`/`heapscan`/`heapcheck`, 2026-12-09 22:00–22:12):**
+  - The song texts live in text store 746 (1,703 radio texts): "Hard Out Here For A Pimp" 0x1882E3B3, "THREE 6 MAFIA FT. PAULA CAMPBELL" 0xAF9191D2, "White Tee" 0xCEB4879E, "DEM FRANCHIZE BOYZ" 0x9578152A.
+  - Their hashes are nowhere in the station, its asset, the radio manager, 26 objects below the station, or the eboot's data+bss (68 MB).
+  - A scan of the game's RW memory (KERN_PROC_VMMAP, 343 regions ≤ 1 GB, 707 MB, 28 s) found exactly one {u32 title, u32 artist} pair at **0xF0004A13E8** (region 0xF000000000..0xF000D00000, this session). It changed with the next song to 0x337D6D4E / 0xC5691133 (Master of Puppets / Metallica).
+  - Around it (+0x5C from the pair): u32 0x16 and 0x17, our station's index (22) and the wheel count (23), so it is likely the wheel UI's object. Stations play one long mix stream (asset+0x3C track count = 1), and songs come from markers in it.
+  - **Overriding it flickers** (radio-probe `nowplaying`, 22:14): writing 0/0 every 100 ms, the game put its values back 53 times in 30 s; the user saw the line flash. It is a UI copy, refreshed about twice a second from game code.
+  - The record is at **object+0xB8** of a UI object at 0xF0004A1330 (vtable 0x80414D1A088, in a shared library, not the eboot). 29 pointers to it, all in the UI heap; none in the eboot's data+bss (`findptr`). +0xC0 after the pair: bytes 01 01 01 (maybe per-line visibility).
+  - **Plan (no flicker):** read the record (read only) and redirect the *text objects* of whatever title/artist hashes it holds to our song's strings, restoring the previous ones on change. The UI then draws our song in the bottom line itself. Finding the object every session: the vtable's library base (kernel dynlib lookup) + a vtable scan of the UI heap region, or a pointer chain from a global.
+- VI-Patch facts (leads): "list changed" flag at `radio_mgr+0x978` (set it after a list change); asset+0x3C = track count, 12-byte entries from +0x40. With 0 tracks the station builds no streams, so it gets **no wave player, and our mixer would have nothing to ride on**: keep the tracks.
+
+## Album art (read side mapped; write side = phase 3)
+
+- **UI table:** `[radio_mgr+0x8]` with a u16 count at `+0x10` (24 entries of 0x18 `{u32 station hash, u32 text key, u64 icon key, u64}`).
+- **Icon key → row:** game 0x2917FA0, emulated read-only:
+  - bucket `[0xE379C10 + (key & 0xFFF)*8]`, count u16 `[0xE377C00 + (key & 0xFFF)*2]`;
+  - u64 entries whose low 41 bits == key >> 23;
+  - row = `[[0xE376C00 + page*8]] + off`, where page = bits 41..48 and off = (bits 49..63)*8.
+- **Row → streaming slot** `[0xE76F230] + (u16 [row+6] << 4)`: `{+0 texture, +0xC/+0xE in use}`. Confirmed at the game's site 0x2402FB0, inside "image from icon key" 0x2402ED0.
+- **Streamed icon texture:** vtable 0xA398C50 (not the UI texture class 0xA3E5C50). Header:
+  - `+0x08` = `{u32 0x1000 bytes, …}`;
+  - `+0x18` = GPU memory address of the pixels, readable from a payload;
+  - `+0x40` includes 0x40 (64).
+  - **Pixels: BC7, 64×64, one level, 4 KB** (16-byte blocks; modes 7/5/1 seen).
+- **Live (2026-12-08, VI-Patch running):** Custom's UI entry (row 13) carries the donor's icon key 0x718DC4E912037335 (donor 0x914C61B6 "The Vault Radio", row 17). Both point to slot 2928, so VI-Patch wrote that key.
+- **Two ways to show album art:**
+  1. **Data-only:** give Custom's UI entry an icon key (VI-Patch's donor trick), BC7-encode the cover to 64×64, and write it into the slot's pixel memory. Recheck slot in-use, texture pointer and pixel address right before each write, because the game streams icons in and out (VI-Patch crashed when it swapped *pointers*; we would only write *data*). Unknowns: whether the 4 KB are linear or GPU-tiled (a first write test answers it), and a BC7 encoder (mode 6 is enough).
+  2. **VI-Patch's way:** create our own RGBA image in the game (0x8EE1900 RawImage::Create, then 0x8EF1290 GetTexture with `[[0xAF8D9F0]+0x9E80]`) and hook 0x2402FB0. That needs code running in the game.
+
+## Album art: the data-only write works (phase 3, step 1, 2026-12-08)
+
+- **The first writes into the game.** radio-probe `icontest`: AfroBank FM's streamed icon, slot 2936.
+  - Written with `kernel_proc_copyin` from a payload; it reads back identically.
+  - About 300–400 rewrites per run; the slot never changed; the original was restored each time.
+- **Texture record** (0x80 bytes, in arrays; vtable 0xA398C50):
+  - `+0x08` u32 tile size 0x1000;
+  - `+0x0C` u16 tile count (16 for a 256×256 icon, 8 for a smaller one);
+  - `+0x18` GPU address of the pixels;
+  - `+0x54` u32 total bytes (0x10000 / 0x8000).
+- **Layout (proven):** BC7, 256×256 = 64 KB, in **16 tiles of 64×64 px (4 KB) in row order**. Inside a tile the 16×16 blocks are swizzled, with **block index bits = y0 y1 x0 x1 y2 x2 y3 x3** (low to high).
+  - Found by `tools/icon/findswz.py`: the best of the 70 x/y bit interleaves by block-edge fit, 40% ahead of the next.
+  - Proof: `tools/icon/untile.py` decodes the game's own AfroBank FM icon (`/data/sr/icon-orig.bin`) into its clean logo.
+  - The earlier in-game gradient test only checked the tile order; the swizzle inside each tile was hidden by its flat-colour blocks.
+- **Encoder:** `src/art/bc7.{hpp,cpp}` (mode 6, the game's layout). `tests/bc7_test.cpp`: the cover round trip is 43.4 dB, and Pillow's independent BC7 decoder of our output equals our decoder byte for byte.
+- **Live (2026-12-08, 18:07):** the Spotify cover (A$AP Rocky, *LONG.LIVE.A$AP*), doubled to 256×256 and encoded by `bc7.cpp`, was written into AfroBank FM's icon by radio-probe `icontest`. It showed cleanly on the wheel and the original was restored. **Native album art works, data-only, at 256×256.**
+- **For album art:** BC7-encode the cover at 256×256 in that order. Before every write, check: slot texture, pixel address, tile count, size and in-use. Write while Spotify is the tuned station. Custom's own row needs an icon key (VI-Patch puts the donor's there).
+
+## Still open (phase 1 continues)
+
+- **Highlighted station** while the wheel is open (the tuned station `+0xF68` follows the scroll, which may be enough), and the wheel on foot.
+- **Song line refresh:** the wheel builds the label when its selection changes; check whether rewriting the string while it is open updates it (VI-Patch: a new song shows the next time the wheel moves onto the station).
+- **Stereo:** the station's effect reference (asset +0x2C) folds it to mono.
+- **Game timer:** the ms counter at 0xAD9857C is only reached through a base register; no sig yet.
+- **Mixer buffer pool global** (0xDD42B98): needs a sig.

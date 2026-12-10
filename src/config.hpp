@@ -3,7 +3,13 @@
 // <kDataDir>/config.txt (key=value, # comments). On host, --key value overrides.
 //
 //   source=tone|wav|spotify|net  test tone, looping WAV, Spotify via cspot, or a PC bridge
-//   sink=vipatch|tcp          game radio via VI-Patch, or raw PCM on TCP :9203
+//   sink=vipatch|native|tcp   game radio via VI-Patch's ring, via our own mixer in the game
+//                             (native; VI-Patch still unlocks Custom and shows its label/icon),
+//                             or raw PCM on TCP :9203
+//   sigs=/data/sr/gta6-sigs.txt  sink=native: the game's addresses (sigscan EBOOT export)
+//   native_station=31         sink=native: replace this station (sound id) instead of using the
+//                             hidden one, e.g. to test without VI-Patch's unlock; "tuned" =
+//                             whichever station is tuned when the mixer installs
 //   wav=/data/spotify-radio/test.wav
 //   title=...  artist=...     wheel label for the wav source
 //   cover=/data/spotify-radio/cover.jpg   wheel icon for tone/wav (Spotify uses album art)
@@ -43,6 +49,8 @@ struct Config {
   int netPort = 9204;  // source=net listen port
   std::string soloistWs;  // source=net with Soloist on this console: its --ws address
   bool music = true;
+  std::string sigs = "/data/sr/gta6-sigs.txt";  // sink=native: sigscan export of the game's addresses
+  int nativeStation = -1;  // sink=native: station sound id to play on (-1 = the hidden station, -2 = tuned)
   std::string radioDir = "/data/vi-patch/radio";
   std::string spotifyFolder = "Spotify";
   float musicBoostDb = 0.0f;

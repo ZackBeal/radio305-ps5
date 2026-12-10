@@ -31,6 +31,8 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "dns") dns = v;
   else if (key == "diag_onfoot") radioDiag = v == "1";
   else if (key == "music") music = v != "0";
+  else if (key == "sigs") sigs = v;
+  else if (key == "native_station") nativeStation = v.empty() ? -1 : v == "tuned" ? -2 : std::atoi(v.c_str());
   else if (key == "radio_dir") radioDir = v;
   else if (key == "spotify_folder") spotifyFolder = v;
   else if (key == "music_boost_db") musicBoostDb = float(std::atof(v.c_str()));

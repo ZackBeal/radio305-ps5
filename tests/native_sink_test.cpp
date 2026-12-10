@@ -1,0 +1,410 @@
+// NativeSink + BlockMapper against a fake game: the bootstrap's one-shot mmap, install with live
+// slot writes, ring feed, flush, other hooks (bypassing us or calling us), game restart, block
+// reuse, an orphaned mixer, uninstall, and the cases that must refuse.
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <vector>
+
+#include "audio/pcm_pipeline.hpp"
+#include "game/boot/boot_bin.h"
+#include "game/game_kernel.hpp"
+#include "game/game_memory.hpp"
+#include "game/mixer/mixer_bin.h"
+#include "sink/native_sink.hpp"
+
+using namespace sr;
+static int g_fail = 0;
+#define CHECK(c) \
+  do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
+
+constexpr uint64_t B = NativeSink::kModuleBase;
+constexpr uint64_t VT = 0xA395598, GEN = 0x6049F0, MGR = 0xDCEC6C0, BSS_END = 0xE7C54E8;
+constexpr uint64_t GOT_MPROT = 0xA3EA9A8, GOT_ERR = 0xA3EA5F0;
+constexpr uint64_t MMAP = 0x800012970, MPROT = 0x800015000, ERR = 0x800002d80;
+constexpr uint64_t ENGINE = 0xE7BB860, TICK = 0x1548;
+const uint64_t GAP = B + NativeSink::gapFor(BSS_END), BLK = B + NativeSink::blockFor(BSS_END);
+
+class FakeKernel final : public GameKernel {
+ public:
+  int protection(uint64_t va, size_t) override {
+    auto it = prot.find(va);
+    return it == prot.end() ? -1 : it->second;
+  }
+  bool setProtection(uint64_t va, size_t, int p) override {
+    if (!prot.count(va) || refuse) return false;
+    prot[va] = p;
+    return true;
+  }
+  uint64_t libkernelSymbol(const char* nid) override {
+    if (!std::strcmp(nid, "BPE9s9vQQXo")) return MMAP;
+    if (!std::strcmp(nid, "vSMAm3cxYTY")) return MPROT;
+    if (!std::strcmp(nid, "9BcDykPmo1I")) return ERR;
+    return 0;
+  }
+  std::map<uint64_t, int> prot;  // map entry start -> protection (the tests only ask exact starts)
+  bool refuse = false;
+};
+
+class FakeGame final : public GameMemory {
+ public:
+  explicit FakeGame(FakeKernel& k) : k_(k) {}
+  bool attach() override { return pid_ > 0; }
+  bool attached() const override { return pid_ > 0; }
+  int pid() const override { return pid_; }
+  bool read(uint64_t va, void* dst, size_t n) override {
+    auto* d = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) {
+      auto it = mem_.find(va + i);
+      d[i] = it == mem_.end() ? 0 : it->second;
+    }
+    return pid_ > 0;
+  }
+  bool write(uint64_t va, const void* src, size_t n) override {
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < n; ++i) mem_[va + i] = s[i];
+    ++writes;
+    uint64_t v = 0;
+    if (va == B + VT && n == 8 && (std::memcpy(&v, src, 8), v == GAP)) {
+      ++bootRuns;
+      if (audioRuns) runBootstrap();  // the game's audio thread calls slot 0
+    }
+    return pid_ > 0;
+  }
+  // What boot.s does on its first call: mmap(blk, size, RW, FIXED|EXCL) then flag = 2.
+  void runBootstrap() {
+    const uint64_t fn = get<uint64_t>(GAP + kBootMmap), blk = get<uint64_t>(GAP + kBootBlk);
+    if (get<uint32_t>(GAP + kBootFlag) != 0 || fn != MMAP) return;
+    if (k_.prot.count(blk)) {  // MAP_EXCL: something is there already
+      put<uint64_t>(GAP + kBootResult, ~0ull);
+      put<uint32_t>(GAP + kBootErr, 12);
+    } else {
+      k_.prot[blk] = 3;
+      put<uint64_t>(GAP + kBootResult, blk);
+    }
+    put<uint32_t>(GAP + kBootFlag, 2);
+  }
+  template <class T>
+  void put(uint64_t va, T v) { for (size_t i = 0; i < sizeof v; ++i) mem_[va + i] = reinterpret_cast<uint8_t*>(&v)[i]; }
+  template <class T>
+  T get(uint64_t va) { T v{}; read(va, &v, sizeof v); return v; }
+  FakeKernel& k_;
+  int pid_ = 100;
+  int writes = 0, bootRuns = 0;
+  bool audioRuns = true;
+  std::map<uint64_t, uint8_t> mem_;
+};
+
+static void setupGame(FakeGame& g, FakeKernel& k) {
+  k.prot.clear();
+  k.prot[GAP] = 3;  // the bss's last page
+  g.put<uint64_t>(B + VT, B + GEN);
+  g.put<uint64_t>(B + GOT_MPROT, MPROT);
+  g.put<uint64_t>(B + GOT_ERR, ERR);
+  const uint64_t eng = 0x1100000000ull;
+  g.put<uint64_t>(B + ENGINE, eng);
+  g.put<uint32_t>(eng + TICK, 1);
+  const uint64_t mgr = 0x1000000000ull, st0 = mgr + 0x2000, st1 = mgr + 0x3000, a0 = mgr + 0x4000, a1 = mgr + 0x5000;
+  g.put<uint64_t>(B + MGR, mgr);
+  g.put<uint32_t>(mgr + 0x840, 2);
+  g.put<uint64_t>(mgr + 0x40, st0);
+  g.put<uint64_t>(mgr + 0x48, st1);
+  g.put<uint64_t>(st0 + 0x368, a0);
+  g.put<uint32_t>(a0 + 8, 0x12345678);
+  g.put<uint16_t>(st0 + 8, 13);
+  g.put<uint64_t>(st1 + 0x368, a1);
+  g.put<uint32_t>(a1 + 8, 0xFD094486u);
+  g.put<uint16_t>(st1 + 8, 52);
+}
+
+static SigValues sigs() {
+  SigValues s;
+  CHECK(s.parse("wave_player_vtable=0xa395598\nwave_player_generate=0x6049f0\nmixer=0xdd42b98\nmixer.pool=0x28\n"
+                "audio_engine=0xe7bb860\naudio_engine.tick=0x1548\nradio_mgr=0xdcec6c0\nradio_mgr.count=0x840\n"
+                "radio_mgr.list=0x40\nstation.asset=0x368\nimage.bss_end=0xe7c54e8\n"
+                "import.sceKernelMprotect=0xa3ea9a8\nimport.__error=0xa3ea5f0\n# comment\nbad line\n"));
+  return s;
+}
+
+// Fake time for the mapper (its 5 s wait and 1 s settle), so the test runs instantly.
+static double g_clock = 0;
+static void fakeTime(NativeSink& s) {
+  s.mapper().setTime([] { return g_clock; }, [](double d) { g_clock += d; });
+}
+
+int main() {
+  // the placement rule reproduces the live-tested addresses
+  CHECK(NativeSink::gapFor(BSS_END) == 0xE7C5D00);
+  CHECK(NativeSink::blockFor(BSS_END) == 0xE880000);
+
+  FakeKernel k;
+  FakeGame g(k);
+  setupGame(g, k);
+  PcmPipeline pipe(48000, {48000, 2});
+  NativeSink s(g, k, sigs());
+  fakeTime(s);
+  CHECK(s.prepare(pipe));  // no thread: stepped by hand below
+
+  // install: bootstrap ran once, slot restored to it then pointed at the mixer, gap cleaned
+  double t = 100;
+  s.step(t);
+  CHECK(s.installed());
+  CHECK(g.bootRuns == 1);
+  CHECK(k.prot[BLK] == 7);
+  CHECK(k.prot[GAP] == 3);
+  {
+    uint8_t gap[sizeof kBoot], zero[sizeof kBoot] = {};
+    g.read(GAP, gap, sizeof gap);
+    CHECK(!std::memcmp(gap, zero, sizeof gap));
+  }
+  CHECK(g.get<uint64_t>(B + VT) == BLK);
+  std::vector<uint8_t> code(sizeof kMixer);
+  g.read(BLK, code.data(), code.size());
+  CHECK(!std::memcmp(code.data(), kMixer, sizeof kMixer));
+  CHECK(g.get<uint64_t>(BLK + 0x1000) == B + GEN);    // old
+  CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);  // target from the station list
+  CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 1);   // enabled
+
+  // ring feed: 0.2 s of audio in the pipeline -> written to the game ring, wpos follows
+  std::vector<int16_t> pcm(9600 * 2);
+  for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = int16_t(i % 1000);
+  CHECK(pipe.pushInput(reinterpret_cast<const uint8_t*>(pcm.data()), pcm.size() * 2) == pcm.size() * 2);
+  s.step(t += 0.01);
+  const uint32_t w1 = g.get<uint32_t>(BLK + 0x1000 + 0x24);
+  CHECK(w1 >= 9000);
+  CHECK(g.get<int16_t>(BLK + 0x4000 + 4 * 10) == pcm[20]);
+
+  // the game consumes; a flush (skip) drops what is queued: wpos = rpos
+  g.put<uint32_t>(BLK + 0x1000 + 0x28, 4096);
+  pipe.requestFlush();
+  s.step(t += 0.01);
+  CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x24) == 4096);
+
+  // another hook that took our mixer as its original (keeps calling us): we stay behind it
+  const uint64_t eng = 0x1100000000ull;
+  s.step(t += 1.1);  // baselines
+  g.put<uint64_t>(B + VT, B + 0xE802800);
+  for (int i = 0; i < 3; ++i) {
+    g.put<uint32_t>(BLK + 0x1000 + 0x34, g.get<uint32_t>(BLK + 0x1000 + 0x34) + 188);  // calls
+    g.put<uint32_t>(eng + TICK, g.get<uint32_t>(eng + TICK) + 188);
+    s.step(t += 1.1);
+  }
+  CHECK(g.get<uint64_t>(B + VT) == B + 0xE802800);  // no loop made
+  CHECK(g.get<uint64_t>(BLK + 0x1000) == B + GEN);
+
+  // a hook that bypasses us (the mixer ticks, our calls don't): chain in front of it
+  g.put<uint32_t>(eng + TICK, g.get<uint32_t>(eng + TICK) + 188);
+  s.step(t += 1.1);
+  CHECK(g.get<uint64_t>(B + VT) == BLK);
+  CHECK(g.get<uint64_t>(BLK + 0x1000) == B + 0xE802800);
+
+  // ...but not while the game is paused (nothing ticks): wait
+  g.put<uint64_t>(B + VT, B + 0xE802900);
+  s.step(t += 1.1);
+  s.step(t += 1.1);
+  CHECK(g.get<uint64_t>(B + VT) == B + 0xE802900);
+  g.put<uint64_t>(B + VT, BLK);  // (put back for what follows)
+  g.put<uint64_t>(BLK + 0x1000, B + GEN);
+  s.step(t += 1.1);
+
+  // the game restarts (new pid, fresh memory): a new block in the new process
+  g.pid_ = 101;
+  g.mem_.clear();
+  setupGame(g, k);
+  s.step(t += 0.01);
+  s.step(t += 3.1);
+  CHECK(s.installed());
+  CHECK(g.bootRuns == 2);
+  CHECK(g.get<uint64_t>(B + VT) == BLK);
+
+  // uninstall: old pointer back, mixer disabled, block kept
+  s.uninstall();
+  CHECK(g.get<uint64_t>(B + VT) == B + GEN);
+  CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 0);
+  CHECK(k.prot[BLK] == 7);
+  CHECK(!s.installed());
+
+  // a new payload run in the same game: reuses the block, no bootstrap
+  {
+    NativeSink s2(g, k, sigs());
+    fakeTime(s2);
+    PcmPipeline p2(48000, {48000, 2});
+    CHECK(s2.prepare(p2));
+    s2.step(200);
+    CHECK(s2.installed());
+    CHECK(g.bootRuns == 2);
+    CHECK(g.get<uint64_t>(B + VT) == BLK);
+    CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 1);
+    // ...and a third run while that mixer is still installed (s2 died without uninstalling):
+    // unhook it first, then reinstall, still chained to GenerateFrame (not to itself)
+    NativeSink s3(g, k, sigs());
+    fakeTime(s3);
+    PcmPipeline p3(48000, {48000, 2});
+    CHECK(s3.prepare(p3));
+    s3.step(300);
+    CHECK(s3.installed());
+    CHECK(g.get<uint64_t>(BLK + 0x1000) == B + GEN);
+    CHECK(g.get<uint64_t>(B + VT) == BLK);
+    s3.uninstall();
+  }
+
+  // VI-Patch started while our mixer was in the slot and chained to it (slot = its hook, which
+  // calls our block). A new run must stay behind it, never point the slot at us (a loop).
+  {
+    const uint64_t viHook = B + 0xE802800;
+    g.put<uint64_t>(B + VT, viHook);
+    CHECK(g.get<uint64_t>(BLK + 0x1000) == B + GEN);   // our mixer still chains to GenerateFrame
+    CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 0);  // disabled by the uninstall
+    NativeSink s4(g, k, sigs());
+    s4.mapper().setTime([] { return g_clock; }, [&](double d) {
+      g_clock += d;
+      g.put<uint32_t>(BLK + 0x1000 + 0x34, g.get<uint32_t>(BLK + 0x1000 + 0x34) + 57);  // VI-Patch calls us
+    });
+    PcmPipeline p4(48000, {48000, 2});
+    CHECK(s4.prepare(p4));
+    s4.step(350);
+    CHECK(s4.installed());
+    CHECK(g.get<uint64_t>(B + VT) == viHook);           // slot untouched
+    CHECK(g.get<uint64_t>(BLK + 0x1000) == B + GEN);    // chain untouched (no loop)
+    CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 1);   // enabled again
+    CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);  // target
+    // and it keeps feeding the ring from there
+    std::vector<int16_t> pcm2(4800 * 2, 7);
+    CHECK(p4.pushInput(reinterpret_cast<const uint8_t*>(pcm2.data()), pcm2.size() * 2) == pcm2.size() * 2);
+    s4.step(350.01);
+    CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x24) > g.get<uint32_t>(BLK + 0x1000 + 0x28));
+    s4.uninstall();
+    CHECK(g.get<uint64_t>(B + VT) == viHook);
+    CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 0);
+    g.put<uint64_t>(B + VT, B + GEN);
+  }
+
+  // fixed station (tests without the unlock)
+  {
+    FakeKernel k4;
+    FakeGame g4(k4);
+    setupGame(g4, k4);
+    NativeSink s4(g4, k4, sigs());
+    fakeTime(s4);
+    s4.setStation(31);
+    PcmPipeline p4(48000, {48000, 2});
+    CHECK(s4.prepare(p4));
+    s4.step(400);
+    CHECK(s4.installed());
+    CHECK(g4.get<uint32_t>(BLK + 0x1000 + 0x20) == 31);
+  }
+  {  // install gate (stage 1: VI-Patch hooks first): nothing happens until it opens
+    FakeKernel k11;
+    FakeGame g11(k11);
+    setupGame(g11, k11);
+    NativeSink s11(g11, k11, sigs());
+    fakeTime(s11);
+    bool open = false;
+    s11.setInstallGate([&]() -> const char* { return open ? nullptr : "waiting"; });
+    PcmPipeline p11(48000, {48000, 2});
+    CHECK(s11.prepare(p11));
+    s11.step(1100);
+    CHECK(!s11.installed());
+    CHECK(g11.bootRuns == 0);
+    CHECK(g11.get<uint64_t>(B + VT) == B + GEN);
+    open = true;
+    s11.step(1103.1);
+    CHECK(s11.installed());
+  }
+  {  // the tuned station ([mgr+0xF68] -> sound id at +8); waits while nothing is tuned
+    FakeKernel k10;
+    FakeGame g10(k10);
+    setupGame(g10, k10);
+    NativeSink s10(g10, k10, sigs());
+    fakeTime(s10);
+    s10.setStation(NativeSink::kTunedStation);
+    PcmPipeline p10(48000, {48000, 2});
+    CHECK(s10.prepare(p10));
+    s10.step(1000);
+    CHECK(!s10.installed());
+    const uint64_t mgr = 0x1000000000ull;
+    g10.put<uint64_t>(mgr + 0xF68, mgr + 0x2000);  // station 0 (sound id 13)
+    s10.step(1003.1);
+    CHECK(s10.installed());
+    CHECK(g10.get<uint32_t>(BLK + 0x1000 + 0x20) == 13);
+  }
+
+  // refusals: nothing is left installed or half-written
+  {  // the lookup disagrees with the game's imports
+    FakeKernel k5;
+    FakeGame g5(k5);
+    setupGame(g5, k5);
+    g5.put<uint64_t>(B + GOT_ERR, 0x800009999);
+    NativeSink s5(g5, k5, sigs());
+    fakeTime(s5);
+    PcmPipeline p5(48000, {48000, 2});
+    CHECK(s5.prepare(p5));
+    s5.step(500);
+    CHECK(!s5.installed());
+    CHECK(g5.bootRuns == 0);
+    CHECK(g5.get<uint64_t>(B + VT) == B + GEN);
+  }
+  {  // the gap isn't free (another mod uses it)
+    FakeKernel k6;
+    FakeGame g6(k6);
+    setupGame(g6, k6);
+    g6.put<uint32_t>(GAP + 0x40, 0xDEADBEEF);
+    NativeSink s6(g6, k6, sigs());
+    fakeTime(s6);
+    PcmPipeline p6(48000, {48000, 2});
+    CHECK(s6.prepare(p6));
+    s6.step(600);
+    CHECK(!s6.installed());
+    CHECK(g6.bootRuns == 0);
+    CHECK(g6.get<uint32_t>(GAP + 0x40) == 0xDEADBEEF);
+  }
+  {  // no audio calls (game paused): slot restored, gap cleaned, retried later
+    FakeKernel k7;
+    FakeGame g7(k7);
+    setupGame(g7, k7);
+    g7.audioRuns = false;
+    NativeSink s7(g7, k7, sigs());
+    fakeTime(s7);
+    PcmPipeline p7(48000, {48000, 2});
+    CHECK(s7.prepare(p7));
+    s7.step(700);
+    CHECK(!s7.installed());
+    CHECK(g7.bootRuns == 1);
+    CHECK(g7.get<uint64_t>(B + VT) == B + GEN);
+    CHECK(g7.get<uint32_t>(GAP) == 0);
+    CHECK(k7.prot[GAP] == 3);
+    g7.audioRuns = true;
+    s7.step(711);
+    CHECK(s7.installed());
+  }
+  {  // no RWX for the gap
+    FakeKernel k8;
+    FakeGame g8(k8);
+    setupGame(g8, k8);
+    k8.refuse = true;
+    NativeSink s8(g8, k8, sigs());
+    fakeTime(s8);
+    PcmPipeline p8(48000, {48000, 2});
+    CHECK(s8.prepare(p8));
+    s8.step(800);
+    CHECK(!s8.installed());
+    CHECK(g8.bootRuns == 0);
+    CHECK(g8.get<uint64_t>(B + VT) == B + GEN);
+  }
+  {  // no station 0xFD094486 in the list: not installed, nothing touched
+    FakeKernel k9;
+    FakeGame g9(k9);
+    g9.put<uint64_t>(B + VT, B + GEN);
+    NativeSink s9(g9, k9, sigs());
+    fakeTime(s9);
+    PcmPipeline p9(48000, {48000, 2});
+    CHECK(s9.prepare(p9));
+    s9.step(900);
+    CHECK(!s9.installed());
+    CHECK(g9.bootRuns == 0);
+  }
+
+  if (g_fail) return std::fprintf(stderr, "%d check(s) failed\n", g_fail), 1;
+  std::puts("native_sink: all checks passed");
+  return 0;
+}

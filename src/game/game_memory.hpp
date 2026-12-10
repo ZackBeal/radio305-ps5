@@ -16,6 +16,8 @@ class GameMemory {
   virtual bool attached() const = 0;
   virtual bool read(uint64_t va, void* dst, size_t n) = 0;
   virtual bool write(uint64_t va, const void* src, size_t n) = 0;
+  // The attached process (PS5 pid); -1 if none / not applicable.
+  virtual int pid() const { return -1; }
 };
 
 // PS5: finds the eboot.bin process whose title id == titleId. nullptr off-console.

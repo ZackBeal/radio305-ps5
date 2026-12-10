@@ -1,0 +1,358 @@
+#include "native_sink.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+
+#include "../game/mixer/mixer_bin.h"
+#include "../platform/platform.hpp"
+
+namespace sr {
+
+namespace {
+
+// = struct St in src/game/mixer/mixer.c
+struct MixerState {
+  uint64_t old, mixer, engine;
+  uint32_t poolOff, tickOff, target, wpos, rpos, lastTick;
+  float gain;
+  uint32_t calls, hits, ticks, under, enabled;
+};
+static_assert(offsetof(MixerState, wpos) == 0x24 && offsetof(MixerState, rpos) == 0x28 &&
+                  offsetof(MixerState, gain) == 0x30 && offsetof(MixerState, enabled) == 0x44,
+              "MixerState must match mixer.c");
+
+double steadyNow() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+void NativeSink::sleepS(double s) { mapper_.sleep(s); }
+
+bool NativeSink::resolve() {
+  if (resolved_) return true;
+  const struct {
+    const char* n;
+    uint64_t* v;
+  } need[] = {{"wave_player_vtable", &a_.vt}, {"wave_player_generate", &a_.gen}, {"mixer", &a_.mixer},
+              {"mixer.pool", &a_.pool},       {"audio_engine", &a_.engine},     {"audio_engine.tick", &a_.tick},
+              {"radio_mgr", &a_.mgr},         {"radio_mgr.count", &a_.count},   {"radio_mgr.list", &a_.list},
+              {"station.asset", &a_.asset},   {"image.bss_end", &a_.bssEnd},    {"import.sceKernelMprotect", &a_.gotMprot},
+              {"import.__error", &a_.gotErr}};
+  for (const auto& x : need)
+    if (!sigs_.get(x.n, *x.v)) {
+      logf("native: signature value '%s' missing (gta6-sigs.txt from sigscan export)", x.n);
+      return false;
+    }
+  // The bootstrap must fit in the bss's last page, after its end.
+  const uint64_t gap = gapFor(a_.bssEnd), pageEnd = (a_.bssEnd + 0x3FFF) & ~0x3FFFull;
+  if (gap + 0x100 > pageEnd) {
+    logf("native: no room for the bootstrap after the bss end %#llx", (unsigned long long)a_.bssEnd);
+    return false;
+  }
+  return resolved_ = true;
+}
+
+// The target station's sound id (station +0x8): a fixed one, or the hidden station's from the
+// radio manager's station list.
+int NativeSink::targetSoundId() {
+  uint64_t mgr = 0;
+  uint32_t count = 0;
+  if (!mem_.read(kModuleBase + a_.mgr, &mgr, 8) || !mgr || !mem_.read(mgr + a_.count, &count, 4) || !count ||
+      count > 512)
+    return -1;
+  if (fixedStation_ >= 0) return fixedStation_;  // the radio is loaded: that's all a fixed id needs
+  if (fixedStation_ == kTunedStation) {  // the station tuned right now: [mgr+0xF68] -> u16 sound id at +8
+    uint64_t tuned = 0;
+    uint16_t id = 0;
+    if (!mem_.read(mgr + kOffTuned, &tuned, 8) || !tuned || !mem_.read(tuned + 8, &id, 2) || !id) return -1;
+    return id;
+  }
+  std::vector<uint64_t> list(count);
+  if (!mem_.read(mgr + a_.list, list.data(), 8 * size_t(count))) return -1;
+  for (uint64_t st : list) {
+    uint64_t asset = 0;
+    uint32_t hash = 0;
+    uint16_t id = 0;
+    if (st && mem_.read(st + a_.asset, &asset, 8) && asset && mem_.read(asset + 8, &hash, 4) && hash == kStationHash &&
+        mem_.read(st + 8, &id, 2))
+      return id;
+  }
+  return -1;
+}
+
+bool NativeSink::install(double now) {
+  if (!resolve()) return false;
+  auto why = [&](const char* r) {  // each reason once, until it changes
+    if (lastWhy_ != r) logf("native: not installed yet: %s", r);
+    lastWhy_ = r;
+    return false;
+  };
+  if (gate_)
+    if (const char* wait = gate_()) return why(wait);
+  const int target = targetSoundId();
+  if (target < 0) return why("radio not loaded (no station 0xFD094486 in the list yet)");
+  const uint64_t slotVa = kModuleBase + a_.vt, block = kModuleBase + blockFor(a_.bssEnd);
+  uint64_t old = 0;
+  if (!mem_.read(slotVa, &old, 8) || !old) return why("wave player slot 0 unreadable");
+  // Our mixer from an earlier run still installed (the payload died before uninstalling): take
+  // it out of the chain first, so its block is never rewritten while the game runs it.
+  if (old == block) {
+    uint64_t prev = 0;
+    if (!mem_.read(block + kOffState + offsetof(MixerState, old), &prev, 8) || !prev)
+      return why("slot 0 holds our block but its chain pointer is unreadable");
+    logf("native: an earlier mixer is still installed: unhooking it (chained to %#llx)", (unsigned long long)prev);
+    mem_.write(slotVa, &prev, 8);
+    sleepS(1);
+    old = prev;
+  }
+  const bool isGen = old == kModuleBase + a_.gen;
+  if (!isGen && !(old >= kModuleBase && old < kModuleBase + 0x10000000) && old < 0x100000000ull) {
+    logf("native: wave player slot 0 holds %#llx: unexpected, not installing", (unsigned long long)old);
+    nextTry_ = now + 30;
+    return false;
+  }
+  lastWhy_ = nullptr;
+
+  BlockSpec spec;
+  spec.slot = slotVa;
+  spec.gap = kModuleBase + gapFor(a_.bssEnd);
+  spec.block = block;
+  spec.size = kBlockSize;
+  spec.gotMprotect = kModuleBase + a_.gotMprot;
+  spec.gotError = kModuleBase + a_.gotErr;
+  if (!mapper_.map(spec)) {
+    logf("native: no block in the game: %s%s", mapper_.why(), mapper_.retryable() ? " (retrying)" : "");
+    nextTry_ = now + (mapper_.retryable() ? 10 : 300);
+    return false;
+  }
+  if (mapper_.reused()) logf("native: reusing our block at %#llx", (unsigned long long)block);
+
+  // A reused block that something still calls: another hook (e.g. VI-Patch, started after an
+  // earlier run of ours) took our mixer as its "original". Installing in front of it would make
+  // the two call each other forever. Stay behind it: refresh the mixer in place, slot untouched.
+  if (mapper_.reused()) {
+    uint32_t c0 = 0, c1 = 0;
+    mem_.read(block + kOffState + offsetof(MixerState, calls), &c0, 4);
+    sleepS(0.3);
+    mem_.read(block + kOffState + offsetof(MixerState, calls), &c1, 4);
+    if (c1 != c0) {
+      std::vector<uint8_t> head(sizeof kMixer);
+      uint64_t chain = 0;
+      if (!mem_.read(block, head.data(), head.size()) || std::memcmp(head.data(), kMixer, sizeof kMixer) ||
+          !mem_.read(block + kOffState + offsetof(MixerState, old), &chain, 8) || !chain) {
+        logf("native: an older mixer in our block is still called by %#llx: not touching it (restart the game)",
+             (unsigned long long)old);
+        nextTry_ = now + 300;
+        return false;
+      }
+      const uint32_t tgt = uint32_t(target), on = 1;
+      const float g = float(volume_.load()) / 100.0f / 32768.0f;
+      const uint64_t mixerVa = kModuleBase + a_.mixer, engineVa = kModuleBase + a_.engine;
+      uint32_t rpos = 0;
+      mem_.read(block + kOffState + offsetof(MixerState, rpos), &rpos, 4);
+      mem_.write(block + kOffState + offsetof(MixerState, mixer), &mixerVa, 8);
+      mem_.write(block + kOffState + offsetof(MixerState, engine), &engineVa, 8);
+      mem_.write(block + kOffState + offsetof(MixerState, target), &tgt, 4);
+      mem_.write(block + kOffState + offsetof(MixerState, gain), &g, 4);
+      mem_.write(block + kOffState + offsetof(MixerState, wpos), &rpos, 4);  // empty ring
+      mem_.write(block + kOffState + offsetof(MixerState, enabled), &on, 4);
+      block_ = block, old_ = chain, pid_ = mem_.pid();
+      w_ = rpos, lastRpos_ = rpos, lastRposT_ = now, offAir_ = false, gainDirty_ = false;
+      lastCalls_ = c1, lastTick_ = 0, behind_ = true, nextCheck_ = 0;
+      seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
+      logf("native: our mixer is still called by %#llx (it chained to us): staying behind it, station sound id %d",
+           (unsigned long long)old, target);
+      return true;
+    }
+  }
+
+  std::vector<uint8_t> back(sizeof kMixer);
+  MixerState st{};
+  st.old = old;
+  st.mixer = kModuleBase + a_.mixer;
+  st.engine = kModuleBase + a_.engine;
+  st.poolOff = uint32_t(a_.pool);
+  st.tickOff = uint32_t(a_.tick);
+  st.target = uint32_t(target);
+  st.gain = float(volume_.load()) / 100.0f / 32768.0f;
+  st.enabled = 1;
+  MixerState chk{};
+  if (!mem_.write(block, kMixer, sizeof kMixer) || !mem_.read(block, back.data(), back.size()) ||
+      std::memcmp(back.data(), kMixer, sizeof kMixer) || !mem_.write(block + kOffState, &st, sizeof st) ||
+      !mem_.read(block + kOffState, &chk, sizeof chk) || std::memcmp(&chk, &st, sizeof st)) {
+    logf("native: writing the mixer failed");
+    nextTry_ = now + 10;
+    return false;
+  }
+  // One live write: the game picks it up on its next call. No stop needed for 8 aligned bytes.
+  uint64_t now8 = 0;
+  if (!mem_.write(slotVa, &block, 8) || !mem_.read(slotVa, &now8, 8) || now8 != block) {
+    logf("native: installing the mixer failed (slot holds %#llx)", (unsigned long long)now8);
+    if (now8 == block) mem_.write(slotVa, &old, 8);
+    nextTry_ = now + 10;
+    return false;
+  }
+  block_ = block, old_ = old, pid_ = mem_.pid();
+  w_ = 0, lastRpos_ = 0, lastRposT_ = now, offAir_ = false, gainDirty_ = false;
+  lastCalls_ = 0, lastTick_ = 0, behind_ = false, nextCheck_ = 0;
+  seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
+  logf("native: mixer installed at %#llx (station sound id %d, chained to %#llx%s)", (unsigned long long)block, target,
+       (unsigned long long)old, isGen ? ": GenerateFrame" : ": another mod's hook");
+  return true;
+}
+
+void NativeSink::uninstall() {
+  if (!block_) return;
+  if (mem_.attached() && mem_.pid() == pid_) {
+    const uint64_t slotVa = kModuleBase + a_.vt;
+    uint64_t cur = 0;
+    bool restored = false;
+    if (mem_.read(slotVa, &cur, 8) && cur == block_) restored = mem_.write(slotVa, &old_, 8);
+    // Threads already inside the mixer finish first; then nothing new mixes even if the slot
+    // couldn't be put back (another mod chained in front of us): pass-through only.
+    sleepS(1);
+    const uint32_t off = 0;
+    mem_.write(block_ + kOffState + offsetof(MixerState, enabled), &off, 4);
+    logf("native: mixer uninstalled %s, disabled; block kept at %#llx", restored ? "ok" : "(slot changed: left chained)",
+         (unsigned long long)block_);
+  }
+  block_ = 0;
+}
+
+bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
+  while (n) {
+    const uint32_t at = w_ & (kRingFrames - 1);
+    const uint32_t k = std::min(n, kRingFrames - at);
+    if (!mem_.write(block_ + kOffRing + uint64_t(at) * 4, f, size_t(k) * 4)) return false;
+    w_ += k, f += size_t(k) * 2, n -= k;
+  }
+  return mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+}
+
+void NativeSink::step(double now) {
+  if (!mem_.attached()) {
+    block_ = 0;
+    if (now >= nextTry_) {
+      nextTry_ = now + 3;
+      if (mem_.attach()) logf("native: game attached");
+    }
+    return;
+  }
+  if (block_ && mem_.pid() != pid_) {  // a new game process: the old block went with the old one
+    logf("native: game restarted");
+    block_ = 0;
+  }
+  if (!block_) {
+    if (now >= nextTry_) {
+      nextTry_ = now + 3;
+      if (!install(now)) mem_.attach();  // a closed game can keep "reading" zeros: look it up again
+    }
+    return;
+  }
+  const uint64_t slotVa = kModuleBase + a_.vt;
+  if (now >= nextCheck_) {  // still ours? (another mod may hook again at game start)
+    nextCheck_ = now + 1;
+    uint64_t cur = 0;
+    if (!mem_.read(slotVa, &cur, 8) || !cur) {
+      logf("native: game gone");
+      block_ = 0;
+      mem_.attach();
+      return;
+    }
+    // Another hook in slot 0: if it still calls us (it took our mixer as its "original"),
+    // putting ourselves in front of it would make the two call each other forever. Chain in
+    // front only once it's proven to bypass us: the game's mixer ticks, our calls don't.
+    uint32_t calls = 0, tick = 0;
+    uint64_t eng = 0;
+    mem_.read(block_ + kOffState + offsetof(MixerState, calls), &calls, 4);
+    if (mem_.read(kModuleBase + a_.engine, &eng, 8) && eng) mem_.read(eng + a_.tick, &tick, 4);
+    if (cur == block_) {
+      behind_ = false;
+    } else if (calls != lastCalls_) {
+      if (!behind_) logf("native: slot 0 now %#llx, which still calls our mixer: staying behind it", (unsigned long long)cur);
+      behind_ = true;
+    } else if (tick != lastTick_) {
+      logf("native: slot 0 replaced by %#llx, which bypasses us: chaining in front of it", (unsigned long long)cur);
+      mem_.write(block_ + kOffState + offsetof(MixerState, old), &cur, 8);
+      old_ = cur;
+      mem_.write(slotVa, &block_, 8);
+      behind_ = false;
+    }
+    lastCalls_ = calls, lastTick_ = tick;
+  }
+  if (gainDirty_.exchange(false)) {
+    const float g = float(volume_.load()) / 100.0f / 32768.0f;
+    mem_.write(block_ + kOffState + offsetof(MixerState, gain), &g, 4);
+  }
+  uint32_t rpos = 0;
+  if (!mem_.read(block_ + kOffState + offsetof(MixerState, rpos), &rpos, 4)) return;
+  const uint64_t gen = pipe_->flushGeneration();
+  if (gen != seenFlushGen_) {  // skip / seek: drop what is queued in the game
+    seenFlushGen_ = gen;
+    w_ = rpos;
+    mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+  }
+  uint32_t queued = w_ - rpos;
+  if (queued > kRingFrames) {
+    w_ = rpos;
+    mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+    queued = 0;
+  }
+  // Off air: the station isn't being played (not tuned, on foot, paused). Keep the stream
+  // running in real time instead of stalling it, like a real radio station.
+  if (rpos != lastRpos_) {
+    if (offAir_) logf("native: back on air");
+    lastRpos_ = rpos, lastRposT_ = now, offAir_ = false;
+  } else if (!offAir_ && queued >= kHighWater / 2 && now - lastRposT_ > 1.5) {
+    offAir_ = true, drainT_ = now;
+    logf("native: off air (station not playing), stream keeps running");
+  } else if (queued < kHighWater / 2) {
+    lastRposT_ = now;
+  }
+  if (!gateOpen_) return;
+  if (offAir_) {
+    const size_t frames = std::min<size_t>(size_t((now - drainT_) * 48000.0), scratch_.size() / 2);
+    drainT_ = now;
+    if (frames) pipe_->pullAvailable(scratch_.data(), frames);
+    return;
+  }
+  if (queued < kHighWater) {
+    const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
+    if (got) leveler_.process(scratch_.data(), got);
+    if (got && !writeFrames(scratch_.data(), uint32_t(got))) {
+      logf("native: ring write failed");
+      block_ = 0;
+    }
+  }
+}
+
+bool NativeSink::prepare(PcmPipeline& pipe) {
+  pipe_ = &pipe;
+  scratch_.resize(size_t(kHighWater) * 2);
+  seenFlushGen_ = pipe.flushGeneration();
+  return resolve();
+}
+
+bool NativeSink::start(PcmPipeline& pipe) {
+  if (!prepare(pipe)) return false;
+  running_ = true;
+  thread_ = std::thread([this] {
+    while (running_) {
+      step(steadyNow());
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    uninstall();
+  });
+  logf("native: sink started, waiting for the game's radio");
+  return true;
+}
+
+void NativeSink::stop() {
+  if (!running_.exchange(false)) return;
+  if (thread_.joinable()) thread_.join();
+}
+
+}  // namespace sr

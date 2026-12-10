@@ -1,0 +1,108 @@
+#include "block_mapper.hpp"
+
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+#include "../platform/platform.hpp"
+#include "boot/boot_bin.h"
+#include "game_kernel.hpp"
+#include "game_memory.hpp"
+
+namespace sr {
+
+double BlockMapper::now() const {
+  if (now_) return now_();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+void BlockMapper::sleep(double s) const {
+  if (sleep_) return sleep_(s);
+  std::this_thread::sleep_for(std::chrono::duration<double>(s));
+}
+
+uint64_t BlockMapper::map(const BlockSpec& s) {
+  why_ = nullptr, retry_ = false, reused_ = false;
+  // An earlier run in this game process already made it: reuse.
+  const int pb = kern_.protection(s.block, s.size);
+  if (pb >= 0) {
+    if (pb != 7 && !kern_.setProtection(s.block, s.size, 7)) return fail("existing block: protection change failed", false);
+    if (kern_.protection(s.block, s.size) != 7) return fail("existing block is not RWX", false);
+    reused_ = true;
+    return s.block;
+  }
+
+  // 1. libkernel's mmap / __error in the game, cross-checked against the game's own imports
+  const uint64_t fnMmap = kern_.libkernelSymbol(kNidMmap);
+  const uint64_t fnMprot = kern_.libkernelSymbol(kNidMprotect), fnErr = kern_.libkernelSymbol(kNidError);
+  uint64_t gotMprot = 0, gotErr = 0;
+  mem_.read(s.gotMprotect, &gotMprot, 8);
+  mem_.read(s.gotError, &gotErr, 8);
+  if (!fnMmap || !fnMprot || fnMprot != gotMprot || !fnErr || fnErr != gotErr) {
+    logf("native: libkernel lookup: mmap %#llx, sceKernelMprotect %#llx (GOT %#llx), __error %#llx (GOT %#llx)",
+         (unsigned long long)fnMmap, (unsigned long long)fnMprot, (unsigned long long)gotMprot,
+         (unsigned long long)fnErr, (unsigned long long)gotErr);
+    return fail("libkernel lookup does not match the game's imports", true);
+  }
+
+  // 2. the gap and the slot
+  uint8_t cur[sizeof kBoot] = {}, zero[sizeof kBoot] = {};
+  if (!mem_.read(s.gap, cur, sizeof cur) || std::memcmp(cur, zero, sizeof cur)) return fail("bootstrap gap not free", false);
+  uint64_t old = 0;
+  if (!mem_.read(s.slot, &old, 8) || !old || old == s.gap) return fail("wave player slot unreadable", true);
+  const int p0 = kern_.protection(s.gap, sizeof kBoot);
+  if (p0 < 0) return fail("bootstrap gap protection unreadable", false);
+  if (!kern_.setProtection(s.gap, sizeof kBoot, 7) || kern_.protection(s.gap, sizeof kBoot) != 7) {
+    kern_.setProtection(s.gap, sizeof kBoot, p0);
+    return fail("no RWX for the bootstrap gap", false);
+  }
+  uint8_t img[sizeof kBoot];
+  std::memcpy(img, kBoot, sizeof img);
+  auto put = [&](unsigned off, uint64_t v) { std::memcpy(img + off, &v, 8); };
+  put(kBootOld, old);
+  put(kBootMmap, fnMmap);
+  put(kBootError, fnErr);
+  put(kBootBlk, s.block);
+  put(kBootSize, s.size);
+  uint8_t back[sizeof img] = {};
+  if (!mem_.write(s.gap, img, sizeof img) || !mem_.read(s.gap, back, sizeof back) || std::memcmp(back, img, sizeof img)) {
+    mem_.write(s.gap, zero, sizeof zero);
+    kern_.setProtection(s.gap, sizeof kBoot, p0);
+    return fail("bootstrap write failed", true);
+  }
+
+  // 3. one live swap; the first audio call maps the block (flag 2)
+  const double t0 = now();
+  mem_.write(s.slot, &s.gap, 8);
+  uint32_t flag = 0;
+  while (now() - t0 < 5) {
+    mem_.read(s.gap + kBootFlag, &flag, 4);
+    if (flag == 2) break;
+    sleep(0.002);
+  }
+  const double took = now() - t0;
+  uint64_t s8 = 0;
+  bool restored = false;
+  if (mem_.read(s.slot, &s8, 8) && s8 == s.gap) restored = mem_.write(s.slot, &old, 8) && mem_.read(s.slot, &s8, 8) && s8 == old;
+
+  // 4. cleanup once nothing can be on the bootstrap any more
+  sleep(1);
+  mem_.read(s.gap + kBootFlag, &flag, 4);
+  uint64_t result = 0;
+  uint32_t err = 0;
+  mem_.read(s.gap + kBootResult, &result, 8);
+  mem_.read(s.gap + kBootErr, &err, 4);
+  if (restored && flag != 1) {
+    mem_.write(s.gap, zero, sizeof zero);
+    kern_.setProtection(s.gap, sizeof kBoot, p0);
+  } else {
+    logf("native: bootstrap left in place (flag %u, slot %s)", flag, restored ? "restored" : "changed by someone else");
+  }
+  if (flag == 0) return fail("no audio call reached the bootstrap in 5 s (game paused?)", true);
+  logf("native: game's mmap returned %#llx (errno %u) after %.1f ms", (unsigned long long)result, err, took * 1000);
+  if (result != s.block) return fail("mmap in the game failed", false);
+  if (!kern_.setProtection(s.block, s.size, 7) || kern_.protection(s.block, s.size) != 7)
+    return fail("block protection change failed", false);
+  return s.block;
+}
+
+}  // namespace sr

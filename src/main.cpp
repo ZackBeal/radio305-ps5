@@ -28,6 +28,9 @@
 #include "game/vipatch_layout.hpp"
 #include "platform/platform.hpp"
 #include "sink/sinks.hpp"
+#include "game/game_kernel.hpp"
+#include "game/sig_values.hpp"
+#include "sink/native_sink.hpp"
 #include "sink/vipatch_control.hpp"
 #include "sink/vipatch_sink.hpp"
 #include "source/file_player.hpp"
@@ -117,10 +120,51 @@ int main(int argc, char** argv) {
 #endif
 
   // ---- sink ----
-  std::unique_ptr<sr::GameMemory> gameMem;
+  std::unique_ptr<sr::GameMemory> gameMem, nativeMem;
+  std::unique_ptr<sr::GameKernel> gameKernel;
   std::unique_ptr<sr::PcmSink> sink;
+  std::unique_ptr<sr::VipatchSink> vipatchMeta;  // sink=native: VI-Patch keeps the label/icon (stage 1)
   sr::VipatchSink* vipatch = nullptr;
-  if (cfg.sink == "vipatch") {
+  sr::NativeSink* native = nullptr;
+  if (cfg.sink == "native") {
+    // Our own mixer in the game for the audio; VI-Patch still unlocks the station and shows
+    // its name and icon, so its sink runs in metadata-only mode beside it.
+    gameMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
+    nativeMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
+    if (!gameMem || !nativeMem) {
+      sr::logf("sink=native needs the PS5 build");
+      return 1;
+    }
+    gameKernel = sr::makePs5GameKernel(*nativeMem);
+    sr::SigValues sigs;
+    if (!gameKernel || !sigs.load(cfg.sigs)) {
+      sr::notify("Spotify Radio: sink=native needs " + cfg.sigs + " (sigscan export)");
+      return 1;
+    }
+    auto ns = std::make_unique<sr::NativeSink>(*nativeMem, *gameKernel, std::move(sigs));
+    ns->setVolume(cfg.volume);
+    ns->setBoostDb(cfg.boostDb);
+    if (cfg.nativeStation != -1) {  // a sound id, or kTunedStation (-2)
+      ns->setStation(cfg.nativeStation);
+      if (cfg.nativeStation == sr::NativeSink::kTunedStation)
+        sr::logf("native: playing on the station tuned when the mixer installs (native_station=tuned)");
+      else
+        sr::logf("native: playing on station sound id %d (native_station)", cfg.nativeStation);
+    }
+    native = ns.get();
+    sink = std::move(ns);
+    vipatchMeta = std::make_unique<sr::VipatchSink>(*gameMem);
+    vipatchMeta->setAudio(false);
+    if (cfg.nativeStation == -1) {  // Custom: VI-Patch unlocks it, so it must hook slot 0 before us
+      auto* vp = vipatchMeta.get();
+      native->setInstallGate([vp]() -> const char* {
+        return vp->ringReady() ? nullptr : "waiting for VI-Patch's radio inject (it must hook the wave player first)";
+      });
+    }
+    vipatchMeta->setVolume(cfg.volume);
+    vipatch = vipatchMeta.get();
+    sr::logf("native: volume %d, boost %+.1f dB (limited); label/icon via VI-Patch", cfg.volume, cfg.boostDb);
+  } else if (cfg.sink == "vipatch") {
     gameMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
     if (!gameMem) {
       sr::logf("sink=vipatch needs the PS5 build; use sink=tcp on host");
@@ -141,6 +185,7 @@ int main(int argc, char** argv) {
   }
 
   sr::PcmPipeline pipe(inRate, sink->format());
+  if (vipatchMeta) vipatchMeta->start(pipe);  // metadata only: it never pulls
   if (!sink->start(pipe)) {
     sr::notify("Spotify Radio: sink '" + std::string(sink->name()) + "' failed to start");
     return 1;
@@ -156,11 +201,16 @@ int main(int argc, char** argv) {
     h.prev = [&] { if (auto* t = target.load()) t->previous(); };
     h.setPaused = [&](bool p) {
       vipatch->setGateOpen(!p);
+      if (native) native->setGateOpen(!p);
       if (auto* t = target.load()) t->setPaused(p);
     };
-    h.setVolume = [&](int v) { vipatch->setVolume(v); };
+    h.setVolume = [&](int v) {
+      vipatch->setVolume(v);
+      if (native) native->setVolume(v);
+    };
     h.status = [&] {
-      return std::string(vipatch->offAir() ? "paused" : "playing") + " 1/1 vol " +
+      const bool off = native ? native->offAir() : vipatch->offAir();
+      return std::string(off ? "paused" : "playing") + " 1/1 vol " +
              std::to_string(vipatch->volume()) + " mode always Spotify";
     };
     h.folder = [&](int k) {
@@ -296,6 +346,7 @@ int main(int argc, char** argv) {
   if (drain.joinable()) drain.join();
   control.stop();
   sink->stop();
+  if (vipatchMeta) vipatchMeta->stop();
   sr::logf("stopped cleanly");
   return 0;
 }

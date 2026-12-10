@@ -226,6 +226,8 @@ void VipatchSink::tick() {
   if (diag_) diagTick(t);
 
   // Spotify skip/seek -> drop what the game has queued as well.
+  if (!audio_) return;  // metadata only (sink=native carries the audio)
+
   const uint64_t gen = pipe_->flushGeneration();
   if (gen != seenFlushGen_) {
     seenFlushGen_ = gen;
