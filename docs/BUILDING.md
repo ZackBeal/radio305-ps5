@@ -1,0 +1,67 @@
+# Building and testing
+
+Two kinds of build: **host** (tests and the `sigscan` tool, on your PC) and **PS5** (the payloads, cross-compiled with the PS5 payload SDK).
+
+## Host build and tests
+
+Needs: CMake 3.20+, a C++17 compiler (GCC or Clang), `curl`, `tar` with bzip2 support, and, for two of the test suites, the PulseAudio headers (Debian/Ubuntu: `libpulse-dev`; only the headers are used, not the library).
+
+```sh
+scripts/fetch-mbedtls.sh                       # once: pinned mbedTLS into third_party/mbedtls
+cmake -S . -B build-host
+cmake --build build-host -j
+(cd build-host && ctest --output-on-failure)
+```
+
+- **18 test suites.** The two `fakepulse_*` suites are skipped (CMake prints "PulseAudio headers not found") when the headers are missing; the other 16 always run.
+- `-DSR_WITH_TLS=OFF` builds without mbedTLS (no HTTPS, so no album art over the network) and skips the fetch step.
+- The host build also produces the `sigscan` tool (`build-host/sigscan`).
+- `build*/` and `dist/` are git-ignored. Keep build trees out of `/tmp` if it is small on your machine; `-B` can point anywhere.
+
+### mbedTLS
+
+HTTPS for album art uses mbedTLS **3.6.8** (LTS), built from source as a static library with programs and tests off. `scripts/fetch-mbedtls.sh` downloads the release tarball from the Mbed-TLS GitHub releases and checks its SHA-256 (`bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b`) **before** unpacking it into `third_party/mbedtls`. If that directory already exists (a checkout or a symlink to one) the script does nothing. `third_party/` is git-ignored. To change the version, change the version and hash in the script together, and note it in [THIRD_PARTY.md](../THIRD_PARTY.md).
+
+## PS5 build
+
+Needs the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) **v0.50** and a complete system LLVM (including `ld.lld`). The CI downloads the SDK release zip and checks it against `2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2` (SHA-256); do the same if you fetch it yourself.
+
+Tell the scripts where the SDK is, either with environment variables or in a git-ignored `.env.local` at the repository root:
+
+```sh
+echo 'PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk' > .env.local
+```
+
+(`LLVM_CONFIG` defaults to `/usr/bin/llvm-config`; set it if your LLVM lives elsewhere.) Then:
+
+```sh
+scripts/fetch-mbedtls.sh
+scripts/build-ps5.sh        # -> dist/spotify-radio.elf (+ .sha256)
+port/slx/build-ps5.sh       # -> dist/soloist-ps5/slx.elf and slx-sup.elf
+"$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -o dist/soloist-ps5/sr-launch.elf tools/sr-launch/launch.c -lkernel
+```
+
+`port/slx/build-ps5.sh` copies the PulseAudio headers from `/usr/include/pulse`, so it needs them installed. `radio-probe.elf` (the read-only reverse-engineering probe) is another target of the PS5 CMake build: `cmake --build build-ps5 --target radio-probe`.
+
+### The in-game pieces are prebuilt
+
+The few bytes that run *inside the game* (`src/game/mixer/mixer.c`, `src/game/boot/boot.s`, `src/game/notrack/notrack.s`) are checked in as generated headers (`*_bin.h`). If you change one of those sources, run the `build.sh` next to it (needs `clang`, `ld.lld`, `llvm-objcopy`, `llvm-mc` and `python3`) and commit the regenerated header with it.
+
+### Reproducible builds
+
+The build is set up so the binaries contain no absolute source paths (`-ffile-prefix-map` in `CMakeLists.txt`, which also covers mbedTLS) and a build ID that is a hash of the output rather than a random UUID (`--build-id=md5` for PS5 targets). Our own code builds with `-Wall -Wextra` and no warnings. Two builds of the same commit with the same toolchain should therefore produce identical files; this has not been checked across different machines.
+
+## Game signatures
+
+The game's code is execute-only on the console, so the payload cannot scan it. Instead the addresses are resolved on a PC against **your own decrypted copy of the game's eboot** and exported to a text file the payload reads:
+
+```sh
+build-host/sigscan /path/to/eboot.bin resolve              # checks every signature matches exactly once
+build-host/sigscan /path/to/eboot.bin export > gta6-sigs.txt
+```
+
+Copy `gta6-sigs.txt` to `/data/sr/gta6-sigs.txt` on the console (the `sigs=` setting). `export` fails if any signature does not resolve, which is how a game update shows up. Signatures live in `src/game/gta6_signatures.hpp`, and each must match exactly once. How they were derived: [gta6-radio-re.md](gta6-radio-re.md). `sigscan` has more modes for research (`find`, `xref`, `calls`, `q`, `rank`); the comment at the top of `tools/sigscan/sigscan.cpp` lists all modes (the usage line it prints is shorter).
+
+## Release builds
+
+GitHub Actions builds and publishes release artifacts: see [RELEASING.md](RELEASING.md).

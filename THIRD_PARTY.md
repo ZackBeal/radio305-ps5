@@ -1,0 +1,31 @@
+# Third-party components
+
+This project's own code is [GPL-3.0-or-later](LICENSE). The components below keep their own licenses. Per-file versions, sources and SHA-256 hashes of the vendored files are in [src/third_party/PROVENANCE.md](src/third_party/PROVENANCE.md).
+
+## Vendored in the repository (`src/third_party/`)
+
+| Component | Used for | License |
+|---|---|---|
+| [dr_mp3, dr_flac, dr_wav](https://github.com/mackron/dr_libs) (mackron) | decoding your local music | public domain or MIT-0 (dual) |
+| [stb_vorbis, stb_image](https://github.com/nothings/stb) (nothings) | Ogg Vorbis decoding; reading cover images | public domain or MIT (dual) |
+| [nlohmann/json](https://github.com/nlohmann/json) 3.11.2 | Soloist's WebSocket messages | MIT |
+
+The license text for each is in the header of its file.
+
+## Fetched at build time (not in the repository)
+
+| Component | Used for | License | How |
+|---|---|---|---|
+| [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6.8 | HTTPS for album art | Apache-2.0 or GPL-2.0-or-later (your choice) | `scripts/fetch-mbedtls.sh`, SHA-256 checked, statically linked into `spotify-radio.elf` |
+| [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) v0.50 | cross-compiling the payloads; its runtime libraries are linked into them | see the SDK's repository (not summarised here) | the CI downloads the release zip and checks its SHA-256; local builds use your own copy |
+
+Release binaries therefore contain Mbed TLS and parts of the SDK; whoever distributes them must meet those licenses (notices and corresponding source). See [docs/RELEASING.md](docs/RELEASING.md).
+
+## Not included, never redistributed
+
+- **Spotify Soloist** is Spotify's proprietary client. It is not bundled, patched or redistributed; you obtain it from Spotify yourself ([README](README.md#what-you-supply-for-spotify-playback)).
+- **GTA VI** code and assets are not included. Only derived facts (addresses, signatures) are, in [docs/gta6-radio-re.md](docs/gta6-radio-re.md) and `src/game/gta6_signatures.hpp`.
+
+## Credits for ideas, not code
+
+**VI-Patch** by ZiZc3 and contributors was used for leads on where to look in the game. No VI-Patch code is used here. The one overlap is that the vendored decoder files (dr_libs, stb) were copied from VI-Patch's pinned source tree; they are the unmodified upstream public-domain files (see PROVENANCE.md), not VI-Patch's own code.

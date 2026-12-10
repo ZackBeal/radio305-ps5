@@ -8,7 +8,7 @@
      the payload on <ps5>:9204 (framing: see src/source/net_source.hpp).
   3. Follows Soloist's WebSocket API for title/artist/album/cover and play state,
      fetches the cover here (the console needs no internet), and turns the
-     payload's "next/prev/pause/resume" (VI-Patch wheel controls) into Soloist commands.
+     payload's "next/prev/pause/resume" (the wheel controls) into Soloist commands.
 
 Standard library only. Run with python3 -I.
   --test-wav FILE   stream a 48 kHz s16 stereo WAV instead of capturing (no Soloist needed)

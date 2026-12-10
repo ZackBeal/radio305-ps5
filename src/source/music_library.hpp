@@ -1,6 +1,6 @@
 #pragma once
 // The inputs of our station: Spotify first, then your music. radio_dir (default
-// /data/vi-patch/radio, where VI-Patch users already keep their songs) and USB:/radio: the songs
+// /data/vi-patch/radio, where VI-Patch users already keep their songs) and /mnt/usb0..7/radio: the songs
 // right in it are one input (local_name, "Local"), every subfolder is one more; copies of a
 // folder on the console and on USB merge. A folder's station.txt is its shown name, its
 // cover.png / cover.jpg its picture; radio.txt sets shuffle= and tags=.

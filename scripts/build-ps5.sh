@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-build spotify-radio.elf with the pinned ps5-payload-sdk (v0.50).
+# Cross-build spotify-radio.elf with the pinned ps5-payload-sdk (v0.50, see docs/BUILDING.md).
 # Output: dist/spotify-radio.elf + dist/spotify-radio.elf.sha256
 set -euo pipefail
 cd "$(dirname "$0")/.."

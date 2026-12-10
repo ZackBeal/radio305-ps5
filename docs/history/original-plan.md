@@ -1,3 +1,5 @@
+> **History.** This is a design record, not documentation of the current project: see the [README](../../README.md) and [docs index](../README.md). It describes an approach that was abandoned.
+
 # Original design plan (historical)
 
 > Written before the Soloist route existed: the cspot/librespot path described here was abandoned after Spotify refused audio keys to the open-source clients. Kept for the reasoning; see the top-level README for what was built.

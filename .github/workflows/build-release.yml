@@ -20,16 +20,16 @@ jobs:
       - name: Fetch pinned mbedTLS 3.6.8 (HTTPS for album art; SHA-256 checked)
         run: scripts/fetch-mbedtls.sh
 
+      - name: Install PS5 build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 lld-18 nasm libpulse-dev unzip
+
       - name: Run host tests
         run: |
           cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release
           cmake --build build-host --parallel 2
           ctest --test-dir build-host --output-on-failure
-
-      - name: Install PS5 build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 lld-18 nasm libpulse-dev unzip
 
       - name: Verify and unpack PS5 Payload SDK v0.50
         working-directory: ${{ runner.temp }}

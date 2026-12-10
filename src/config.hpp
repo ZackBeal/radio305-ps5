@@ -8,7 +8,7 @@
 //                             tone = a 440 Hz test tone, wav = a looping WAV (tests without Spotify)
 //   net_port=9204             where source=net listens (slx.conf's audio output points here)
 //   soloist_ws=127.0.0.1:9090 Soloist's WebSocket API: song, album art, skip/previous/pause
-//   music=1                   your music folders (radio_dir, USB:/radio) as more inputs after Spotify
+//   music=1                   your music folders (radio_dir, /mnt/usb0..7/radio) as more inputs after Spotify
 //   radio_dir=/data/vi-patch/radio   its subfolders = inputs; the songs right in it = local_name
 //   spotify_folder=Spotify    Spotify's input name (a radio_dir/<name>/ folder can hold its station.txt)
 //   local_name=Local          the input made of the songs right in radio_dir

@@ -1,6 +1,8 @@
+> **History.** A planning record; the work is done. For the current design see [ARCHITECTURE](../ARCHITECTURE.md). Mentions of `vipatch_*` files and `sink=vipatch` refer to code that has since been removed.
+
 # Native radio: removing the VI-Patch dependency
 
-> **Done (2026-12-10).** Everything below is implemented and live-tested, and the VI-Patch code is gone from the payload and the launcher (`sink=native` with our own station takeover is the default and only game sink). The plan is kept as written for its reasoning; the findings are in `gta6-radio-re.md`.
+> **Done (2026-12-10).** Everything below is implemented and live-tested, and the VI-Patch code is gone from the payload and the launcher (`sink=native` with our own station takeover is the default and only game sink). The plan is kept as written for its reasoning; the findings are in [`gta6-radio-re.md`](../gta6-radio-re.md).
 
 Goal: spotify-radio works with no VI-Patch installed and no files in `/data/vi-patch/radio/`. Game addresses are found by signature, not pinned.
 

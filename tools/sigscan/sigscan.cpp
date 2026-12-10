@@ -38,7 +38,7 @@ static void dump(const ImageView& img, uint64_t va, int before, int after) {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: sigscan EBOOT find PATTERN | xref VA | resolve | q VA [N]\n");
+    std::fprintf(stderr, "usage: sigscan EBOOT find PATTERN | xref VA [N] | calls VA | resolve | export | q VA [N] | rank CANDS BASE NEAR [WIN]\n");
     return 2;
   }
   ImageView img;

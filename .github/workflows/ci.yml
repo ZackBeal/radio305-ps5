@@ -1,0 +1,44 @@
+name: CI
+
+# Host build and tests on every pull request and on pushes to branches other than main
+# (main is built, tested and packaged by build-release.yml).
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      # Actions are pinned by commit SHA (same pins as build-release.yml).
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install PulseAudio headers (for the fake-libpulse tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse-dev
+
+      - name: Fetch pinned mbedTLS 3.6.8 (SHA-256 checked)
+        run: scripts/fetch-mbedtls.sh
+
+      - name: Build
+        run: |
+          cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host --parallel 2
+
+      - name: Test
+        run: |
+          # the fake-libpulse suites must not be silently skipped
+          ctest --test-dir build-host -N | grep -q fakepulse_flush
+          ctest --test-dir build-host --output-on-failure

@@ -1,7 +1,9 @@
+> **History: a design that was not built as written.** The standalone radio host with a local channel protocol (port 9210) was never implemented; the station takeover, mixer and wheel input it describes were built directly into `spotify-radio.elf`. For what exists, see [ARCHITECTURE](../ARCHITECTURE.md).
+
 # Radio host: a standalone, community-extensible radio for GTA VI
 
 Status: design (2026-12-09). Replaces VI-Patch entirely. Builds on what is proven live in
-`docs/gta6-radio-re.md`: our own block in the game without ptrace, the native mixer, and
+[`docs/gta6-radio-re.md`](../gta6-radio-re.md): our own block in the game without ptrace, the native mixer, and
 thread-safe kernel access.
 
 ## Goals

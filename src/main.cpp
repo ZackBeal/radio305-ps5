@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
   if (native) meta.push_back(native);
   else meta.push_back(&toast);
 
-  if (cfg.source != "spotify" && !cfg.cover.empty()) {
+  if (!cfg.cover.empty()) {
     std::string bytes, err;
     std::vector<uint8_t> rgba;
     if (sr::readFile(cfg.cover, bytes) &&
