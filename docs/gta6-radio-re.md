@@ -235,7 +235,7 @@ do not prove that no other code will claim the space later.
   - The song texts live in text store 746 (1,703 radio texts): "Hard Out Here For A Pimp" 0x1882E3B3, "THREE 6 MAFIA FT. PAULA CAMPBELL" 0xAF9191D2, "White Tee" 0xCEB4879E, "DEM FRANCHIZE BOYZ" 0x9578152A.
   - Their hashes are nowhere in the station, its asset, the radio manager, 26 objects below the station, or the eboot's data+bss (68 MB).
   - A scan of the game's RW memory (KERN_PROC_VMMAP, 343 regions ≤ 1 GB, 707 MB, 28 s) found exactly one {u32 title, u32 artist} pair at **0xF0004A13E8** (region 0xF000000000..0xF000D00000, this session). It changed with the next song to 0x337D6D4E / 0xC5691133 (Master of Puppets / Metallica).
-  - Around it (+0x5C from the pair): u32 0x16 and 0x17, our station's index (22) and the wheel count (23), so it is likely the wheel UI's object. Stations play one long mix stream (asset+0x3C track count = 1), and songs come from markers in it.
+  - Around it (+0x5C from the pair): u32 0x16 and 0x17, our station's index (22) and the wheel count (23), so it is likely the wheel UI's object. Stations play one long mix stream (asset+0x3C track count = 1), and songs come from markers in it. **Corrected by the live `trackinfo` run (2026-12-10 16:50):** at a song change the station got a *new* stream object (0x11514ac0e0 → 0x11514d79d0) and its clock restarted at 83 ms; see "Live check" under task A.
   - **Overriding it flickers** (radio-probe `nowplaying`, 22:14): writing 0/0 every 100 ms, the game put its values back 53 times in 30 s; the user saw the line flash. It is a UI copy, refreshed about twice a second from game code.
   - The record is at **object+0xB8** of a UI object at 0xF0004A1330 (vtable 0x80414D1A088, in a shared library, not the eboot). 29 pointers to it, all in the UI heap; none in the eboot's data+bss (`findptr`). +0xC0 after the pair: bytes 01 01 01 (maybe per-line visibility).
   - **Plan (no flicker):** read the record (read only) and redirect the *text objects* of whatever title/artist hashes it holds to our song's strings, restoring the previous ones on change. The UI then draws our song in the bottom line itself. Finding the object every session: the vtable's library base (kernel dynlib lookup) + a vtable scan of the UI heap region, or a pointer chain from a global.
@@ -309,6 +309,24 @@ out blocking, priority inversion or an audio deadline miss. Keep the game's
 push off the mixer callback. No live experiment is needed for that no-go.
 
 ### Bottom line: the song and artist natives (task A)
+
+**Live check passed (2026-12-10 16:44–16:51, radio-probe `trackinfo`, read-only, our new build running next to it):** the emulated song matched what the user read on the wheel every time, 5 of 5 on normal stations plus our own station's hidden song:
+
+| Station (sound id) | Marker | Probe: title / artist | Wheel (user) |
+|---|---|---|---|
+| 52 (ours, Thrillbilly underneath) | 1409 | "Master Of Puppets" / "METALLICA" | (hidden under our text; the same pair as the 2026-12-09 heap read) |
+| 34 | 1847 | "Militant Don" / "MALA & MAGUGU" | same |
+| 32 | 1656 | "Driven To Tears" / "THE POLICE" | same |
+| 31 | 1662 | "Vanity Kills" / "ABC" | same |
+| 31, **live song change** | 1728 | "Lucretia My Reflection" / "THE SISTERS OF MERCY" | same; logged within 1 s of the change |
+
+- More stations passed while scrolling resolved cleanly too ("Hit The Freeway" / "TONI BRAXTON FT. LOON", "Sinfonietta, JW VI/18: V. Allegro" / "LEOŠ JANÁČEK": UTF-8 intact).
+- **Each song is its own stream:** at the change the station's stream pointer changed (0x11514ac0e0 → 0x11514d79d0) and the station clock restarted (83 ms). The emulation follows it; the earlier "one long mix" note is wrong.
+- **Talk stations:** marker 3102 had no title text, only the artist line "Hit The Bricks". The user confirmed it's a talk-show station: its wheel line shows the show's name alone. So a segment's `<id>s` text may not exist; a song-line override must handle a missing title (and leave talk stations alone).
+- While the wheel is open the station clock stands still (slow motion); harmless.
+- Not checked: the wheel UI object's own pair (`ui unavailable`, no heapscan this time). With 5/5 text matches the chain marker → hashes → wheel text is confirmed in practice; the exact instruction that copies the pair into the UI object is still unproven statically.
+- **Bootstrap fallback windows, live (`peek`, 16:51):** 0xEBC5D00 (current, cleaned after use), 0xEBC5B00, 0xEBC5F00, 0xEBC5800 (absolute): all 256 bytes zero.
+- Raw log: `<ps5-work>/radio-probe.trackinfo-20261210.log` (local, not in the repo).
 
 **1. `station_current_track` returns a music stream (`Station* → MusicStream*`).** It locks
 `station+0x160` (0x1B482C8–0x1B482D2), reads a u32 count at +0x14 and a pointer to the
