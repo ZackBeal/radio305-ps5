@@ -23,7 +23,6 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "title") title = v;
   else if (key == "artist") artist = v;
   else if (key == "cover") cover = v;
-  else if (key == "name") deviceName = v;
   else if (key == "volume") volume = std::atoi(v.c_str());
   else if (key == "boost_db") boostDb = float(std::atof(v.c_str()));
   else if (key == "net_port") netPort = std::atoi(v.c_str());
@@ -58,7 +57,6 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "spotify_folder") spotifyFolder = v;
   else if (key == "local_name") localName = v;
   else if (key == "music_boost_db") musicBoostDb = float(std::atof(v.c_str()));
-  else if (key == "debug") debug = v == "1" || v == "true";
   else return false;
   return true;
 }
@@ -85,14 +83,22 @@ Config Config::load(int argc, char** argv) {
     if (k.rfind("--", 0) == 0 && c.set(k.substr(2), argv[i + 1])) continue;
     logf("args: ignoring '%s'", argv[i]);
   }
-  if (c.source.empty()) {
-#ifdef SR_WITH_CSPOT
-    c.source = "spotify";
-#else
-    c.source = "tone";
-#endif
-  }
+  c.clamp();
   return c;
+}
+
+void Config::clamp() {
+  auto fit = [](auto& v, auto lo, auto hi, const char* key) {
+    if (!(v >= lo && v <= hi)) {  // (also catches a NaN from atof("nan"))
+      const auto was = v;
+      v = v > hi ? hi : lo;
+      logf("config: %s=%g is out of range (%g..%g): using %g", key, double(was), double(lo), double(hi), double(v));
+    }
+  };
+  fit(volume, 0, 100, "volume");
+  fit(boostDb, -24.0f, 18.0f, "boost_db");
+  fit(musicBoostDb, -24.0f, 18.0f, "music_boost_db");
+  fit(netPort, 1, 65535, "net_port");
 }
 
 }  // namespace sr

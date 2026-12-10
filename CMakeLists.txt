@@ -7,9 +7,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Host build:  cmake -B build-host && cmake --build build-host
 # PS5 build:   ${PS5_PAYLOAD_SDK}/bin/prospero-cmake -B build-ps5 && cmake --build build-ps5
 #              (SDK v0.50; the toolchain sets PS5=TRUE, which turns on SR_PS5)
-option(SR_WITH_CSPOT "Build the real Spotify source (needs third_party/cspot)" OFF)
 option(SR_WITH_TLS "HTTPS for album art of local songs (needs third_party/mbedtls: scripts/fetch-mbedtls.sh)" ON)
 option(SR_PS5 "Target PS5" ${PS5})
+
+# Reproducible builds: no absolute source paths in the binaries (mbedTLS's __FILE__ in asserts
+# would carry the build machine's home directory), and a build ID that is a hash of the output
+# instead of a random UUID. Before every target, so mbedTLS gets it too.
+add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=)
+if(SR_PS5)
+  add_link_options(-Wl,--build-id=md5)
+endif()
 
 add_executable(spotify-radio
   src/main.cpp
@@ -26,7 +33,6 @@ add_executable(spotify-radio
   src/source/station_switch.cpp
   src/source/embedded_art.cpp
   src/art/cover_art.cpp
-  src/art/cover_worker.cpp
   src/art/bc7.cpp
   src/art/no_artwork.cpp
   src/art/online_cover.cpp
@@ -64,10 +70,9 @@ if(SR_PS5)
   target_link_libraries(spotify-radio PRIVATE kernel)
 endif()
 
-if(SR_WITH_TLS OR SR_WITH_CSPOT)
+if(SR_WITH_TLS)
   # mbedTLS 3.6.8 LTS (pinned: scripts/fetch-mbedtls.sh checks the release tarball's SHA-256),
-  # static, no programs/tests. bell's FindMbedTLS uses find_path/find_library, which honour
-  # preset cache entries, so point them at our targets instead of a system 4.x.
+  # static, no programs/tests.
   if(NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/mbedtls/include/mbedtls/build_info.h)
     message(FATAL_ERROR "third_party/mbedtls is missing: run scripts/fetch-mbedtls.sh (or -DSR_WITH_TLS=OFF)")
   endif()
@@ -79,47 +84,10 @@ if(SR_WITH_TLS OR SR_WITH_CSPOT)
   set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
   set(GEN_FILES OFF CACHE BOOL "" FORCE)
   add_subdirectory(third_party/mbedtls mbedtls EXCLUDE_FROM_ALL)
-  set(MBEDTLS_INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/third_party/mbedtls/include CACHE PATH "" FORCE)
-  set(MBEDTLS_LIBRARY mbedtls CACHE STRING "" FORCE)
-  set(MBEDX509_LIBRARY mbedx509 CACHE STRING "" FORCE)
-  set(MBEDCRYPTO_LIBRARY mbedcrypto CACHE STRING "" FORCE)
-endif()
-if(SR_WITH_TLS)
   target_compile_definitions(spotify-radio PRIVATE SR_WITH_TLS=1)
   target_link_libraries(spotify-radio PRIVATE mbedtls mbedx509 mbedcrypto)
 endif()
 
-if(SR_WITH_CSPOT)
-  # Pinned: cspot develop 0a928b5, bell e7325dd.
-  # third_party/cspot is a symlink to a local checkout.
-  set(CMAKE_CXX_STANDARD 20)
-  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)  # cspot/bell/nlohmann still say cmake_minimum_required(2.8)
-
-  # bell: only what cspot needs (tremor Vorbis is always built; HTTP server + mDNS for Zeroconf).
-  set(BELL_DISABLE_CODECS ON CACHE BOOL "" FORCE)
-  set(BELL_DISABLE_SINKS ON CACHE BOOL "" FORCE)
-  set(BELL_DISABLE_MQTT ON CACHE BOOL "" FORCE)
-  set(BELL_DISABLE_AVAHI ON CACHE BOOL "" FORCE)  # PS5 has no avahi; use the same built-in mDNS on host
-  # bell's nanopb 0.4.6-dev generator calls protobuf.reflection.MakeClass, removed in Python
-  # protobuf 5+. Generate from a patched copy in the build tree (FindNanopb copies it anyway).
-  set(_npb_src ${CMAKE_SOURCE_DIR}/third_party/cspot/cspot/bell/external/nanopb/generator)
-  set(_npb_dst ${CMAKE_BINARY_DIR}/nanopb-generator-compat)
-  file(COPY ${_npb_src}/ DESTINATION ${_npb_dst})
-  file(READ ${_npb_dst}/nanopb_generator.py _npb_py)
-  string(REPLACE "msg = reflection.MakeClass(desc)()"
-    "msg = (getattr(reflection, 'MakeClass', None) or __import__('google.protobuf.message_factory', fromlist=['x']).GetMessageClass)(desc)()"
-    _npb_py "${_npb_py}")
-  file(WRITE ${_npb_dst}/nanopb_generator.py "${_npb_py}")
-  set(NANOPB_GENERATOR_SOURCE_DIR ${_npb_dst} CACHE PATH "" FORCE)
-  add_subdirectory(third_party/cspot/cspot cspot EXCLUDE_FROM_ALL)
-  # bell sources miss a few standard includes that current compilers no longer pull in
-  # transitively; force them rather than editing the pinned checkout.
-  target_compile_options(bell PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include cstdint>"
-    "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include cstring>" "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include stdexcept>")
-  target_sources(spotify-radio PRIVATE src/spotify/spotify_session.cpp)
-  target_compile_definitions(spotify-radio PRIVATE SR_WITH_CSPOT=1)
-  target_link_libraries(spotify-radio PRIVATE cspot)
-endif()
 
 if(NOT SR_PS5)
 enable_testing()
@@ -130,7 +98,7 @@ add_test(NAME pipeline COMMAND pipeline_test)
 
 add_executable(vipatch_sink_test tests/vipatch_sink_test.cpp src/audio/pcm_pipeline.cpp
   src/sink/vipatch_sink.cpp src/sink/vipatch_control.cpp src/platform/platform.cpp
-  src/art/cover_art.cpp src/art/cover_worker.cpp)
+  src/art/cover_art.cpp)
 target_include_directories(vipatch_sink_test PRIVATE src)
 target_link_libraries(vipatch_sink_test PRIVATE Threads::Threads)
 add_test(NAME vipatch_sink COMMAND vipatch_sink_test)
@@ -200,10 +168,33 @@ target_include_directories(music_test PRIVATE src)
 target_link_libraries(music_test PRIVATE Threads::Threads)
 add_test(NAME music COMMAND music_test ${CMAKE_SOURCE_DIR}/tests/assets/music)
 
-add_executable(cover_test tests/cover_test.cpp src/art/cover_art.cpp src/art/cover_worker.cpp
-  src/platform/platform.cpp)
+add_executable(cover_test tests/cover_test.cpp src/art/cover_art.cpp src/platform/platform.cpp)
 target_include_directories(cover_test PRIVATE src)
 target_link_libraries(cover_test PRIVATE Threads::Threads)
 add_test(NAME cover COMMAND cover_test ${CMAKE_SOURCE_DIR}/tests/assets/cover_src.jpg
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# slx's fake libpulse (needs only the PulseAudio headers, not the library)
+find_path(SR_PULSE_HEADERS pulse/stream.h)
+if(SR_PULSE_HEADERS)
+  foreach(_ft flush teardown)
+    add_executable(fakepulse_${_ft}_test tests/fakepulse/${_ft}_test.c src/fakepulse/fake_pulse.c)
+    target_link_libraries(fakepulse_${_ft}_test PRIVATE Threads::Threads m)
+    add_test(NAME fakepulse_${_ft} COMMAND fakepulse_${_ft}_test)
+  endforeach()
+else()
+  message(STATUS "PulseAudio headers not found: fake libpulse tests skipped")
 endif()
+endif()
+
+# Warnings for our own code: every target of this directory (mbedTLS builds in its own directory,
+# untouched). The vendored public-domain decoders (src/third_party) are compiled quietly.
+get_property(_sr_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_t IN LISTS _sr_targets)
+  target_compile_options(${_t} PRIVATE -Wall -Wextra)
+  # vendored nlohmann/json 3.11.2 trips this one in newer clang (the PS5 SDK's)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-literal-operator>)
+  endif()
+endforeach()
+set_source_files_properties(src/source/decoders_impl.c PROPERTIES COMPILE_OPTIONS "-w")

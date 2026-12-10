@@ -76,6 +76,7 @@ void TcpDebugSink::run(PcmPipeline* pipe) {
 // ---------------------------------------------------- NotificationMetadataSink
 
 void NotificationMetadataSink::onNowPlaying(const NowPlaying& np) {
+  if (np.title.empty()) return;  // cleared (idle): nothing to announce
   notify("\xE2\x99\xAB " + np.title + " \xE2\x80\x94 " + np.artist);  // ♫ title — artist
 }
 

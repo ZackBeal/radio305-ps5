@@ -56,14 +56,13 @@ void NetSource::handle(uint8_t type, std::vector<uint8_t>& body, PcmPipeline& pi
         carry_.clear();
         break;
       }
-      std::vector<uint8_t> buf;
       const uint8_t* p = body.data();
       size_t n = body.size();
       if (!carry_.empty()) {
-        buf.swap(carry_);
-        buf.insert(buf.end(), body.begin(), body.end());
-        p = buf.data();
-        n = buf.size();
+        joined_.assign(carry_.begin(), carry_.end());
+        joined_.insert(joined_.end(), body.begin(), body.end());
+        p = joined_.data();
+        n = joined_.size();
       }
       const size_t whole = n / 4 * 4;
       // Live input: keep latency bounded (skips feel immediate, and a PC clock that
@@ -92,9 +91,11 @@ void NetSource::handle(uint8_t type, std::vector<uint8_t>& body, PcmPipeline& pi
       }
       break;
     }
-    case 4:  // FLUSH
+    case 4:  // FLUSH (Soloist flushed its stream: a skip or a seek)
       carry_.clear();
       pipe.requestFlush();
+      if (++flushes_ <= 20 || flushes_ % 100 == 0)
+        logf("net: flush from the audio source (%llu so far): queued audio dropped", (unsigned long long)flushes_);
       break;
     case 5:  // STATE
       if (!body.empty())

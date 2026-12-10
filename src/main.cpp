@@ -1,13 +1,11 @@
-// spotify-radio.elf — background payload: Spotify Connect device -> GTA VI radio.
+// spotify-radio.elf: Spotify (Soloist) and your music on a GTA VI radio station.
 //
-// Settings: <kDataDir>/config.txt (see config.hpp); on host also --key value.
-//   sink=vipatch (default): replaces VI-Patch's vi-radio.elf and plays through the
-//     game's "Custom" station. Needs vi-patch.elf with "Custom radio=1" and at least
-//     one audio file in /data/vi-patch/radio/ (VI-Patch won't unlock Custom without).
-//   sink=tcp: raw s16le 48 kHz stereo on :9203 for listening from a PC.
-//   source=tone|wav|spotify|net  (net: audio from a PC bridge, see net_source.hpp)
-// Stop: create <kDataDir>/quit (e.g. upload an empty file over FTP). The payload
-// deletes it and exits cleanly, releasing its ports.
+// Settings: <kDataDir>/config.txt (every key is documented in config.hpp); on host also
+// --key value. The usual setup: source=net (Soloist's audio through slx's fake libpulse),
+// soloist_ws (its API: song, art, skip), sink=native vipatch=0 (our mixer and our station
+// takeover in the game, no VI-Patch).
+// Stop: create <kDataDir>/quit (e.g. upload an empty file over FTP). The payload deletes it,
+// puts the game back as it was (station, icon, mixer hook) and exits.
 #include <signal.h>
 #include <unistd.h>
 
@@ -41,9 +39,6 @@
 #include "source/soloist_link.hpp"
 #include "source/station_switch.hpp"
 #include "source/test_sources.hpp"
-#ifdef SR_WITH_CSPOT
-#include "spotify/spotify_session.hpp"
-#endif
 
 namespace {
 
@@ -95,7 +90,7 @@ int main(int argc, char** argv) {
   sr::logf("spotify-radio starting: source=%s sink=%s", cfg.source.c_str(), cfg.sink.c_str());
 
   // ---- source (decides the pipeline's input rate) ----
-  uint32_t inRate = 44100;  // cspot and the tone
+  uint32_t inRate = 44100;  // the tone
   std::unique_ptr<sr::WavSource> wav;
   if (cfg.source == "wav") {
     wav = std::make_unique<sr::WavSource>(cfg.wav);
@@ -110,16 +105,10 @@ int main(int argc, char** argv) {
              double(wav->info().dataBytes) / (2.0 * wav->info().channels * wav->info().rate));
   } else if (cfg.source == "net") {
     inRate = sr::NetSource::kRate;
-  } else if (cfg.source != "tone" && cfg.source != "spotify") {
-    sr::logf("unknown source '%s'", cfg.source.c_str());
+  } else if (cfg.source != "tone") {
+    sr::logf("unknown source '%s' (net, tone or wav)", cfg.source.c_str());
     return 1;
   }
-#ifndef SR_WITH_CSPOT
-  if (cfg.source == "spotify") {
-    sr::notify("Spotify Radio: this build has no Spotify (cspot); set source=tone or wav");
-    return 1;
-  }
-#endif
 
   // what the controls act on (set once the source runs)
   std::atomic<sr::Controllable*> target{nullptr};
@@ -342,7 +331,7 @@ int main(int argc, char** argv) {
     sr::Controllable* spotify = &net;
     if (!cfg.soloistWs.empty()) {
       // Soloist on this console: audio arrives on the net port, everything else via its API
-      link = std::make_unique<sr::SoloistLink>(cfg.soloistWs, cfg.dns, spotifyMeta);
+      link = std::make_unique<sr::SoloistLink>(cfg.soloistWs, cfg.dns, cfg.caBundle, spotifyMeta);
       spotify = link.get();
       sr::logf("soloist: using its API at %s for track info and controls", cfg.soloistWs.c_str());
     }
@@ -387,35 +376,12 @@ int main(int argc, char** argv) {
     target = nullptr;
     stations = nullptr;
     if (vipatch) vipatch->setOnRingReady(nullptr);
+    // The sink's input thread may be inside a wheel command that uses sw / files / link right
+    // now: stop it (and the game side) before they go away. stop() is idempotent.
+    control.stop();
+    sink->stop();
     if (filesThread.joinable()) filesThread.join();
     link.reset();
-  } else {
-#ifdef SR_WITH_CSPOT
-    sr::SessionConfig scfg;
-    scfg.deviceName = cfg.deviceName;
-    scfg.debug = cfg.debug;
-    int backoff = 2;
-    while (g_running) {
-      sr::SpotifySession s(scfg, pipe, meta);
-      target = &s;
-      std::thread stopper([&] {  // run() blocks: forward the quit to it
-        while (g_running && target.load() == &s) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        s.stop();
-      });
-      bool ok = false;
-      try {
-        ok = s.run();
-      } catch (const std::exception& e) {  // cspot reports network errors by throwing
-        sr::logf("spotify: session error: %s", e.what());
-      }
-      target = nullptr;
-      stopper.join();
-      if (ok) backoff = 2;
-      sr::logf("session ended; reconnecting in %ds", backoff);
-      std::this_thread::sleep_for(std::chrono::seconds(backoff));
-      backoff = std::min(backoff * 2, 60);
-    }
-#endif
   }
 
   target = nullptr;

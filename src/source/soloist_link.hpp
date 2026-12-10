@@ -1,13 +1,12 @@
 #pragma once
 // SoloistLink: talks to Spotify Soloist's local WebSocket API (soloist --ws ADDR:PORT)
-// when Soloist runs on the same console (port/slx). It does what the PC bridge did:
+// when Soloist runs on the same console (port/slx):
 //   - follows playback_state / track_changed -> wheel label (title, artist) + cover art
-//   - turns VI-Patch's wheel controls into Soloist commands (skip_next, skip_prev,
-//     pause, play)
-// Covers come over plain HTTP from i.scdn.co (the payload has no TLS); names are
-// resolved with a tiny DNS client against `dns` because the payload sandbox has no
-// resolver configuration.
+//   - turns the wheel's controls into Soloist commands (skip_next, skip_prev, pause, play)
+// Covers come from i.scdn.co over HTTPS when a CA bundle is readable (else plain HTTP); names
+// are resolved with a tiny DNS client against `dns` (the payload sandbox has no resolver).
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -20,7 +19,9 @@ namespace sr {
 
 class SoloistLink final : public Controllable {
  public:
-  SoloistLink(std::string wsHostPort, std::string dnsServer, std::vector<MetadataSink*> meta);
+  static constexpr size_t kMaxMessage = 4u << 20;  // one WebSocket message (Soloist's states are ~10 KB)
+
+  SoloistLink(std::string wsHostPort, std::string dnsServer, std::string caBundle, std::vector<MetadataSink*> meta);
   ~SoloistLink() override;
 
   void next() override { command("skip_next"); }
@@ -35,14 +36,23 @@ class SoloistLink final : public Controllable {
 
   std::string host_;
   uint16_t port_ = 9090;
-  std::string dns_;
+  std::string dns_, ca_;
   std::vector<MetadataSink*> meta_;
   std::thread thread_;
   std::atomic<bool> running_{true};
   std::mutex wsMx_;
   int fd_ = -1;  // guarded by wsMx_ for writes
   std::string lastKey_, lastStatus_, lastCover_;
-  std::atomic<uint32_t> coverGen_{0};  // newest cover request; older downloads are dropped
+  // Cover downloads run detached (a dead network can hold one for ~30 s, which must not hold up a
+  // stop), so what they deliver to lives here: the destructor clears `alive` under the lock, after
+  // which no download touches the sinks.
+  struct Covers {
+    std::mutex mu;
+    bool alive = true;
+    uint32_t gen = 0;  // newest request; older downloads are dropped
+    std::vector<MetadataSink*> meta;
+  };
+  std::shared_ptr<Covers> covers_ = std::make_shared<Covers>();
 };
 
 }  // namespace sr

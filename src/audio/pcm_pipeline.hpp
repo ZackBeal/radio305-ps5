@@ -1,11 +1,16 @@
 #pragma once
-// Glue between the Spotify source (push, 44.1 kHz s16 stereo) and a game-side
-// sink (pull, sink-defined rate). Backpressure is the whole point: when the
-// game stops pulling (pause menu, loading), pushInput() returns 0 and cspot
-// stops decoding instead of us dropping audio.
+// Glue between the sources (push, s16 stereo) and the sink (pull, the sink's rate).
+// Backpressure: when the sink stops pulling (pause menu, loading), pushInput() returns
+// less than offered and the source waits (local files) or drops (live Spotify capture).
+//
+// The ring is lock-free single-producer / single-consumer. The consumer (the sink thread)
+// never blocks. Two sources can push (Spotify's net thread and the file player, around an
+// input switch both may be in pushInput for a moment), so producers take pushMu_ — never
+// contended in steady state, and never taken by the consumer.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include "resampler.hpp"
@@ -29,8 +34,8 @@ class PcmPipeline {
  public:
   PcmPipeline(uint32_t inRate, AudioFormat out, uint32_t bufferMs = 750);
 
-  // ---- producer side (cspot data callback thread) ----
-  // Returns BYTES of input consumed; cspot re-offers the remainder later.
+  // ---- producer side (any source thread; serialized) ----
+  // Returns BYTES of input consumed; the source re-offers the remainder later.
   size_t pushInput(const uint8_t* data, size_t bytes);
 
   // Any thread. Drop everything buffered (seek / skip / new context).
@@ -43,7 +48,7 @@ class PcmPipeline {
   // Returns frames that came from real audio.
   size_t pull(int16_t* out, size_t frames);
   // Like pull() but never pads: returns only real frames (up to maxFrames).
-  // For sinks that queue into their own buffer (the VI-Patch game ring).
+  // For sinks that queue into their own buffer (the game-side ring).
   size_t pullAvailable(int16_t* out, size_t maxFrames);
 
   // Bumped on every requestFlush(); sinks with their own downstream buffer
@@ -63,6 +68,7 @@ class PcmPipeline {
   const uint32_t inRate_;
   const AudioFormat out_;
   SpscFrameRing<int16_t, 2> ring_;
+  std::mutex pushMu_;                  // producers only (see the top)
   LinearResampler resampler_;          // producer-owned
   std::vector<int16_t> scratch_;       // producer-owned
   std::atomic<bool> flushPending_{false};

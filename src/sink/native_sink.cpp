@@ -29,8 +29,10 @@ struct MixerState {
   uint32_t jobSeq;  // +0x5C: copy jobs (the wheel icon), see mixer.c
   uint64_t jobSrc, jobDst, jobSlot, jobTex;
   uint32_t jobLen, jobDone, jobOk, jobRefused, jobBusy;
+  float lastL, lastR;  // +0x94: the fade-out's start
+  uint32_t quiet;      // +0x9C
 };
-static_assert(offsetof(MixerState, wpos) == 0x24 && offsetof(MixerState, rpos) == 0x28 &&
+static_assert(offsetof(MixerState, quiet) == 0x9C && offsetof(MixerState, wpos) == 0x24 && offsetof(MixerState, rpos) == 0x28 &&
                   offsetof(MixerState, gain) == 0x30 && offsetof(MixerState, enabled) == 0x44 &&
                   offsetof(MixerState, owner) == 0x48 && offsetof(MixerState, switches) == 0x58 &&
                   offsetof(MixerState, jobSeq) == 0x5C && offsetof(MixerState, jobSrc) == 0x60 &&

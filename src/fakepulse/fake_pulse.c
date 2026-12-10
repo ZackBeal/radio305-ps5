@@ -61,10 +61,12 @@ static void* cb_tcb(void) {
 #define CALL3(f, a, b, c) slx_call_guest((void*)(f), cb_tcb(), U(a), U(b), U(c), 0)
 #define CALL4(f, a, b, c, d) slx_call_guest((void*)(f), cb_tcb(), U(a), U(b), U(c), U(d))
 #else
-#define CALL1(f, a) ((void (*)(void*))(f))((void*)(a))
-#define CALL2(f, a, b) ((void (*)(void*, void*))(f))((void*)(a), (void*)(b))
-#define CALL3(f, a, b, c) ((void (*)(void*, int, void*))(f))((void*)(a), (int)(b), (void*)(c))
-#define CALL4(f, a, b, c, d) ((void (*)(void*, uintptr_t, uintptr_t, void*))(f))((void*)(a), (uintptr_t)(b), (uintptr_t)(c), (void*)(d))
+/* host: callbacks are plain functions; through void* since their real types differ per callback */
+#define CALL1(f, a) ((void (*)(void*))(void*)(f))((void*)(a))
+#define CALL2(f, a, b) ((void (*)(void*, void*))(void*)(f))((void*)(a), (void*)(b))
+#define CALL3(f, a, b, c) ((void (*)(void*, int, void*))(void*)(f))((void*)(a), (int)(b), (void*)(c))
+#define CALL4(f, a, b, c, d) \
+  ((void (*)(void*, uintptr_t, uintptr_t, void*))(void*)(f))((void*)(a), (uintptr_t)(b), (uintptr_t)(c), (void*)(d))
 #endif
 
 static int g_log = -1;
@@ -176,6 +178,9 @@ struct pa_stream {
   double rs_pos;                /* resampler phase */
   int16_t rs_last[2];
   pa_timing_info ti;
+  int16_t* obuf;                /* stream_output's 48 kHz buffer, grown as needed (no malloc per write) */
+  size_t obuf_frames;
+  int flush_pending;            /* pa_stream_flush seen: a FLUSH frame goes out before the next audio */
 };
 
 
@@ -255,7 +260,7 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
   if (frames == 0) return;
   if (s->out_fd < 0 && s->out_tcp && now_s() >= s->out_retry) {
     s->out_retry = now_s() + 1.0;
-    char host[64];
+    char host[sizeof s->out_path];
     snprintf(host, sizeof host, "%s", s->out_path);
     char* colon = strrchr(host, ':');
     if (colon) {
@@ -303,7 +308,13 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
     gain = gain * gain * gain; /* PulseAudio volumes are cubic */
   }
   const unsigned nch = s->ss.channels;
-  int16_t* out = malloc((frames * OUT_RATE / s->ss.rate + 4) * 4);
+  const size_t need = frames * OUT_RATE / s->ss.rate + 4;
+  if (need > s->obuf_frames) {
+    int16_t* nb = realloc(s->obuf, need * 4);
+    if (!nb) return;
+    s->obuf = nb, s->obuf_frames = need;
+  }
+  int16_t* out = s->obuf;
   size_t n = 0;
   const double step = (double)s->ss.rate / OUT_RATE;
   for (size_t i = 0; i < frames; ++i) {
@@ -328,12 +339,21 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
   }
   const uint8_t* p = (const uint8_t*)out;
   size_t left = n * 4;
+  /* Soloist flushed (a skip, a seek): the radio drops the old audio it still holds, right before
+   * the new audio. Sent from here, the writing thread, so frames never interleave. */
+  if (s->out_tcp && __atomic_exchange_n(&s->flush_pending, 0, __ATOMIC_ACQ_REL)) {
+    static const uint8_t fl[5] = {4, 0, 0, 0, 0};
+    if (send(s->out_fd, fl, 5, MSG_NOSIGNAL) != 5) {
+      close(s->out_fd);
+      s->out_fd = -1;
+      return;
+    }
+  }
   if (s->out_tcp && left) { /* frame header: type 1 (PCM), little-endian length */
     uint8_t hdr[5] = {1, (uint8_t)left, (uint8_t)(left >> 8), (uint8_t)(left >> 16), (uint8_t)(left >> 24)};
     if (send(s->out_fd, hdr, 5, MSG_NOSIGNAL) != 5) {
       close(s->out_fd);
       s->out_fd = -1;
-      free(out);
       return;
     }
   }
@@ -352,7 +372,6 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
     }
     p += w, left -= (size_t)w;
   }
-  free(out);
 }
 
 /* ------------------------------------------------------------------ mainloop thread */
@@ -553,6 +572,7 @@ API void pa_stream_unref(pa_stream* s) {
   pthread_mutex_unlock(&m->mx);
   if (s->out_fd >= 0) close(s->out_fd);
   pa_context* c = s->ctx;
+  free(s->obuf);
   free(s);
   pa_context_unref(c);
 }
@@ -624,6 +644,7 @@ API pa_operation* pa_stream_flush(pa_stream* s, pa_stream_success_cb_t cb, void*
   stream_clock(s);
   s->written = s->played;
   s->play_pos = (double)s->played;
+  __atomic_store_n(&s->flush_pending, 1, __ATOMIC_RELEASE);
   lg("flush");
   post_stream(s, op_success_stream, (void*)cb, (intptr_t)ud);
   return op_new();

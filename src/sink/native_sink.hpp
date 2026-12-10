@@ -50,7 +50,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   static constexpr uint64_t kModuleBase = 0x400000;  // the eboot's load address
 
   NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
-      : mem_(mem), kern_(kern), mapper_(mem, kern), sigs_(std::move(sigs)) {}
+      : mem_(mem), mapper_(mem, kern), sigs_(std::move(sigs)) {}
   ~NativeSink() override { stop(); }
 
   const char* name() const override { return "native"; }
@@ -136,7 +136,6 @@ class NativeSink final : public PcmSink, public MetadataSink {
   void sleepS(double s);
 
   GameMemory& mem_;
-  GameKernel& kern_;
   BlockMapper mapper_;
   SigValues sigs_;
   Addrs a_;

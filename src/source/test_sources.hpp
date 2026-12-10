@@ -1,6 +1,6 @@
 #pragma once
 // Non-Spotify sources for bring-up: a 440 Hz tone and a looping WAV file. Both push
-// into the pipeline exactly like cspot's data callback (partial accepts, backpressure)
+// into the pipeline exactly like a real source (partial accepts, backpressure)
 // and both answer the same controls VI-Patch sends.
 #include <atomic>
 #include <cstdint>
@@ -13,7 +13,7 @@ namespace sr {
 
 class ToneSource final : public Controllable {
  public:
-  static constexpr uint32_t kRate = 44100;  // same rate as cspot output: exercises the resampler
+  static constexpr uint32_t kRate = 44100;  // 44.1 kHz like most music: exercises the resampler
   void run(PcmPipeline& pipe, const std::atomic<bool>& running);
   void setPaused(bool p) override { paused_ = p; }
 

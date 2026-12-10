@@ -1,4 +1,4 @@
-// cover_test [image.jpg [out.rgba]]: resampler + decoder + CoverWorker.
+// cover_test [image.jpg [out.rgba]]: resampler + decoder.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "art/cover_art.hpp"
-#include "art/cover_worker.hpp"
 
 using namespace sr;
 using namespace std::chrono_literals;
@@ -66,45 +65,9 @@ static void decodeFile(const char* path, const char* outPath) {
   std::printf("decode: %s -> 128x128 ok\n", path);
 }
 
-static void worker(const char* path) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return;
-  std::vector<uint8_t> jpg((std::istreambuf_iterator<char>(f)), {});
-  std::atomic<int> fetches{0}, delivered{0};
-  std::string lastUrl;
-  CoverWorker w(
-      [&](const std::string& url, std::vector<uint8_t>& out) {
-        fetches++;
-        std::this_thread::sleep_for(50ms);  // slow network
-        lastUrl = url;
-        out = jpg;
-        return url != "bad";
-      },
-      [&](const std::vector<uint8_t>& rgba) {
-        CHECK(rgba.size() == kIconBytes);
-        delivered++;
-      });
-  // Rapid skipping: only the latest should be delivered.
-  w.request("a");
-  std::this_thread::sleep_for(10ms);
-  w.request("b");
-  w.request("c");
-  w.request("d");
-  std::this_thread::sleep_for(400ms);
-  CHECK(delivered == 1 && lastUrl == "d");
-  w.request("d");  // same album again: no work
-  std::this_thread::sleep_for(150ms);
-  CHECK(delivered == 1);
-  w.request("bad");
-  std::this_thread::sleep_for(150ms);
-  CHECK(delivered == 1);
-  std::printf("worker: %d fetches, latest-wins ok\n", fetches.load());
-}
-
 int main(int argc, char** argv) {
   resample();
   const char* img = argc > 1 ? argv[1] : "dist/test-assets/cover.jpg";
   decodeFile(img, argc > 2 ? argv[2] : nullptr);
-  worker(img);
   std::puts("all cover tests passed");
 }

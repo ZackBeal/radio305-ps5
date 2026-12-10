@@ -1,9 +1,9 @@
 #pragma once
-// source=net: audio comes from a bridge on a PC instead of Spotify running
-// on the console. The bridge captures Spotify Soloist (Spotify's official headless
-// Connect client) from a PipeWire sink and streams it here.
+// source=net: Spotify's audio over TCP. On the console it comes from Soloist through slx's
+// built-in fake libpulse (src/fakepulse); for tests it can come from a PC bridge
+// (scripts/soloist-bridge.py).
 //
-// Protocol on TCP :9204, one client at a time (the bridge reconnects after a drop):
+// Protocol on TCP :9204, one client at a time (the sender reconnects after a drop):
 //   bridge -> payload: frames [u8 type][u32 little-endian length][payload]
 //     1 PCM    s16le stereo 48 kHz, any length (whole frames)
 //     2 META   UTF-8 "title\nartist\nalbum\ntrackId"
@@ -52,7 +52,9 @@ class NetSource final : public Controllable {
   std::mutex fdMx_;
   int clientFd_ = -1;  // guarded by fdMx_
   std::atomic<uint64_t> dropped_{0};
-  std::vector<uint8_t> carry_;  // a partial PCM frame split across messages
+  std::vector<uint8_t> carry_;   // a partial PCM frame split across messages
+  std::vector<uint8_t> joined_;  // carry_ + the next message (reused: no allocation per message)
+  uint64_t flushes_ = 0;
 };
 
 }  // namespace sr

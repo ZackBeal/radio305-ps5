@@ -1,17 +1,37 @@
-# /data/spotify-radio/config.txt  (the radio payload reads this; elfldr passes no argv)
+# /data/spotify-radio/config.txt — read by spotify-radio.elf at start (elfldr passes no argv).
+# key=value, # starts a comment. Every key is described in src/config.hpp.
+
+# ---- what plays ----
+# Soloist's audio arrives here through slx's built-in libpulse (see examples/slx.conf)
 source=net
-sink=vipatch
 net_port=9204
-# Soloist runs on the console through slx (see README): track info, covers and skip come from its API
+# Soloist's local API: song, album art, skip / previous
 soloist_ws=127.0.0.1:9090
+# your music after Spotify: /data/vi-patch/radio (and USB:/radio); L2+R2 on the wheel switches
+music=1
+local_name=Local
+
+# ---- where it plays: our own mixer and station in the game, no VI-Patch ----
+sink=native
+vipatch=0
+radio_station=thrillbilly
+
+# ---- sound ----
+volume=100
+# Spotify is mastered quieter than GTA's stations: +6 dB with a peak limiter
+boost_db=6
+music_boost_db=0
+
+# ---- the wheel ----
+wheel_hint=1
+wheel_icon=1
+live_label=1
+
+# ---- album art ----
 # your router (the payload has no resolver of its own); without it there is no album art
 dns=192.0.2.1
-volume=100
-# Spotify is quieter than GTA's stations: +6 dB with a peak limiter
-boost_db=6
-# Spotify as folder 0 of VI-Patch's Custom radio, your music folders after it (L3 switches)
-music=1
-music_boost_db=0
+# HTTPS certificates (Soloist's own bundle)
+ca_bundle=/data/soloist/ca-bundle.pem
 # covers for local songs with none of their own: looked up online by artist + title
 # (sends both there, HTTPS; see README "Network access"); deezer or musicbrainz
 online_covers=0

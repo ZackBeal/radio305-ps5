@@ -16,6 +16,10 @@
  * be copied into the game's texture here, in the game, where it takes microseconds instead of the
  * ~40 ms a kernel write of 64 KB takes (which the wheel showed as tiles appearing). The texture is
  * checked right before the copy: the slot still holds it, it's in use, its pixels are still there.
+ *
+ * Gaps (a skip or an input switch empties the ring, or the stream is late): the first silent
+ * block fades from the last sample to zero and the first block after silence fades in, each over
+ * one tick (256 frames, 5 ms), so a gap never clicks.
  * Freestanding: no imports; everything it needs is in the state the probe writes. */
 typedef unsigned long long u64;
 typedef unsigned int u32;
@@ -48,6 +52,8 @@ struct St {
   u32 jobOk;         /* +0x88 copies done */
   u32 jobRefused;    /* +0x8C jobs refused (the texture changed) */
   u32 jobBusy;       /* +0x90 one thread at a time */
+  float lastL, lastR; /* +0x94 +0x98 the last frame given out (the fade-out starts there) */
+  u32 quiet;         /* +0x9C 1 = the last block was silence (the next audio fades in) */
 };
 #define RING 16384u /* frames, power of two */
 
@@ -120,15 +126,24 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 
     u32 rp = st.rpos;
     if (w - rp >= 256 && w - rp <= RING) {
       const float g = st.gain;
+      const int in = st.quiet != 0;
       for (u32 i = 0; i < 256; ++i) {
         const u32 k = ((rp + i) & (RING - 1)) * 2;
-        blk[i] = (float)ring[k] * g;
-        blk[256 + i] = (float)ring[k + 1] * g;
+        const float f = in ? (float)(i + 1) * (1.0f / 256.0f) : 1.0f;
+        blk[i] = (float)ring[k] * g * f;
+        blk[256 + i] = (float)ring[k + 1] * g * f;
       }
+      st.lastL = blk[255], st.lastR = blk[511], st.quiet = 0;
       __atomic_store_n(&st.rpos, rp + 256, __ATOMIC_RELEASE);
     } else {
       st.under++;
-      for (u32 i = 0; i < 512; ++i) ((volatile float*)blk)[i] = 0.0f;
+      const float l = st.quiet ? 0.0f : st.lastL, r = st.quiet ? 0.0f : st.lastR;
+      for (u32 i = 0; i < 256; ++i) {
+        const float f = (float)(255 - i) * (1.0f / 256.0f);
+        ((volatile float*)blk)[i] = l * f;
+        ((volatile float*)blk)[256 + i] = r * f;
+      }
+      st.lastL = st.lastR = 0.0f, st.quiet = 1;
     }
   }
   for (u32 ch = 0; ch < n && ch < 8; ++ch) {

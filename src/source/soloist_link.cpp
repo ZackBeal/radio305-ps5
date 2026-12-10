@@ -29,7 +29,6 @@ using net::dnsAll;
 using net::rnd32;
 using net::sendAll;
 using net::tcpConnect;
-std::vector<uint8_t> httpGet(const std::string& dns, const std::string& url) { return net::httpGet(dns, url); }
 
 // ---- minimal WebSocket client (RFC 6455): text frames, ping/pong, close ----
 bool wsSend(int fd, uint8_t op, const std::string& payload) {
@@ -78,8 +77,12 @@ std::string nameOf(const json& e) {
 
 }  // namespace
 
-SoloistLink::SoloistLink(std::string wsHostPort, std::string dnsServer, std::vector<MetadataSink*> meta)
+SoloistLink::SoloistLink(std::string wsHostPort, std::string dnsServer, std::string caBundle,
+                         std::vector<MetadataSink*> meta)
     : dns_(std::move(dnsServer)), meta_(std::move(meta)) {
+  covers_->meta = meta_;
+  if (!caBundle.empty() && access(caBundle.c_str(), R_OK) == 0) ca_ = std::move(caBundle);
+  else logf("soloist: no CA bundle at %s: album art over plain HTTP", caBundle.c_str());
   const size_t c = wsHostPort.rfind(':');
   host_ = wsHostPort.substr(0, c);
   if (c != std::string::npos) port_ = uint16_t(std::atoi(wsHostPort.c_str() + c + 1));
@@ -87,6 +90,10 @@ SoloistLink::SoloistLink(std::string wsHostPort, std::string dnsServer, std::vec
 }
 
 SoloistLink::~SoloistLink() {
+  {
+    std::lock_guard<std::mutex> l(covers_->mu);  // waits for a cover being handed over right now
+    covers_->alive = false;
+  }
   running_ = false;
   {
     std::lock_guard<std::mutex> lk(wsMx_);
@@ -110,20 +117,24 @@ void SoloistLink::fetchCover(std::string url) {
     return;
   }
   lastCover_ = url;
-  const uint32_t gen = ++coverGen_;
-  std::thread([this, url, gen] {
-    const auto bytes = httpGet(dns_, url);
+  uint32_t gen;
+  {
+    std::lock_guard<std::mutex> l(covers_->mu);
+    gen = ++covers_->gen;
+  }
+  std::thread([c = covers_, dns = dns_, ca = ca_, url, gen] {  // owns copies: safe after we're gone
+    net::HttpOptions o;
+    o.caFile = ca, o.redirects = 2;
+    const auto bytes = net::httpGet(dns, url, o);
     std::vector<uint8_t> rgba;
     std::string err;
-    if (gen != coverGen_) {
-      logf("soloist: cover for an earlier track arrived late; dropped");
-    } else if (bytes.empty()) {
-      logf("soloist: cover download failed (%s)", url.c_str());
-    } else if (decodeCover(bytes.data(), bytes.size(), rgba, err)) {
-      if (gen == coverGen_) for (auto* m : meta_) m->onCoverArt(rgba);
-    } else {
-      logf("soloist: cover: %s", err.c_str());
-    }
+    const bool ok = !bytes.empty() && decodeCover(bytes.data(), bytes.size(), rgba, err);
+    std::lock_guard<std::mutex> l(c->mu);
+    if (!c->alive) return;
+    if (gen != c->gen) logf("soloist: cover for an earlier track arrived late; dropped");
+    else if (bytes.empty()) logf("soloist: cover download failed (%s)", url.c_str());
+    else if (!ok) logf("soloist: cover: %s", err.c_str());
+    else for (auto* m : c->meta) m->onCoverArt(rgba);
   }).detach();
 }
 
@@ -175,6 +186,11 @@ void SoloistLink::handle(const std::string& text) {
     if ((s == "playing" || s == "paused" || s == "idle") && s != lastStatus_) {
       lastStatus_ = s;
       for (auto* sink : meta_) sink->onPlaybackState(s == "playing");
+      if (s == "idle" && !lastKey_.empty()) {  // nothing loaded any more: no stale song on the wheel
+        lastKey_.clear();
+        logf("soloist: idle: song cleared");
+        for (auto* sink : meta_) sink->onNowPlaying(NowPlaying{});
+      }
     }
   }
 }
@@ -250,7 +266,7 @@ void SoloistLink::run() {
       }
       uint8_t mk[4] = {0, 0, 0, 0};
       if ((h[1] & 0x80) && !readFull(fd, mk, 4, running_)) break;
-      if (n > (16u << 20)) break;
+      if (n > kMaxMessage) break;
       std::string data(size_t(n), '\0');
       if (n && !readFull(fd, reinterpret_cast<uint8_t*>(&data[0]), size_t(n), running_)) break;
       if (h[1] & 0x80)
@@ -263,6 +279,10 @@ void SoloistLink::run() {
         continue;
       }
       if (op == 1 || op == 0) {
+        if (msg.size() + data.size() > kMaxMessage) {
+          logf("soloist: message over %zu bytes: reconnecting", kMaxMessage);
+          break;
+        }
         msg += data;
         if (h[0] & 0x80) {
           handle(msg);

@@ -20,6 +20,7 @@ PcmPipeline::PcmPipeline(uint32_t inRate, AudioFormat out, uint32_t bufferMs)
 
 size_t PcmPipeline::pushInput(const uint8_t* data, size_t bytes) {
   if (flushPending_.load(std::memory_order_acquire)) return 0;
+  std::lock_guard<std::mutex> l(pushMu_);
   if (resetResampler_.exchange(false)) resampler_.reset();
 
   const auto* in = reinterpret_cast<const int16_t*>(data);

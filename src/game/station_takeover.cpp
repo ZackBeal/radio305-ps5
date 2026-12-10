@@ -6,6 +6,7 @@
 
 #include "../platform/platform.hpp"
 #include "game_memory.hpp"
+#include "wheel_text.hpp"
 
 namespace sr {
 
@@ -14,20 +15,7 @@ constexpr uint8_t kHiddenBit = 0x10;    // asset+1: not on the wheel
 constexpr uint64_t kAssetFlags = 0x1, kAssetOrder = 0xC, kAssetEffect = 0x2C;
 constexpr unsigned kFieldMax = 80;       // bytes per text field
 
-// Cut at most `max` bytes without splitting a UTF-8 sequence.
-std::string clip(const std::string& s, size_t max) {
-  if (s.size() <= max) return s;
-  size_t n = max;
-  while (n && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
-  return s.substr(0, n);
-}
-
-std::string clean(const std::string& in) {
-  std::string s;
-  for (char c : in) s += c == '~' ? '-' : static_cast<unsigned char>(c) < 0x20 ? ' ' : c;
-  const size_t b = s.find_first_not_of(' '), e = s.find_last_not_of(' ');
-  return b == std::string::npos ? std::string() : clip(s.substr(b, e - b + 1), kFieldMax);
-}
+std::string clean(const std::string& in) { return wheelField(in, kFieldMax); }
 }  // namespace
 
 StationTakeover::StationTakeover(GameMemory& mem, const TakeoverAddrs& a, uint64_t block, uint32_t hash)

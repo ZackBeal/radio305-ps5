@@ -152,7 +152,9 @@ static int start_comp(comp* c) {
 
 int main(void) {
   mkdir(DIR, 0777);
-  g_log = fopen(DIR "/launch.log", "a"); /* keep history: restarts are what we want to see */
+  struct stat ls;
+  if (stat(DIR "/launch.log", &ls) == 0 && ls.st_size > 256 * 1024) rename(DIR "/launch.log", DIR "/launch.log.1");
+  g_log = fopen(DIR "/launch.log", "a"); /* keep history: restarts are what we want to see (one old copy) */
   unlink(DIR "/quit");
   L("sr-launch start (pid %d)", getpid());
 

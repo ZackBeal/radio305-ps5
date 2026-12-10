@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 
 #ifdef SR_PS5
@@ -25,12 +26,17 @@ int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
 namespace sr {
 
 void logf(const char* fmt, ...) {
-  // stderr (klog under elfldr, if it redirects) and <kDataDir>/spotify-radio.log,
-  // which can be fetched over FTP. Truncated on each start.
+  // stderr (klog under elfldr, if it redirects) and <kDataDir>/spotify-radio.log, which can be
+  // fetched over FTP. Truncated on each start; past kMaxLog it moves to spotify-radio.log.1 (one
+  // old copy kept), so a session of days can't fill the disk.
+  static constexpr long kMaxLog = 4L << 20;
+  static std::mutex mu;
+  static const std::string path = std::string(kDataDir) + "/spotify-radio.log";
   static FILE* file = [] {
     ensureDir(kDataDir);
-    return std::fopen((std::string(kDataDir) + "/spotify-radio.log").c_str(), "w");
+    return std::fopen(path.c_str(), "w");
   }();
+  static long size = 0;
   char msg[1024];
   va_list ap;
   va_start(ap, fmt);
@@ -38,9 +44,17 @@ void logf(const char* fmt, ...) {
   va_end(ap);
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
+  std::lock_guard<std::mutex> l(mu);
   std::fprintf(stderr, "[spotify-radio] %s\n", msg);
+  if (file && size > kMaxLog) {
+    std::fclose(file);
+    std::rename(path.c_str(), (path + ".1").c_str());
+    file = std::fopen(path.c_str(), "w");
+    size = 0;
+  }
   if (file) {
-    std::fprintf(file, "[%ld.%03ld] %s\n", long(ts.tv_sec), ts.tv_nsec / 1000000, msg);
+    const int n = std::fprintf(file, "[%ld.%03ld] %s\n", long(ts.tv_sec), ts.tv_nsec / 1000000, msg);
+    if (n > 0) size += n;
     std::fflush(file);
   }
 }

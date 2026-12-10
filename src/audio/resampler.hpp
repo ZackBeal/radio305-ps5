@@ -1,7 +1,6 @@
 #pragma once
-// Stateful stereo s16 linear resampler (cspot emits 44.1 kHz; game mixers
-// usually want 48 kHz). Linear is fine for bring-up; swap in speexdsp
-// (speex_resampler_process_interleaved_int, quality 4-5) for release.
+// Stateful stereo s16 linear resampler, for local files that aren't 48 kHz (most are 44.1 kHz)
+// and the test tone. Spotify arrives at 48 kHz already (fake libpulse resamples it).
 #include <cmath>
 #include <cstddef>
 #include <cstdint>

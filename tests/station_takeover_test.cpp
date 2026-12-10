@@ -11,6 +11,7 @@
 #include "game/game_memory.hpp"
 #include "game/no_track.hpp"
 #include "game/station_takeover.hpp"
+#include "game/wheel_text.hpp"
 
 using namespace sr;
 static int g_fail = 0;
@@ -244,8 +245,17 @@ int main() {
   CHECK(StationTakeover::format("Local", "T", "") == "Local~n~T");
   // our hint keeps the game's markup (button glyphs), after an empty line
   CHECK(StationTakeover::format("Spotify", "T", "A", "~INPUT_SCRIPT_RT~ Skip") == "Spotify~n~T~n~A~n~~INPUT_SCRIPT_RT~ Skip");
-  const std::string longUtf8 = std::string(79, 'x') + "\xC3\xA9" + "yyy";  // 'é' across the 80-byte cut
-  CHECK(StationTakeover::format("S", longUtf8, "") == "S~n~" + std::string(79, 'x'));
+  const std::string longUtf8 = std::string(76, 'x') + "\xC3\xA9" + "yyyyy";  // 'é' across the cut
+  CHECK(StationTakeover::format("S", longUtf8, "") == "S~n~" + std::string(76, 'x') + "...");
+  // wheel fields: broken UTF-8, whitespace, long titles cut at a word with "..."
+  CHECK(wheelField("Beyonc\xE9 \xC3\xA9t\xC3\xA9", 80) == "Beyonc? \xC3\xA9t\xC3\xA9");  // Latin-1 byte: '?'
+  CHECK(wheelField("\xC0\xAF \xED\xA0\x80 \xF0\x9F\x8E\xB5", 80) == "?? ??? \xF0\x9F\x8E\xB5");  // overlong, surrogate; emoji ok
+  CHECK(wheelField("A\r\n\n  B \t", 80) == "A B" && wheelField("   ", 80).empty());
+  const std::string longTitle = "Symphony No. 9 in D Minor, Op. 125 \"Choral\": IV. Presto - Allegro assai (Ode to Joy)";
+  const std::string cut = wheelField(longTitle, 80);
+  CHECK(cut == "Symphony No. 9 in D Minor, Op. 125 \"Choral\": IV. Presto - Allegro assai (Ode...");
+  CHECK(cut.size() <= 80 && wheelField(std::string(200, 'z'), 80) == std::string(77, 'z') + "...");
+  CHECK(wheelField(std::string(10, 'z'), 10) == std::string(10, 'z'));
 
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
   return g_fail ? 1 : 0;

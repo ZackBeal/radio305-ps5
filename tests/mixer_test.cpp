@@ -3,7 +3,8 @@
 // ring +0x4000), called as a wave player's GenerateFrame with fake players, mixer tick and
 // buffer pool. Checks: our frames land in the owner's buffers, the ring advances once per tick,
 // a second player of the station gets silence (the idle-camera spike), other stations are left
-// alone, the owner hands over when it stops, underruns give silence, disabled = pass-through.
+// alone, the owner hands over when it stops, an underrun fades out then gives silence and the
+// audio after it fades in, disabled = pass-through.
 #include <sys/mman.h>
 
 #include <cstddef>
@@ -28,8 +29,10 @@ struct St {  // = mixer.c
   uint32_t jobSeq;
   uint64_t jobSrc, jobDst, jobSlot, jobTex;
   uint32_t jobLen, jobDone, jobOk, jobRefused, jobBusy;
+  float lastL, lastR;
+  uint32_t quiet;
 };
-static_assert(offsetof(St, owner) == 0x48 && offsetof(St, switches) == 0x58 && offsetof(St, jobSrc) == 0x60 &&
+static_assert(offsetof(St, quiet) == 0x9C && offsetof(St, owner) == 0x48 && offsetof(St, switches) == 0x58 && offsetof(St, jobSrc) == 0x60 &&
                   offsetof(St, jobBusy) == 0x90,
               "layout");
 
@@ -107,12 +110,24 @@ int main() {
   fill(0, 0.5f);
   hook(a.b, 0, 0, 0, 0, 0);
   CHECK(buf(0, 0) == 0.0f && st->owner == uint64_t(b.b));
-  // 6. underrun: silence, nothing consumed
+  // 6. underrun: nothing consumed; the first silent block fades from the last frame (767) to 0,
+  //    the next is silence, and the audio after it fades in
   setTick(++tick);
   st->wpos = st->rpos + 100;
   fill(2, 0.5f);
   hook(b.b, 0, 0, 0, 0, 0);
-  CHECK(buf(2, 7) == 0.0f && st->under == 1 && st->rpos == 768);
+  CHECK(buf(2, 0) == 767.0f * 255 / 256 && buf(2, 255) == 0.0f && buf(3, 0) == -767.0f * 255 / 256);
+  CHECK(buf(2, 128) < buf(2, 127) && st->under == 1 && st->rpos == 768 && st->quiet == 1);
+  setTick(++tick);
+  hook(b.b, 0, 0, 0, 0, 0);
+  CHECK(buf(2, 0) == 0.0f && buf(2, 100) == 0.0f && st->under == 2);
+  setTick(++tick);
+  st->wpos = st->rpos + 512;
+  hook(b.b, 0, 0, 0, 0, 0);  // frames 768.. : ramped in over the block
+  CHECK(buf(2, 255) == 1023.0f && buf(2, 0) == 768.0f / 256 && st->quiet == 0 && st->rpos == 1024);
+  setTick(++tick);
+  hook(b.b, 0, 0, 0, 0, 0);  // and full level after it
+  CHECK(buf(2, 0) == 1024.0f && st->rpos == 1280);
   // 7. disabled: the game's own output stays
   st->enabled = 0;
   setTick(++tick);
@@ -120,7 +135,7 @@ int main() {
   hook(b.b, 0, 0, 0, 0, 0);
   CHECK(pool[2 * 256 + 7] == 0.5f);
   // the original ran on every call
-  CHECK(g_origCalls == int(st->calls) && st->calls == 9);
+  CHECK(g_origCalls == int(st->calls) && st->calls == 12);
 
   // 8. copy jobs (the wheel icon): done in the next call, only while the texture is still the one
   st->enabled = 1;

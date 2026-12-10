@@ -1,7 +1,7 @@
 #pragma once
 // Lock-free single-producer / single-consumer ring of interleaved PCM frames.
-// Producer: cspot's TrackPlayer data callback thread.
-// Consumer: the PcmSink (game hook / TCP debug sink / off-air drain).
+// Producer: PcmPipeline::pushInput (serialized there). Consumer: the PcmSink's thread.
+// Capacity is rounded up to a power of two, so indices are masked, never divided.
 #include <algorithm>
 #include <atomic>
 #include <cstddef>

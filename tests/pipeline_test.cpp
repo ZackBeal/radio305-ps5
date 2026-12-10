@@ -1,8 +1,12 @@
+// Host-only sanity tests: g++ -std=c++17 -O2 -pthread -Isrc tests/pipeline_test.cpp src/audio/pcm_pipeline.cpp
+// The checks are assert()s, several with the work inside them: keep them in every build type
+// (a Release build defines NDEBUG, which used to compile the whole test away).
+#undef NDEBUG
+#include <cassert>
+#include <atomic>
 #include <cstdlib>
 #include <algorithm>
 #include <cmath>
-// Host-only sanity tests: g++ -std=c++17 -O2 -pthread -Isrc tests/pipeline_test.cpp src/audio/pcm_pipeline.cpp
-#include <cassert>
 #include <cstdio>
 #include <thread>
 #include <vector>
@@ -99,8 +103,42 @@ static void leveler() {
   std::printf("leveler: quiet peak x2, loud peak %d (limited) ok\n", pk);
 }
 
+// Two sources pushing at once (Spotify's net thread and the file player around an input switch):
+// every frame arrives whole (L and R from the same source) and none is lost or duplicated.
+static void twoProducers() {
+  PcmPipeline p(48000, {48000, 2}, 50);
+  constexpr size_t kPer = 200000;
+  std::atomic<bool> done[2] = {{false}, {false}};
+  auto produce = [&](int id) {
+    std::vector<int16_t> chunk(2 * 97);
+    for (size_t i = 0; i < chunk.size(); i += 2) chunk[i] = chunk[i + 1] = int16_t(id + 1);
+    size_t left = kPer;
+    while (left) {
+      const size_t n = std::min<size_t>(left, 97);
+      const size_t took = p.pushInput(reinterpret_cast<const uint8_t*>(chunk.data()), n * 4) / 4;
+      left -= took;
+      if (!took) std::this_thread::yield();
+    }
+    done[id] = true;
+  };
+  std::thread a(produce, 0), b(produce, 1);
+  size_t got[3] = {}, torn = 0;
+  std::vector<int16_t> out(2 * 256);
+  while (!(done[0] && done[1]) || p.bufferedFrames()) {
+    const size_t n = p.pullAvailable(out.data(), 256);
+    for (size_t i = 0; i < n; ++i) {
+      if (out[2 * i] != out[2 * i + 1] || out[2 * i] < 1 || out[2 * i] > 2) ++torn;
+      else ++got[out[2 * i]];
+    }
+  }
+  a.join(), b.join();
+  assert(torn == 0 && got[1] == kPer && got[2] == kPer);
+  std::puts("two producers: ok");
+}
+
 int main() {
   ringWrapAndOrder();
+  twoProducers();
   resampleRatio();
   backpressureAndFlush();
   threaded();
