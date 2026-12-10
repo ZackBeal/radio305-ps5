@@ -88,6 +88,25 @@ inline std::vector<Signature> signatures() {
        K::Rip, 37, 41, 0, true},
       {"wave_player_vtable", "48 8D 35 ?? ?? ?? ?? 48 C7 47 10 02 00 00 00", K::Rip, 3, 7, 0, true},
 
+      // Station icons (album art). The radio manager's UI table: [mgr+ui] entries of 0x18
+      // {u32 station hash, u32 text key, u64 icon key, u64}, u16 count at [mgr+ui_count]; a lookup
+      // by hash: mov rdi,[rip+mgr] ; mov rax,[rcx+8] ; movzx edx,word [rdi+cnt] ; test ; jz ;
+      // mov esi,[rcx] ; mov rcx,[rdi+tab] ; cmp [rcx],esi ; je ; add rcx,0x18  (01.002.001: +0x8 / +0x10)
+      {"radio_mgr", "48 8B 3D ?? ?? ?? ?? 48 8B 41 08 0F B7 57 ?? 48 85 D2 74 ?? 8B 31 48 8B 4F ?? 39 31 74 ?? 48 83 C1 18", K::Rip, 3, 7, 0, true},
+      {"radio_mgr.ui", "48 8B 3D ?? ?? ?? ?? 48 8B 41 08 0F B7 57 ?? 48 85 D2 74 ?? 8B 31 48 8B 4F ?? 39 31 74 ?? 48 83 C1 18", K::Imm8, 25, 0, 0, true},
+      {"radio_mgr.ui_count", "48 8B 3D ?? ?? ?? ?? 48 8B 41 08 0F B7 57 ?? 48 85 D2 74 ?? 8B 31 48 8B 4F ?? 39 31 74 ?? 48 83 C1 18", K::Imm8, 14, 0, 0, true},
+      // Icon key -> asset row (game 0x2917FA0): buckets [tab + (key & 0xFFF)*8], u16 counts
+      // [cnt + (key & 0xFFF)*2], pages [pages + page*8]  (01.002.001: 0xE379C10 / 0xE377C00 / 0xE376C00)
+      {"icon_index.buckets", "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 89 F9 48 8D 15 ?? ?? ?? ?? 81 E1 FF 0F 00 00 89 C8 48 8B 04 C2 48 85 C0 0F 84 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??", K::Rip, 18, 22, 0, true},
+      {"icon_index.counts", "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 89 F9 48 8D 15 ?? ?? ?? ?? 81 E1 FF 0F 00 00 89 C8 48 8B 04 C2 48 85 C0 0F 84 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??", K::Rip, 46, 50, 0, true},
+      // ...bzhi rcx,rax,41 ; cmp rcx,rdi ; jne ; mov rcx,rax ; lea rdx,[rip+pages] ; shr rax,49 ; shr rcx,41
+      {"icon_index.pages", "C4 E2 F0 F5 C8 48 39 F9 0F 85 ?? ?? ?? ?? 48 89 C1 48 8D 15 ?? ?? ?? ?? 48 C1 E8 31 48 C1 E9 29", K::Rip, 20, 24, 0, true},
+      // Row -> streaming slot [slots] + (u16 [row+6] << 4) {+0 texture, +0xC / +0xE in use}:
+      // movzx ecx,word [r15+6] ; mov rax,[rip+slots] ; shl ecx,4 ; mov edx,[rax+rcx+0xC]  (0xE76F230)
+      {"icon_slots", "41 0F B7 4F 06 48 8B 05 ?? ?? ?? ?? C1 E1 04 8B 54 08 0C 0F B6 74 08 0E", K::Rip, 8, 12, 0, true},
+      // The streamed icon texture class (its constructor: lea rcx,[rip+vt] ; vxorps ; vmovups [rax+0x1C])  (0xA398C50)
+      {"icon_texture_vtable", "48 85 C0 74 42 49 89 C4 48 8D 0D ?? ?? ?? ?? C5 F8 57 C0 C5 FC 11 40 1C", K::Rip, 11, 15, 0, true},
+
       // Queued-script-event manager (the radio wheel's selections go through it): its dispatcher
       // loads it and takes the lock at +0x10 (test al,al ; je ; mov r15,[rip+mgr] ; mov byte [rip+..],1 ;
       // lea rdi,[r15+0x10])  (01.002.001: 0xE7688E0)

@@ -5,9 +5,11 @@
 // reaches the game, and the station's name shows it. Spotify is paused while a music
 // folder plays and picks up again when you come back to it.
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../audio/pcm_pipeline.hpp"
@@ -27,13 +29,23 @@ class StationSwitch final : public Controllable {
   struct Display {
     std::function<void(const std::string&)> setName;  // the channel's name
     std::function<void(float)> setBoostDb;            // Spotify's or the music's make-up gain
-    std::function<void()> folderPicture;              // a music folder is on: drop the album art
+    // a music folder is on: its picture (128x128 RGBA, empty = none) instead of the album art; then
+    // each song's own embedded cover, or the folder's picture again for a song without one
+    std::function<void(const std::vector<uint8_t>&)> folderPicture;
   };
   StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipeline& pipe, std::vector<MetadataSink*> outs,
                 Display display, Gains gains, std::string spotifyCoverPath);
+  ~StationSwitch();
   // The file the current channel's name is written to on every switch (MusicLibrary::startFolder
   // reads it back at the next start). Empty = not remembered (VI-Patch keeps its own).
   void setRememberPath(std::string path) { rememberPath_ = std::move(path); }
+  // For a song with no picture of its own and none in its folder: the cover's encoded bytes from
+  // elsewhere (OnlineCovers), on the art thread. Set before start().
+  using CoverLookup = std::function<bool(const std::string& artist, const std::string& title, std::vector<uint8_t>& image)>;
+  void setCoverLookup(CoverLookup f) {
+    std::lock_guard<std::mutex> l(artMx_);
+    lookup_ = std::move(f);
+  }
 
   // Spotify's controls (SoloistLink or the bridge) and whether its audio is let through.
   void setSpotify(Controllable* c, std::atomic<bool>* netMuted);
@@ -65,6 +77,7 @@ class StationSwitch final : public Controllable {
     StationSwitch& s_;
   };
   void enter(int k, bool announce);
+  void runArt();  // the songs' embedded covers, off the audio threads (latest song wins)
 
   const MusicLibrary& lib_;
   FilePlayer& files_;
@@ -86,6 +99,15 @@ class StationSwitch final : public Controllable {
   bool haveSpotifyNp_ = false;
   NowPlaying spotifyNp_;
   std::vector<uint8_t> spotifyCover_;
+
+  std::mutex artMx_;  // taken after mx_ when both are needed
+  std::condition_variable artCv_;
+  CoverLookup lookup_;
+  std::string artPath_, artArtist_, artTitle_;
+  int artFolder_ = -1;
+  uint64_t artSeq_ = 0, artDone_ = 0;
+  bool artStop_ = false;
+  std::thread artThread_;
 };
 
 }  // namespace sr

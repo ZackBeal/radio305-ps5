@@ -41,7 +41,7 @@ std::string StationTakeover::format(const std::string& channel, const std::strin
   if (s.empty()) s = "Spotify";
   for (const std::string& f : {clean(title), clean(artist)})
     if (!f.empty()) s += "~n~" + f;
-  if (!hint.empty()) s += "~n~~n~" + hint;  // an empty line keeps the buttons apart from the song
+  if (!hint.empty()) s += "~n~" + hint;  // right under the song (a hint starting with ~n~ adds a gap)
   return s;
 }
 

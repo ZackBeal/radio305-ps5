@@ -1,11 +1,16 @@
 #include "native_sink.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 
+#include "../art/bc7.hpp"
+#include "../art/cover_art.hpp"
+#include "../art/no_artwork.hpp"
 #include "../game/mixer/mixer_bin.h"
 #include "../platform/platform.hpp"
 
@@ -21,10 +26,15 @@ struct MixerState {
   uint32_t calls, hits, ticks, under, enabled;
   uint64_t owner;  // at +0x48 (natural alignment, as in mixer.c)
   uint32_t ownerTick, silenced, switches;
+  uint32_t jobSeq;  // +0x5C: copy jobs (the wheel icon), see mixer.c
+  uint64_t jobSrc, jobDst, jobSlot, jobTex;
+  uint32_t jobLen, jobDone, jobOk, jobRefused, jobBusy;
 };
 static_assert(offsetof(MixerState, wpos) == 0x24 && offsetof(MixerState, rpos) == 0x28 &&
                   offsetof(MixerState, gain) == 0x30 && offsetof(MixerState, enabled) == 0x44 &&
-                  offsetof(MixerState, owner) == 0x48 && offsetof(MixerState, switches) == 0x58,
+                  offsetof(MixerState, owner) == 0x48 && offsetof(MixerState, switches) == 0x58 &&
+                  offsetof(MixerState, jobSeq) == 0x5C && offsetof(MixerState, jobSrc) == 0x60 &&
+                  offsetof(MixerState, jobLen) == 0x80 && offsetof(MixerState, jobBusy) == 0x90,
               "MixerState must match mixer.c");
 
 double steadyNow() {
@@ -64,6 +74,19 @@ bool NativeSink::resolve() {
         logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
         return false;
       }
+    if (iconOn_) {
+      const struct {
+        const char* n;
+        uint64_t* v;
+      } ic[] = {{"radio_mgr.ui", &a_.ui},           {"radio_mgr.ui_count", &a_.uiCount}, {"icon_index.buckets", &a_.iconBuckets},
+                {"icon_index.counts", &a_.iconCounts}, {"icon_index.pages", &a_.iconPages}, {"icon_slots", &a_.iconSlots},
+                {"icon_texture_vtable", &a_.iconVt}};
+      for (const auto& x : ic)
+        if (iconOn_ && !sigs_.get(x.n, *x.v)) {
+          logf("native: signature value '%s' missing: no album art on the wheel icon", x.n);
+          iconOn_ = false;
+        }
+    }
     if (liveLabel_ != WheelRefresh::Mode::Off && !sigs_.get("script_events", a_.events)) {
       logf("native: signature value 'script_events' missing: no live label (the wheel shows a new song when reopened)");
       liveLabel_ = WheelRefresh::Mode::Off;
@@ -241,6 +264,31 @@ void NativeSink::onNowPlaying(const NowPlaying& np) {
 
 // The station takeover, once our block is in the game: made per game session, stepped from
 // the sink thread (it throttles its own checks; a new song goes out at once).
+void NativeSink::checkHintFile(double now) {
+  if (now < nextHintCheck_) return;
+  nextHintCheck_ = now + 1;
+  struct stat st {};
+  const long long stamp = ::stat(kHintFile, &st) ? -1 : (long long)st.st_mtime * 1000003 + (long long)st.st_size;
+  if (stamp == hintStamp_) return;
+  hintStamp_ = stamp;
+  std::string text, lines[2];
+  if (stamp >= 0 && readFile(kHintFile, text)) {
+    size_t p = 0;
+    for (int i = 0; i < 2 && p < text.size(); ++i) {
+      size_t e = text.find('\n', p);
+      if (e == std::string::npos) e = text.size();
+      lines[i] = text.substr(p, e - p);
+      while (!lines[i].empty() && (lines[i].back() == '\r' || lines[i].back() == ' ')) lines[i].pop_back();
+      if (lines[i].size() > 200) lines[i].resize(200);
+      p = e + 1;
+    }
+  }
+  std::lock_guard<std::mutex> l(textMu_);
+  hintOverride_[0] = lines[0], hintOverride_[1] = lines[1];
+  ++textGen_;
+  logf("native: wheel hint %s", stamp >= 0 ? ("from " + std::string(kHintFile) + ": \"" + lines[0] + "\"").c_str() : "back to the built-in one");
+}
+
 void NativeSink::stepTakeover(double now) {
   if (!tk_) {
     TakeoverAddrs t;
@@ -253,11 +301,13 @@ void NativeSink::stepTakeover(double now) {
     tk_ = std::make_unique<StationTakeover>(mem_, t, block_, hash_);
     tkTextGen_ = 0, tkWhy_ = nullptr;
     wr_.reset();
+    icon_.reset();
     if (liveLabel_ != WheelRefresh::Mode::Off)
       wr_ = std::make_unique<WheelRefresh>(
           mem_, WheelRefresh::Addrs{kModuleBase + a_.events, kModuleBase + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
           liveLabel_);
   }
+  if (onInput_ && hint_) checkHintFile(now);
   {
     std::lock_guard<std::mutex> l(textMu_);
     // a change goes out once it has held for 0.1 s: a channel switch sets the name, then the song
@@ -267,8 +317,9 @@ void NativeSink::stepTakeover(double now) {
       // the trigger hint with the game's own glyphs, as VI-Patch shows it (only when we handle them)
       std::string hint;
       if (onInput_ && hint_)
-        hint = channels_ > 1 ? "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Channel"
-                             : "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip song";
+        hint = !hintOverride_[channels_ > 1 ? 0 : 1].empty() ? hintOverride_[channels_ > 1 ? 0 : 1]
+               : channels_ > 1                                 ? kHintInputs
+                                                               : kHintSkip;
       tk_->setText(channel_, title_, artist_, hint);
       tkTextGen_ = textGen_;
       if (wr_) wr_->request();  // the open wheel keeps its label until told to rebuild it
@@ -303,7 +354,7 @@ bool NativeSink::wheelOnOurs() {
 // Every 20 ms with the station ours: the wheel state, and the pad only while it matters.
 void NativeSink::pollInput(double now) {
   if (!onInput_ || now < nextPoll_) return;
-  nextPoll_ = now + 0.02;
+  nextPoll_ = now + (wasOpen_ || gesture_.active() ? 0.01 : 0.02);  // every loop while the wheel is open
   const bool open = tkStatus_ == StationTakeover::Status::Active && wheelOnOurs();
   if (open != wasOpen_) logf("native: radio wheel %s on our station", open ? "open" : "closed");
   wasOpen_ = open;
@@ -316,7 +367,7 @@ void NativeSink::pollInput(double now) {
   }
   const TriggerGesture::Event e = gesture_.feed(int64_t(now * 1000), open, held);
   if (e == TriggerGesture::Event::None) return;
-  static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next channel"};
+  static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next input"};
   logf("native: wheel %s", kName[int(e)]);
   {
     std::lock_guard<std::mutex> l(inputMu_);
@@ -348,6 +399,8 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
 
 void NativeSink::uninstall() {
   if (!block_) return;
+  if (icon_ && mem_.attached() && mem_.pid() == pid_) icon_->restore();
+  icon_.reset();
   if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
   tk_.reset();
   if (mem_.attached() && mem_.pid() == pid_) {
@@ -391,6 +444,7 @@ void NativeSink::step(double now) {
   }
   if (!block_) {
     tk_.reset();  // a new block (or game) gets a new takeover; its saved state is in the block
+    icon_.reset();
     if (now >= nextTry_) {
       nextTry_ = now + 3;
       if (!install(now)) mem_.attach();  // a closed game can keep "reading" zeros: look it up again
@@ -428,7 +482,7 @@ void NativeSink::step(double now) {
     }
     lastCalls_ = calls, lastTick_ = tick;
   }
-  if (takeover_) stepTakeover(now), pollInput(now);
+  if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now);
   if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
     nextStats_ = now + 5;
     MixerState ms{};
@@ -496,6 +550,43 @@ void NativeSink::step(double now) {
   }
 }
 
+// ---- album art on the wheel icon ----
+void NativeSink::onCoverArt(const std::vector<uint8_t>& rgba) {
+  if (rgba.size() == kIconBytes) queueArt(rgba);
+}
+void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
+  queueArt(rgba.size() == kIconBytes ? rgba : noArtworkPicture());  // no picture anywhere: our "no artwork" one
+}
+void NativeSink::queueArt(const std::vector<uint8_t>& rgba) {
+  {
+    std::lock_guard<std::mutex> l(artMu_);
+    artIn_ = rgba, artPending_ = true;  // latest wins
+  }
+  artCv_.notify_one();
+}
+
+// Sink thread: the icon follows the takeover (same game session, same block).
+void NativeSink::stepIcon(double now) {
+  if (!iconOn_ || tkStatus_ != StationTakeover::Status::Active) return;
+  if (!icon_) {
+    icon_ = std::make_unique<StationIcon>(
+        mem_,
+        StationIcon::Addrs{kModuleBase + a_.mgr, uint32_t(a_.ui), uint32_t(a_.uiCount), kModuleBase + a_.iconBuckets,
+                           kModuleBase + a_.iconCounts, kModuleBase + a_.iconPages, kModuleBase + a_.iconSlots,
+                           kModuleBase + a_.iconVt, block_ + kOffState},
+        block_, hash_, std::string(kDataDir) + "/icon-orig.bin");
+    iconGen_ = ~0ull, iconWhy_ = nullptr;
+  }
+  if (iconGen_ != artGen_.load()) {
+    std::lock_guard<std::mutex> l(artMu_);
+    icon_->setPicture(art_);
+    iconGen_ = artGen_.load();
+  }
+  icon_->step(now, wasOpen_);
+  if (icon_->why() != iconWhy_ && icon_->why()) logf("native: icon: %s", icon_->why());
+  iconWhy_ = icon_->why();
+}
+
 bool NativeSink::prepare(PcmPipeline& pipe) {
   pipe_ = &pipe;
   scratch_.resize(size_t(kHighWater) * 2);
@@ -520,6 +611,29 @@ bool NativeSink::start(PcmPipeline& pipe) {
         }
       }
     });
+  if (takeover_ && iconOn_)
+    artThread_ = std::thread([this] {  // cover -> 256x256 -> BC7 in the game's layout, never on the sink thread
+      std::unique_lock<std::mutex> l(artMu_);
+      while (running_) {
+        artCv_.wait(l, [this] { return !running_ || artPending_; });
+        if (!running_) break;
+        std::vector<uint8_t> in;
+        in.swap(artIn_);
+        artPending_ = false;
+        l.unlock();
+        std::shared_ptr<const std::vector<uint8_t>> pic;
+        if (!in.empty()) {
+          std::vector<uint8_t> big(size_t(bc7::kIconSide) * bc7::kIconSide * 4);
+          squareResample(in.data(), kIconSize, kIconSize, big.data(), bc7::kIconSide);
+          const double t0 = steadyNow();
+          pic = std::make_shared<const std::vector<uint8_t>>(bc7::encodeIcon(big.data()));
+          logf("native: icon: picture encoded (256x256 BC7) in %.0f ms", (steadyNow() - t0) * 1000);
+        }
+        l.lock();
+        art_ = std::move(pic);
+        ++artGen_;
+      }
+    });
   thread_ = std::thread([this] {
     while (running_) {
       step(steadyNow());
@@ -538,6 +652,11 @@ void NativeSink::stop() {
   }
   inputCv_.notify_all();
   if (inputThread_.joinable()) inputThread_.join();
+  {
+    std::lock_guard<std::mutex> l(artMu_);
+  }
+  artCv_.notify_all();
+  if (artThread_.joinable()) artThread_.join();
   if (thread_.joinable()) thread_.join();
 }
 

@@ -17,6 +17,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fetch pinned mbedTLS 3.6.8 (HTTPS for album art; SHA-256 checked)
+        run: scripts/fetch-mbedtls.sh
+
       - name: Run host tests
         run: |
           cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release

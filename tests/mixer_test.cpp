@@ -25,8 +25,13 @@ struct St {  // = mixer.c
   uint32_t calls, hits, ticks, under, enabled;
   uint64_t owner;
   uint32_t ownerTick, silenced, switches;
+  uint32_t jobSeq;
+  uint64_t jobSrc, jobDst, jobSlot, jobTex;
+  uint32_t jobLen, jobDone, jobOk, jobRefused, jobBusy;
 };
-static_assert(offsetof(St, owner) == 0x48 && offsetof(St, switches) == 0x58, "layout");
+static_assert(offsetof(St, owner) == 0x48 && offsetof(St, switches) == 0x58 && offsetof(St, jobSrc) == 0x60 &&
+                  offsetof(St, jobBusy) == 0x90,
+              "layout");
 
 int g_origCalls = 0;
 uint64_t origGenerate(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
@@ -116,6 +121,32 @@ int main() {
   CHECK(pool[2 * 256 + 7] == 0.5f);
   // the original ran on every call
   CHECK(g_origCalls == int(st->calls) && st->calls == 9);
+
+  // 8. copy jobs (the wheel icon): done in the next call, only while the texture is still the one
+  st->enabled = 1;
+  {
+    static uint8_t src[0x10000], dst[0x10000], slot[16], tex[0x20];
+    for (size_t i = 0; i < sizeof src; ++i) src[i] = uint8_t(i * 3 + 1);
+    const uint64_t texA = uint64_t(tex), dstA = uint64_t(dst);
+    std::memcpy(slot, &texA, 8), slot[0xC] = 1, slot[0xE] = 1;
+    std::memcpy(tex + 0x18, &dstA, 8);
+    st->jobSrc = uint64_t(src), st->jobDst = dstA, st->jobSlot = uint64_t(slot), st->jobTex = texA, st->jobLen = 0x10000;
+    st->jobSeq = 1;
+    hook(other.b, 0, 0, 0, 0, 0);  // any player's call does it
+    CHECK(st->jobDone == 1 && st->jobOk == 1 && !std::memcmp(src, dst, sizeof src));
+    hook(other.b, 0, 0, 0, 0, 0);  // done: not again
+    CHECK(st->jobOk == 1);
+    // the texture left the slot: refused, nothing copied
+    std::memset(dst, 0, sizeof dst);
+    slot[0xC] = 0;
+    st->jobSeq = 2;
+    hook(other.b, 0, 0, 0, 0, 0);
+    CHECK(st->jobDone == 2 && st->jobRefused == 1 && dst[5] == 0);
+    // disabled: jobs wait
+    slot[0xC] = 1, st->jobSeq = 3, st->enabled = 0;
+    hook(other.b, 0, 0, 0, 0, 0);
+    CHECK(st->jobDone == 2);
+  }
 
   munmap(mem, kSize);
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);

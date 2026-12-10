@@ -32,6 +32,7 @@
 #include "../game/game_kernel.hpp"
 #include "../game/game_memory.hpp"
 #include "../game/sig_values.hpp"
+#include "../game/station_icon.hpp"
 #include "../game/station_takeover.hpp"
 #include "../game/trigger_gesture.hpp"
 #include "../game/wheel_refresh.hpp"
@@ -83,8 +84,20 @@ class NativeSink final : public PcmSink, public MetadataSink {
   void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
   // The trigger hint line (the game's button glyphs) under the song; off = plain text only.
   void setHint(bool on) { hint_ = on; ++textGen_; }
+  // The hint line: L2 / R2 skip; L2+R2 together = the next input (Spotify, music folders).
+  static constexpr const char* kHintSkip = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip";
+  static constexpr const char* kHintInputs = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   Both: Input";
+  // Preview file: line 1 replaces the hint with several inputs, line 2 (optional) with one;
+  // picked up within a second, shown at once in an open wheel (live label).
+  static constexpr const char* kHintFile = "/data/spotify-radio/wheel-hint.txt";
   // Rebuild the open wheel's label when our text changes (WheelRefresh): Off, Watch (log only), On.
   void setLiveLabel(WheelRefresh::Mode m) { liveLabel_ = m; }
+  // Album art on our station's wheel icon (StationIcon); off = the station's own icon.
+  void setIcon(bool on) { iconOn_ = on; }
+  // MetadataSink: the album art (128x128 RGBA) for the icon (takeover only). Any thread.
+  void onCoverArt(const std::vector<uint8_t>& rgba) override;
+  // A music folder's (or song's) picture, 128x128 RGBA; empty = our "no artwork" picture. Any thread.
+  void setFolderPicture(const std::vector<uint8_t>& rgba);
   // Channels behind the station (> 1 adds the L2+R2 hint to the station's text).
   void setChannelCount(int n) { channels_ = n; ++textGen_; }
   bool installed() const { return block_ != 0; }
@@ -111,6 +124,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
     uint64_t wheel = 0, callbacks = 0, currentTrack = 0, tCount = 0, tBitmap = 0, tPool = 0, tStride = 0;  // takeover
     uint64_t pad0 = 0, padHeld = 0, cbVtable = 0;                                                         // input
     uint64_t events = 0;  // live label (optional)
+    uint64_t ui = 0, uiCount = 0, iconBuckets = 0, iconCounts = 0, iconPages = 0, iconSlots = 0, iconVt = 0;  // icon (optional)
   };
   void stepTakeover(double now);
   void pollInput(double now);
@@ -144,8 +158,26 @@ class NativeSink final : public PcmSink, public MetadataSink {
   bool wasOpen_ = false;
   std::function<void(TriggerGesture::Event)> onInput_;
   std::atomic<bool> hint_{true};
+  void checkHintFile(double now);
+  std::string hintOverride_[2];  // guarded by textMu_
+  double nextHintCheck_ = 0;
+  long long hintStamp_ = -1;
   WheelRefresh::Mode liveLabel_ = WheelRefresh::Mode::On;
   std::unique_ptr<WheelRefresh> wr_;
+  // icon: pictures are encoded on artThread_ (BC7, 256x256), handed to icon_ on the sink thread
+  void stepIcon(double now);
+  void queueArt(const std::vector<uint8_t>& rgba);
+  bool iconOn_ = true;
+  std::unique_ptr<StationIcon> icon_;
+  const char* iconWhy_ = nullptr;
+  std::thread artThread_;
+  std::mutex artMu_;
+  std::condition_variable artCv_;
+  std::vector<uint8_t> artIn_;                         // guarded by artMu_
+  bool artPending_ = false;                            // guarded by artMu_
+  std::shared_ptr<const std::vector<uint8_t>> art_;    // guarded by artMu_ (null = the station's own icon)
+  std::atomic<uint64_t> artGen_{0};
+  uint64_t iconGen_ = 0;
   uint64_t pendGen_ = 0;  // the text generation waiting to settle, since pendSince_
   double pendSince_ = 0;
   std::thread inputThread_;

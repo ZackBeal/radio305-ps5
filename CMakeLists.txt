@@ -8,6 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # PS5 build:   ${PS5_PAYLOAD_SDK}/bin/prospero-cmake -B build-ps5 && cmake --build build-ps5
 #              (SDK v0.50; the toolchain sets PS5=TRUE, which turns on SR_PS5)
 option(SR_WITH_CSPOT "Build the real Spotify source (needs third_party/cspot)" OFF)
+option(SR_WITH_TLS "HTTPS for album art of local songs (needs third_party/mbedtls: scripts/fetch-mbedtls.sh)" ON)
 option(SR_PS5 "Target PS5" ${PS5})
 
 add_executable(spotify-radio
@@ -16,13 +17,19 @@ add_executable(spotify-radio
   src/source/test_sources.cpp
   src/source/net_source.cpp
   src/source/soloist_link.cpp
+  src/net/http.cpp
+  src/net/tls.cpp
   src/source/audio_decoder.cpp
   src/source/decoders_impl.c
   src/source/music_library.cpp
   src/source/file_player.cpp
   src/source/station_switch.cpp
+  src/source/embedded_art.cpp
   src/art/cover_art.cpp
   src/art/cover_worker.cpp
+  src/art/bc7.cpp
+  src/art/no_artwork.cpp
+  src/art/online_cover.cpp
   src/audio/pcm_pipeline.cpp
   src/sink/sinks.cpp
   src/platform/platform.cpp
@@ -37,6 +44,7 @@ add_executable(spotify-radio
   src/game/text_store.cpp
   src/game/station_takeover.cpp
   src/game/wheel_refresh.cpp
+  src/game/station_icon.cpp
 )
 target_include_directories(spotify-radio PRIVATE src)
 find_package(Threads REQUIRED)
@@ -56,14 +64,14 @@ if(SR_PS5)
   target_link_libraries(spotify-radio PRIVATE kernel)
 endif()
 
-if(SR_WITH_CSPOT)
-  # Pinned: cspot develop 0a928b5, bell e7325dd, mbedTLS 3.6.8.
-  # third_party/cspot and third_party/mbedtls are symlinks to local checkouts.
-  set(CMAKE_CXX_STANDARD 20)
-  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)  # cspot/bell/nlohmann still say cmake_minimum_required(2.8)
-
-  # mbedTLS 3.6 LTS, static, no programs/tests. bell's FindMbedTLS uses find_path/find_library,
-  # which honour preset cache entries, so point them at our targets instead of the system 4.x.
+if(SR_WITH_TLS OR SR_WITH_CSPOT)
+  # mbedTLS 3.6.8 LTS (pinned: scripts/fetch-mbedtls.sh checks the release tarball's SHA-256),
+  # static, no programs/tests. bell's FindMbedTLS uses find_path/find_library, which honour
+  # preset cache entries, so point them at our targets instead of a system 4.x.
+  if(NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/mbedtls/include/mbedtls/build_info.h)
+    message(FATAL_ERROR "third_party/mbedtls is missing: run scripts/fetch-mbedtls.sh (or -DSR_WITH_TLS=OFF)")
+  endif()
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
   set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
   set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
   set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
@@ -75,6 +83,17 @@ if(SR_WITH_CSPOT)
   set(MBEDTLS_LIBRARY mbedtls CACHE STRING "" FORCE)
   set(MBEDX509_LIBRARY mbedx509 CACHE STRING "" FORCE)
   set(MBEDCRYPTO_LIBRARY mbedcrypto CACHE STRING "" FORCE)
+endif()
+if(SR_WITH_TLS)
+  target_compile_definitions(spotify-radio PRIVATE SR_WITH_TLS=1)
+  target_link_libraries(spotify-radio PRIVATE mbedtls mbedx509 mbedcrypto)
+endif()
+
+if(SR_WITH_CSPOT)
+  # Pinned: cspot develop 0a928b5, bell e7325dd.
+  # third_party/cspot is a symlink to a local checkout.
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)  # cspot/bell/nlohmann still say cmake_minimum_required(2.8)
 
   # bell: only what cspot needs (tremor Vorbis is always built; HTTP server + mDNS for Zeroconf).
   set(BELL_DISABLE_CODECS ON CACHE BOOL "" FORCE)
@@ -118,6 +137,7 @@ add_test(NAME vipatch_sink COMMAND vipatch_sink_test)
 
 add_executable(native_sink_test tests/native_sink_test.cpp src/sink/native_sink.cpp src/game/sig_values.cpp src/game/block_mapper.cpp
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
+  src/game/station_icon.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
   src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
 target_include_directories(native_sink_test PRIVATE src)
 target_link_libraries(native_sink_test PRIVATE Threads::Threads)
@@ -135,6 +155,23 @@ add_test(NAME station_takeover COMMAND station_takeover_test)
 add_executable(wheel_refresh_test tests/wheel_refresh_test.cpp src/game/wheel_refresh.cpp src/platform/platform.cpp)
 target_include_directories(wheel_refresh_test PRIVATE src)
 add_test(NAME wheel_refresh COMMAND wheel_refresh_test)
+
+add_executable(station_icon_test tests/station_icon_test.cpp src/game/station_icon.cpp src/platform/platform.cpp)
+target_include_directories(station_icon_test PRIVATE src)
+add_test(NAME station_icon COMMAND station_icon_test)
+
+add_executable(embedded_art_test tests/embedded_art_test.cpp src/source/embedded_art.cpp)
+target_include_directories(embedded_art_test PRIVATE src)
+add_test(NAME embedded_art COMMAND embedded_art_test)
+
+add_executable(http_test tests/http_test.cpp src/net/http.cpp src/net/tls.cpp src/platform/platform.cpp)
+target_include_directories(http_test PRIVATE src)
+target_link_libraries(http_test PRIVATE Threads::Threads)
+add_test(NAME http COMMAND http_test)
+
+add_executable(online_cover_test tests/online_cover_test.cpp src/art/online_cover.cpp src/platform/platform.cpp)
+target_include_directories(online_cover_test PRIVATE src)
+add_test(NAME online_cover COMMAND online_cover_test)
 
 add_executable(mixer_test tests/mixer_test.cpp)
 target_include_directories(mixer_test PRIVATE src)
@@ -157,7 +194,7 @@ add_executable(sigscan tools/sigscan/sigscan.cpp src/game/sig_scan.cpp)
 target_include_directories(sigscan PRIVATE src)
 
 add_executable(music_test tests/music_test.cpp src/source/audio_decoder.cpp src/source/decoders_impl.c
-  src/source/music_library.cpp src/source/file_player.cpp src/source/station_switch.cpp
+  src/source/music_library.cpp src/source/file_player.cpp src/source/station_switch.cpp src/source/embedded_art.cpp
   src/audio/pcm_pipeline.cpp src/art/cover_art.cpp src/platform/platform.cpp src/sink/vipatch_sink.cpp)
 target_include_directories(music_test PRIVATE src)
 target_link_libraries(music_test PRIVATE Threads::Threads)

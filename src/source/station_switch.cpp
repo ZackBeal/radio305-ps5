@@ -4,6 +4,7 @@
 
 #include "../art/cover_art.hpp"
 #include "../platform/platform.hpp"
+#include "embedded_art.hpp"
 
 namespace sr {
 
@@ -11,7 +12,52 @@ StationSwitch::StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipe
                              std::vector<MetadataSink*> outs, Display display, Gains gains,
                              std::string spotifyCoverPath)
     : lib_(lib), files_(files), pipe_(pipe), outs_(std::move(outs)), display_(std::move(display)), gains_(gains),
-      spotifyCoverPath_(std::move(spotifyCoverPath)) {}
+      spotifyCoverPath_(std::move(spotifyCoverPath)) {
+  if (display_.folderPicture) artThread_ = std::thread(&StationSwitch::runArt, this);
+}
+
+StationSwitch::~StationSwitch() {
+  {
+    std::lock_guard<std::mutex> l(artMx_);
+    artStop_ = true;
+  }
+  artCv_.notify_all();
+  if (artThread_.joinable()) artThread_.join();
+}
+
+void StationSwitch::runArt() {
+  std::unique_lock<std::mutex> l(artMx_);
+  for (;;) {
+    artCv_.wait(l, [&] { return artStop_ || artSeq_ != artDone_; });
+    if (artStop_) return;
+    const std::string path = artPath_, artist = artArtist_, title = artTitle_;
+    const CoverLookup lookup = lookup_;
+    const int folder = artFolder_;
+    const uint64_t seq = artDone_ = artSeq_;
+    l.unlock();
+    // the song's own picture, else its folder's, else one looked up (opt-in), else none
+    std::vector<uint8_t> bytes, rgba;
+    std::string err;
+    bool have = readEmbeddedPicture(path, bytes) && decodeCover(bytes.data(), bytes.size(), rgba, err);
+    if (!bytes.empty() && !have) logf("music: the cover in %s can't be used: %s", path.c_str(), err.c_str());
+    const bool folderPic = folder >= 0 && size_t(folder) < lib_.folders().size() && !lib_.folders()[size_t(folder)].cover.empty();
+    if (!have && !folderPic && lookup && lookup(artist, title, bytes)) {
+      have = decodeCover(bytes.data(), bytes.size(), rgba, err);
+      if (!have) logf("music: the cover found for %s can't be used: %s", path.c_str(), err.c_str());
+    }
+    {
+      std::lock_guard<std::mutex> lk(mx_);
+      bool latest;
+      {
+        std::lock_guard<std::mutex> la(artMx_);
+        latest = seq == artSeq_;
+      }
+      if (latest && folder == cur_ && !lib_.folders()[size_t(cur_)].spotify)
+        display_.folderPicture(have ? rgba : lib_.folders()[size_t(cur_)].cover);  // no cover of its own: the folder's
+    }
+    l.lock();
+  }
+}
 
 void StationSwitch::setSpotify(Controllable* c, std::atomic<bool>* netMuted) {
   std::lock_guard<std::mutex> lk(mx_);
@@ -51,6 +97,13 @@ void StationSwitch::onFileTrack(const NowPlaying& np) {
   std::lock_guard<std::mutex> lk(mx_);
   if (lib_.folders()[size_t(cur_)].spotify) return;
   for (auto* m : outs_) m->onNowPlaying(np);
+  if (artThread_.joinable() && !np.trackId.empty()) {  // the song's own cover (trackId = its path)
+    {
+      std::lock_guard<std::mutex> la(artMx_);
+      artPath_ = np.trackId, artArtist_ = np.artist, artTitle_ = np.title, artFolder_ = cur_, ++artSeq_;
+    }
+    artCv_.notify_one();
+  }
 }
 
 // ---- switching ----
@@ -75,7 +128,9 @@ void StationSwitch::enter(int k, bool announce) {
     resumeSpotify_ = false;
   } else {
     if (netMuted_) *netMuted_ = true;
-    if (display_.folderPicture) display_.folderPicture();  // VI-Patch shows the folder's picture
+    // the song's art thread decides the picture (its own, the folder's, online, none): no flash of
+    // the fallback first; without one, the folder's picture right away
+    if (display_.folderPicture && (!artThread_.joinable() || !announce)) display_.folderPicture(f.cover);
     files_.setPaused(userPaused_);
     files_.activate(k);
     if (announce) files_.reannounce();

@@ -1,5 +1,6 @@
 // TriggerGesture: L2 / R2 / L2+R2 on release, only from a press with the wheel open on our
-// station, debounced release, long holds dropped, cooldown, triggers held when the wheel opens.
+// station, debounced release, long holds dropped, quick taps each count, triggers held when the
+// wheel opens.
 #include <cstdio>
 
 #include "game/trigger_gesture.hpp"
@@ -12,11 +13,11 @@ static int g_fail = 0;
 
 constexpr uint32_t L2 = TriggerGesture::kL2, R2 = TriggerGesture::kR2;
 
-// Feeds `held` every 20 ms for `ms`; returns the last event that fired (None if none) and
+// Feeds `held` every 10 ms (the sink's poll with the wheel open) for `ms`; returns the last event that fired (None if none) and
 // counts them in *n.
 static E run(TriggerGesture& g, int64_t& t, int64_t ms, bool open, uint32_t held, int* n = nullptr) {
   E last = E::None;
-  for (int64_t end = t + ms; t < end; t += 20) {
+  for (int64_t end = t + ms; t < end; t += 10) {
     const E e = g.feed(t, open, held);
     if (e != E::None) last = e, n && ++*n;
   }
@@ -93,15 +94,14 @@ int main() {
     run(g, t, 60, true, R2, &n);
     CHECK(run(g, t, 100, true, 0, &n) == E::Next && n == 1);
   }
-  {  // cooldown: a second tap right after an event is ignored
+  {  // quick taps: each one is a skip (three R2 taps ~110 ms apart = three nexts), fired ~40 ms after release
     TriggerGesture g;
     run(g, t, 100, true, 0);
     int n = 0;
-    run(g, t, 60, true, R2, &n);
-    run(g, t, 60, true, 0, &n);   // fires at +50 ms
-    run(g, t, 40, true, R2, &n);  // within 300 ms
-    run(g, t, 100, true, 0, &n);
-    CHECK(n == 1);
+    for (int i = 0; i < 3; ++i) run(g, t, 60, true, R2, &n), run(g, t, 50, true, 0, &n);
+    CHECK(n == 3);
+    run(g, t, 60, true, L2, &n);
+    CHECK(run(g, t, 50, true, 0, &n) == E::Previous && n == 4);
   }
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
   return g_fail ? 1 : 0;

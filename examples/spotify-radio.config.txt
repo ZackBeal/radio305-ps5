@@ -12,3 +12,7 @@ boost_db=6
 # Spotify as folder 0 of VI-Patch's Custom radio, your music folders after it (L3 switches)
 music=1
 music_boost_db=0
+# covers for local songs with none of their own: looked up online by artist + title
+# (sends both there, HTTPS; see README "Network access"); deezer or musicbrainz
+online_covers=0
+cover_source=deezer

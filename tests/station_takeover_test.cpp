@@ -243,7 +243,7 @@ int main() {
   CHECK(StationTakeover::format("", "", "") == "Spotify");
   CHECK(StationTakeover::format("Local", "T", "") == "Local~n~T");
   // our hint keeps the game's markup (button glyphs), after an empty line
-  CHECK(StationTakeover::format("Spotify", "T", "A", "~INPUT_SCRIPT_RT~ Skip") == "Spotify~n~T~n~A~n~~n~~INPUT_SCRIPT_RT~ Skip");
+  CHECK(StationTakeover::format("Spotify", "T", "A", "~INPUT_SCRIPT_RT~ Skip") == "Spotify~n~T~n~A~n~~INPUT_SCRIPT_RT~ Skip");
   const std::string longUtf8 = std::string(79, 'x') + "\xC3\xA9" + "yyy";  // 'é' across the 80-byte cut
   CHECK(StationTakeover::format("S", longUtf8, "") == "S~n~" + std::string(79, 'x'));
 

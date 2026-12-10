@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "art/cover_art.hpp"
+#include "art/online_cover.hpp"
+#include "net/http.hpp"
 #include "audio/pcm_pipeline.hpp"
 #include "config.hpp"
 #include "game/game_memory.hpp"
@@ -166,13 +168,14 @@ int main(int argc, char** argv) {
       native->setTakeover(true);
       native->setStationHash(cfg.radioStation);
       native->setHint(cfg.wheelHint);
+      native->setIcon(cfg.wheelIcon);
       native->setLiveLabel(cfg.liveLabel == 0 ? sr::WheelRefresh::Mode::Off
                            : cfg.liveLabel == 1 ? sr::WheelRefresh::Mode::Watch
                                                 : sr::WheelRefresh::Mode::On);
       native->setOnInput([&target, &stations](sr::TriggerGesture::Event e) {  // the wheel's triggers on our station
         if (e == sr::TriggerGesture::Event::NextChannel) {
           if (auto* s = stations.load()) s->nextFolder();
-          else sr::logf("native: L2+R2: only one channel (Spotify; music=0 or not sink=net)");
+          else sr::logf("native: L2+R2: only one input (Spotify; music=0 or not sink=net)");
           return;
         }
         auto* t = target.load();
@@ -256,7 +259,8 @@ int main(int argc, char** argv) {
   if (!sink->handlesOffAir()) drain = std::thread(runOffAirDrain, std::ref(pipe));
 
   sr::NotificationMetadataSink toast;
-  std::vector<sr::MetadataSink*> meta{&toast};
+  std::vector<sr::MetadataSink*> meta;
+  if (!(native && !vipatch)) meta.push_back(&toast);  // our own station shows the song in the wheel: no toasts
   if (vipatch) meta.push_back(vipatch);
   if (native && !vipatch) meta.push_back(native);  // vipatch=0: the song goes into our station's name
 
@@ -287,6 +291,7 @@ int main(int argc, char** argv) {
     // (sink=native vipatch=0): on our station, L2+R2 switches, the choice is remembered.
     std::unique_ptr<sr::MusicLibrary> lib;
     std::unique_ptr<sr::FilePlayer> files;
+    std::unique_ptr<sr::OnlineCovers> covers;  // before sw: its art thread may still use it while sw stops
     std::unique_ptr<sr::StationSwitch> sw;
     std::thread filesThread;
     std::vector<sr::MetadataSink*> spotifyMeta = meta;
@@ -314,10 +319,11 @@ int main(int argc, char** argv) {
       if (vipatch) {
         show.setName = [vipatch](const std::string& n) { vipatch->setStation(n); };
         show.setBoostDb = [vipatch](float db) { vipatch->setBoostDb(db); };
-        show.folderPicture = [vipatch] { vipatch->clearCover(); };
+        show.folderPicture = [vipatch](const std::vector<uint8_t>&) { vipatch->clearCover(); };  // VI-Patch shows it
       } else {
         show.setName = [native](const std::string& n) { native->setChannel(n); };
         show.setBoostDb = [native](float db) { native->setBoostDb(db); };
+        show.folderPicture = [native](const std::vector<uint8_t>& c) { native->setFolderPicture(c); };
         int playable = 0;
         for (const auto& f : lib->folders()) playable += f.spotify || !f.tracks.empty();
         native->setChannelCount(playable);
@@ -342,6 +348,25 @@ int main(int argc, char** argv) {
     }
     if (sw) {
       sw->setSpotify(spotify, &net.muted);
+      if (ownChannels && cfg.onlineCovers) {
+        if (cfg.dns.empty()) {
+          sr::logf("radio: online_covers=1 needs dns= in config.txt: no online covers");
+        } else {
+          covers = std::make_unique<sr::OnlineCovers>(
+              [dns = cfg.dns, ca = cfg.caBundle](const std::string& u, int* status) {
+                sr::net::HttpOptions o;
+                o.caFile = ca, o.redirects = 5, o.status = status, o.userAgent = "spotify-radio/1.0 ( PS5 homebrew radio )";  // MusicBrainz throttles bare user agents
+                return sr::net::httpGet(dns, u, o);
+              },
+              std::string(sr::kDataDir) + "/cover-cache",
+              cfg.coverSource == "musicbrainz" ? sr::OnlineCovers::Source::MusicBrainz : sr::OnlineCovers::Source::Deezer);
+          sw->setCoverLookup([&covers](const std::string& a, const std::string& t, std::vector<uint8_t>& img) {
+            return covers->find(a, t, img);
+          });
+          sr::logf("radio: covers for local songs without one are looked up online on %s (online_covers=1)",
+                   cfg.coverSource.c_str());
+        }
+      }
       if (ownChannels) {
         sw->setRememberPath(lastChannel);
         sw->start(lib->startFolder(lastChannel));

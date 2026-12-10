@@ -89,6 +89,20 @@ After the tests and builds pass, the release gets `spotify-radio.elf`, `slx.elf`
 
 Soloist's one-time setup (API key, pairing) is done once with the same loader. Stop any part by creating its `quit` file (`/data/soloist/quit`, `/data/spotify-radio/quit`, `/data/sr/quit` for the watchdog). Logs: `/data/sr/launch.log`, `/data/soloist/slx.log`, `/data/spotify-radio/spotify-radio.log`.
 
+## Network access
+
+If the console's internet access is blocked except for what it needs (recommended, so it can't reach Sony's update servers), allow:
+
+| For | Hosts | Port |
+|---|---|---|
+| Spotify (Soloist: login, audio, album art) | `spotify.com`, `spotifycdn.com`, `spotifycdn.net`, `scdn.co`, `audio-ak-spotify-com.akamaized.net`, `audio4-ak-spotify-com.akamaized.net`, `heads4-ak-spotify-com.akamaized.net` | any (not narrowed down yet) |
+| Covers for local songs without one (`online_covers=1`, off by default), `cover_source=deezer` (default) | `api.deezer.com`, `cdn-images.dzcdn.net` | 443 |
+| ... or `cover_source=musicbrainz` | `musicbrainz.org`, `coverartarchive.org`, `archive.org` | 443 (the Cover Art Archive also redirects through 80) |
+
+With `online_covers=1`, the artist and title of each local song without a cover of its own (or in its folder) are sent to the chosen service's search once: Deezer ranks by popularity (for a classic that can be a greatest-hits album), MusicBrainz + the Cover Art Archive are ranked towards the original release. HTTPS, checked against `ca_bundle=` (default: Soloist's `/data/soloist/ca-bundle.pem`). Results are cached in `/data/spotify-radio/cover-cache`, misses included.
+
+Domain-based firewall rules (UniFi and similar) only see names the gateway itself resolves: if the console uses its own DNS server, let that server forward to the gateway.
+
 ## Cost in game
 
 Measured during play (percent of one of the PS5's 16 hardware threads): Soloist ≈ 8%, radio payload ≈ 7%, VI-Patch ≈ 5.5%. Together that's under 1% of the console. About 110 MB of memory.

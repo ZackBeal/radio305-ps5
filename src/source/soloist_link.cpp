@@ -15,6 +15,7 @@
 #include <random>
 
 #include "../art/cover_art.hpp"
+#include "../net/http.hpp"
 #include "../platform/platform.hpp"
 #include "../third_party/nlohmann/json.hpp"
 
@@ -23,163 +24,12 @@ namespace sr {
 namespace {
 
 using json = nlohmann::json;
-
-uint32_t rnd32() {
-  static std::mt19937 g{std::random_device{}()};
-  return g();
-}
-
-int tcpConnect(uint32_t ipv4 /* network order */, uint16_t port, int timeoutMs) {
-  const int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return -1;
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_port = htons(port);
-  a.sin_addr.s_addr = ipv4;
-  timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-  // SO_SNDTIMEO does not bound connect() on the PS5 (an unanswered SYN waits ~75 s),
-  // so connect non-blocking and wait with poll.
-  const int fl = fcntl(fd, F_GETFL, 0);
-  fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-  if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a)) {
-    int err = errno;
-    if (err == EINPROGRESS) {
-      pollfd pf{fd, POLLOUT, 0};
-      const int pr = poll(&pf, 1, timeoutMs);
-      socklen_t el = sizeof err;
-      if (pr <= 0) err = ETIMEDOUT;
-      else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el)) err = errno;
-    }
-    if (err) {
-      close(fd);
-      errno = err;
-      return -1;
-    }
-  }
-  fcntl(fd, F_SETFL, fl);
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-  return fd;
-}
-
-bool sendAll(int fd, const void* p, size_t n) {
-  const auto* c = static_cast<const uint8_t*>(p);
-  while (n) {
-    const ssize_t w = send(fd, c, n, MSG_NOSIGNAL);
-    if (w <= 0) return false;
-    c += w;
-    n -= size_t(w);
-  }
-  return true;
-}
-
-// A-record lookup against `server` (IPv4 string). Returns every address (empty on failure).
-std::vector<uint32_t> dnsAll(const std::string& server, const std::string& name) {
-  in_addr lit{};
-  if (inet_pton(AF_INET, name.c_str(), &lit) == 1) return {lit.s_addr};
-  uint8_t q[512];
-  size_t n = 12;
-  const uint16_t id = uint16_t(rnd32());
-  std::memset(q, 0, 12);
-  q[0] = id >> 8, q[1] = id & 0xff, q[2] = 1, q[5] = 1;
-  size_t p = 0;
-  while (p < name.size()) {
-    const size_t dot = name.find('.', p);
-    const size_t l = (dot == std::string::npos ? name.size() : dot) - p;
-    if (!l || l > 63 || n + l + 6 > sizeof q) return {};
-    q[n++] = uint8_t(l);
-    std::memcpy(q + n, name.data() + p, l);
-    n += l;
-    p += l + 1;
-  }
-  q[n++] = 0, q[n++] = 0, q[n++] = 1, q[n++] = 0, q[n++] = 1;
-  const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) return {};
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_port = htons(53);
-  inet_pton(AF_INET, server.c_str(), &a.sin_addr);
-  std::vector<uint32_t> out;
-  for (int attempt = 0; attempt < 3 && out.empty(); ++attempt) {
-    sendto(fd, q, n, 0, reinterpret_cast<sockaddr*>(&a), sizeof a);
-    pollfd pf{fd, POLLIN, 0};
-    if (poll(&pf, 1, 2000) <= 0) continue;
-    uint8_t r[1500];
-    const ssize_t rl = recv(fd, r, sizeof r, 0);
-    if (rl < 12 || r[0] != q[0] || r[1] != q[1] || (r[3] & 0xf)) continue;
-    const int an = r[6] << 8 | r[7];
-    size_t o = n;
-    for (int i = 0; i < an && o + 12 <= size_t(rl); ++i) {
-      while (o < size_t(rl) && r[o] && !(r[o] & 0xc0)) o += r[o] + 1u;
-      o += o < size_t(rl) && (r[o] & 0xc0) ? 2 : 1;
-      if (o + 10 > size_t(rl)) break;
-      const int type = r[o] << 8 | r[o + 1], len = r[o + 8] << 8 | r[o + 9];
-      o += 10;
-      if (type == 1 && len == 4 && o + 4 <= size_t(rl)) {
-        uint32_t ip;
-        std::memcpy(&ip, r + o, 4);
-        out.push_back(ip);
-      }
-      o += size_t(len);
-    }
-  }
-  close(fd);
-  return out;
-}
-uint32_t dnsA(const std::string& server, const std::string& name) {
-  const auto v = dnsAll(server, name);
-  return v.empty() ? 0 : v[0];
-}
-
-// Plain HTTP GET; returns the body (empty on failure). Follows nothing.
-std::vector<uint8_t> httpGet(const std::string& dns, const std::string& url) {
-  std::string u = url;
-  if (u.rfind("https://", 0) == 0) u = "http://" + u.substr(8);
-  if (u.rfind("http://", 0) != 0) return {};
-  const size_t hs = 7, slash = u.find('/', hs);
-  const std::string host = u.substr(hs, slash == std::string::npos ? std::string::npos : slash - hs);
-  const std::string path = slash == std::string::npos ? "/" : u.substr(slash);
-  // Try every address the name resolves to (an edge that ignores port 80 shouldn't
-  // cost the cover), with a short connect timeout, two rounds at most.
-  std::vector<uint8_t> resp;
-  std::string why;
-  for (int round = 0; round < 2 && resp.empty(); ++round) {
-    const auto ips = dnsAll(dns, host);
-    if (ips.empty()) {
-      why = "cannot resolve " + host;
-      continue;
-    }
-    for (size_t i = 0; i < ips.size() && i < 4 && resp.empty(); ++i) {
-      char ipt[INET_ADDRSTRLEN] = {};
-      inet_ntop(AF_INET, &ips[i], ipt, sizeof ipt);
-      const int fd = tcpConnect(ips[i], 80, 4000);
-      if (fd < 0) {
-        why = std::string("connect ") + ipt + " errno " + std::to_string(errno);
-        continue;
-      }
-      const std::string req = "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\nUser-Agent: spotify-radio\r\nConnection: close\r\n\r\n";
-      std::vector<uint8_t> got;
-      if (sendAll(fd, req.data(), req.size())) {
-        uint8_t buf[16384];
-        ssize_t r;
-        while ((r = recv(fd, buf, sizeof buf, 0)) > 0 && got.size() < (8u << 20)) got.insert(got.end(), buf, buf + r);
-      }
-      close(fd);
-      if (got.size() >= 12 && !std::memcmp(got.data() + 9, "200", 3)) resp.swap(got);
-      else why = std::string(ipt) + (got.size() >= 12 ? " answered " + std::string(got.begin() + 9, got.begin() + 12) : " sent no reply");
-    }
-  }
-  if (resp.empty()) {
-    logf("soloist: %s", why.c_str());
-    return {};
-  }
-  static const uint8_t sep[] = {'\r', '\n', '\r', '\n'};
-  auto it = std::search(resp.begin(), resp.end(), sep, sep + 4);
-  if (it == resp.end()) return {};
-  return std::vector<uint8_t>(it + 4, resp.end());
-}
+using net::dnsA;
+using net::dnsAll;
+using net::rnd32;
+using net::sendAll;
+using net::tcpConnect;
+std::vector<uint8_t> httpGet(const std::string& dns, const std::string& url) { return net::httpGet(dns, url); }
 
 // ---- minimal WebSocket client (RFC 6455): text frames, ping/pong, close ----
 bool wsSend(int fd, uint8_t op, const std::string& payload) {

@@ -11,6 +11,11 @@
  * game sum it: a level spike of up to +6 dB. So the player that has been playing ours keeps it
  * (the owner); any other player of the station gets silence (neither a second copy nor the
  * station's own music). If the owner isn't called for 3 ticks, the next player takes over.
+ *
+ * Copy jobs: the payload stages 64 KB (the station's wheel icon) in our block and asks for it to
+ * be copied into the game's texture here, in the game, where it takes microseconds instead of the
+ * ~40 ms a kernel write of 64 KB takes (which the wheel showed as tiles appearing). The texture is
+ * checked right before the copy: the slot still holds it, it's in use, its pixels are still there.
  * Freestanding: no imports; everything it needs is in the state the probe writes. */
 typedef unsigned long long u64;
 typedef unsigned int u32;
@@ -33,6 +38,16 @@ struct St {
   u32 ownerTick;     /* +0x50 the last tick the owner was called in */
   u32 silenced;      /* +0x54 calls of other players of the station, given silence */
   u32 switches;      /* +0x58 owner changes */
+  u32 jobSeq;        /* +0x5C payload: +1 = copy the job below (written after the job's fields) */
+  u64 jobSrc;        /* +0x60 our staging buffer */
+  u64 jobDst;        /* +0x68 the texture's pixels */
+  u64 jobSlot;       /* +0x70 the streaming slot that must still hold jobTex, in use */
+  u64 jobTex;        /* +0x78 the texture (its +0x18 must still be jobDst) */
+  u32 jobLen;        /* +0x80 bytes, a multiple of 8, at most 64 KB */
+  u32 jobDone;       /* +0x84 here: = jobSeq once handled */
+  u32 jobOk;         /* +0x88 copies done */
+  u32 jobRefused;    /* +0x8C jobs refused (the texture changed) */
+  u32 jobBusy;       /* +0x90 one thread at a time */
 };
 #define RING 16384u /* frames, power of two */
 
@@ -42,10 +57,34 @@ extern short ring[2 * RING] __attribute__((visibility("hidden"))); /* s16 stereo
 
 typedef u64 (*fn6)(u64, u64, u64, u64, u64, u64);
 
+static void copyJob(void) {
+  const u64 slot = st.jobSlot, tex = st.jobTex, dst = st.jobDst;
+  const u32 len = st.jobLen;
+  if (slot && tex && dst && st.jobSrc && len && len <= 0x10000 && !(len & 7) && *(volatile const u64*)slot == tex &&
+      *(volatile const unsigned char*)(slot + 0xC) && *(volatile const unsigned char*)(slot + 0xE) &&
+      *(volatile const u64*)(tex + 0x18) == dst) {
+    const volatile u64* s = (const volatile u64*)st.jobSrc;
+    volatile u64* d = (volatile u64*)dst;
+    for (u32 i = 0; i < len / 8; ++i) d[i] = s[i];
+    st.jobOk++;
+  } else {
+    st.jobRefused++;
+  }
+}
+
 __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
   const u64 r = ((fn6)st.old)(a, b, c, d, e, f);
   st.calls++;
   if (!st.enabled) return r;
+  {
+    const u32 seq = __atomic_load_n(&st.jobSeq, __ATOMIC_ACQUIRE);
+    u32 z = 0;
+    if (seq != __atomic_load_n(&st.jobDone, __ATOMIC_ACQUIRE) &&
+        __atomic_compare_exchange_n(&st.jobBusy, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      if (seq != st.jobDone) copyJob(), __atomic_store_n(&st.jobDone, seq, __ATOMIC_RELEASE);
+      __atomic_store_n(&st.jobBusy, 0, __ATOMIC_RELEASE);
+    }
+  }
   const unsigned char* self = (const unsigned char*)a;
   if (*(const u16*)(self + 0x34) != st.target) return r;
   st.hits++;

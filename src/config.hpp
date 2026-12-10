@@ -18,6 +18,14 @@
 //                             (Thrillbilly Mud Club Radio, default), vault (The Vault Radio,
 //                             unproven) or a station name hash in hex
 //   wheel_hint=1              sink=native vipatch=0: the L2/R2 button hint under the song
+//   wheel_icon=1              sink=native vipatch=0: album art (or a music folder's picture) on the
+//                             station's wheel icon; 0 = the station's own icon
+//   online_covers=0           1 = a local song with no cover of its own (and none in its folder)
+//                             gets one looked up by artist + title (sends both there; HTTPS;
+//                             needs dns=); cached in /data/spotify-radio/cover-cache
+//   cover_source=deezer       deezer (popularity: the most played version) or musicbrainz (open
+//                             data + Cover Art Archive: towards the original album)
+//   ca_bundle=/data/soloist/ca-bundle.pem   CA certificates (PEM) for HTTPS
 //   live_label=1              sink=native vipatch=0: the open wheel shows a new song / channel at
 //                             once (one queued "select" event); watch = log only, 0 = off
 //   wav=/data/spotify-radio/test.wav
@@ -66,6 +74,10 @@ struct Config {
   int nativeStation = -1;  // sink=native: station sound id to play on (-1 = the hidden station, -2 = tuned)
   bool vipatch = true;     // sink=native: VI-Patch unlocks/labels the station (stage 1); 0 = we do
   bool wheelHint = true;
+  bool wheelIcon = true;                // wheel_icon=0: the station keeps its own icon
+  bool onlineCovers = false;            // online_covers=1: look up covers for local songs without one
+  std::string caBundle = "/data/soloist/ca-bundle.pem";  // ca_bundle=: CAs for HTTPS (Soloist's)
+  std::string coverSource = "deezer";   // cover_source=deezer|musicbrainz
   int liveLabel = 2;                    // live_label=1 (2 = default on) | watch (1: log only) | 0                // wheel_hint=0: no trigger glyph line under the song
   uint32_t radioStation = 0xFD094486u;  // sink=native: the hidden station taken over (Thrillbilly)
   std::string radioDir = "/data/vi-patch/radio";

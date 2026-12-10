@@ -35,6 +35,10 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "native_station") nativeStation = v.empty() ? -1 : v == "tuned" ? -2 : std::atoi(v.c_str());
   else if (key == "vipatch") vipatch = v != "0";
   else if (key == "wheel_hint") wheelHint = v != "0";
+  else if (key == "wheel_icon") wheelIcon = v != "0";
+  else if (key == "online_covers") onlineCovers = v == "1";
+  else if (key == "ca_bundle") caBundle = v;
+  else if (key == "cover_source") coverSource = v == "musicbrainz" ? v : "deezer";
   else if (key == "live_label") liveLabel = v == "0" ? 0 : v == "watch" ? 1 : 2;
   else if (key == "radio_station") {
     if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
