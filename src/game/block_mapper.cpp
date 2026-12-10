@@ -40,8 +40,21 @@ uint64_t BlockMapper::map(const BlockSpec& s) {
     return b;
   }
   if (free.empty()) return fail("every block address is taken by something else", false);
+  BlockSpec t = s;
+  if (!s.gaps.empty()) {  // the bootstrap window: the first free candidate, picked before any write
+    t.gap = 0;
+    for (uint64_t g : s.gaps) {
+      uint8_t cur[sizeof kBoot] = {}, zero[sizeof kBoot] = {};
+      if (mem_.read(g, cur, sizeof cur) && !std::memcmp(cur, zero, sizeof cur)) {
+        t.gap = g;
+        break;
+      }
+      logf("native: bootstrap window %#llx is in use: trying the next", (unsigned long long)g);
+    }
+    if (!t.gap) return fail("no free bootstrap window", false);
+  }
   for (uint64_t b : free) {
-    const uint64_t got = mapAt(s, b);
+    const uint64_t got = mapAt(t, b);
     if (got || !refused_) return got;
     logf("native: the game's mmap refused %#llx: trying the next address", (unsigned long long)b);
   }

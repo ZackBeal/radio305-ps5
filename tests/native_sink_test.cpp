@@ -67,7 +67,8 @@ class FakeGame final : public GameMemory {
     for (size_t i = 0; i < n; ++i) mem_[va + i] = s[i];
     ++writes;
     uint64_t v = 0;
-    if (va == B + VT && n == 8 && (std::memcpy(&v, src, 8), v == GAP)) {
+    if (va == B + VT && n == 8 && (std::memcpy(&v, src, 8), isGap(v))) {
+      bootGap = v;
       ++bootRuns;
       if (audioRuns) runBootstrap();  // the game's audio thread calls slot 0
     }
@@ -75,16 +76,17 @@ class FakeGame final : public GameMemory {
   }
   // What boot.s does on its first call: mmap(blk, size, RW, FIXED|EXCL) then flag = 2.
   void runBootstrap() {
-    const uint64_t fn = get<uint64_t>(GAP + kBootMmap), blk = get<uint64_t>(GAP + kBootBlk);
-    if (get<uint32_t>(GAP + kBootFlag) != 0 || fn != MMAP) return;
+    const uint64_t G = bootGap;
+    const uint64_t fn = get<uint64_t>(G + kBootMmap), blk = get<uint64_t>(G + kBootBlk);
+    if (get<uint32_t>(G + kBootFlag) != 0 || fn != MMAP) return;
     if (k_.prot.count(blk) || refuseMap.count(blk)) {  // MAP_EXCL: something is there already
-      put<uint64_t>(GAP + kBootResult, ~0ull);
-      put<uint32_t>(GAP + kBootErr, 12);
+      put<uint64_t>(G + kBootResult, ~0ull);
+      put<uint32_t>(G + kBootErr, 12);
     } else {
       k_.prot[blk] = 3;
-      put<uint64_t>(GAP + kBootResult, blk);
+      put<uint64_t>(G + kBootResult, blk);
     }
-    put<uint32_t>(GAP + kBootFlag, 2);
+    put<uint32_t>(G + kBootFlag, 2);
   }
   template <class T>
   void put(uint64_t va, T v) { for (size_t i = 0; i < sizeof v; ++i) mem_[va + i] = reinterpret_cast<uint8_t*>(&v)[i]; }
@@ -94,13 +96,19 @@ class FakeGame final : public GameMemory {
   int pid_ = 100;
   int writes = 0, bootRuns = 0;
   bool audioRuns = true;
-  std::set<uint64_t> refuseMap;  // taken between our look and the game's mmap (a race)
+  std::set<uint64_t> refuseMap;
+  uint64_t bootGap = 0;  // the window the slot was pointed at
+  static bool isGap(uint64_t v) {
+    for (int i = 0; i < NativeSink::kGapChoices; ++i)
+      if (v == B + NativeSink::gapFor(BSS_END, i)) return true;
+    return false;
+  }  // taken between our look and the game's mmap (a race)
   std::map<uint64_t, uint8_t> mem_;
 };
 
 static void setupGame(FakeGame& g, FakeKernel& k) {
   k.prot.clear();
-  k.prot[GAP] = 3;  // the bss's last page
+  for (int i = 0; i < NativeSink::kGapChoices; ++i) k.prot[B + NativeSink::gapFor(BSS_END, i)] = 3;  // the bss's last page
   g.put<uint64_t>(B + VT, B + GEN);
   g.put<uint64_t>(B + GOT_MPROT, MPROT);
   g.put<uint64_t>(B + GOT_ERR, ERR);
@@ -141,6 +149,8 @@ static void fakeTime(NativeSink& s) {
 int main() {
   // the placement rule reproduces the live-tested addresses
   CHECK(NativeSink::gapFor(BSS_END) == 0xE7C5D00);
+  CHECK(NativeSink::gapFor(BSS_END, 0) == 0xE7C5D00 && NativeSink::gapFor(BSS_END, 1) == 0xE7C5B00 &&
+        NativeSink::gapFor(BSS_END, 2) == 0xE7C5F00 && NativeSink::gapFor(BSS_END, 3) == 0xE7C5800);
   CHECK(NativeSink::blockFor(BSS_END) == 0xE880000);
   CHECK(NativeSink::blockFor(BSS_END, 1) == 0xE8C0000 && NativeSink::blockFor(BSS_END, 3) == 0xE940000);
 
@@ -418,19 +428,35 @@ int main() {
     CHECK(g5.bootRuns == 0);
     CHECK(g5.get<uint64_t>(B + VT) == B + GEN);
   }
-  {  // the gap isn't free (another mod uses it)
+  {  // the first bootstrap window isn't free (another mod uses it): the next one, the first untouched
     FakeKernel k6;
     FakeGame g6(k6);
     setupGame(g6, k6);
     g6.put<uint32_t>(GAP + 0x40, 0xDEADBEEF);
+    const uint64_t GAP1 = B + NativeSink::gapFor(BSS_END, 1);
     NativeSink s6(g6, k6, sigs());
     fakeTime(s6);
     PcmPipeline p6(48000, {48000, 2});
     CHECK(s6.prepare(p6));
     s6.step(600);
-    CHECK(!s6.installed());
-    CHECK(g6.bootRuns == 0);
-    CHECK(g6.get<uint32_t>(GAP + 0x40) == 0xDEADBEEF);
+    CHECK(s6.installed() && g6.bootRuns == 1 && g6.bootGap == GAP1 && g6.get<uint64_t>(B + VT) == BLK);
+    CHECK(g6.get<uint32_t>(GAP + 0x40) == 0xDEADBEEF && k6.prot[GAP] == 3);
+    CHECK(g6.get<uint64_t>(GAP1) == 0 && k6.prot[GAP1] == 3);  // its bootstrap cleaned up
+    s6.uninstall();
+  }
+  {  // every bootstrap window in use: refused before anything is written
+    FakeKernel k10;
+    FakeGame g10(k10);
+    setupGame(g10, k10);
+    for (int i = 0; i < NativeSink::kGapChoices; ++i) g10.put<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 8, 0x1234u + i);
+    const int w = g10.writes;
+    NativeSink s10(g10, k10, sigs());
+    fakeTime(s10);
+    PcmPipeline p10(48000, {48000, 2});
+    CHECK(s10.prepare(p10));
+    s10.step(650);
+    CHECK(!s10.installed() && g10.bootRuns == 0 && g10.writes == w && g10.get<uint64_t>(B + VT) == B + GEN);
+    for (int i = 0; i < NativeSink::kGapChoices; ++i) CHECK(g10.get<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 8) == 0x1234u + i);
   }
   {  // no audio calls (game paused): slot restored, gap cleaned, retried later
     FakeKernel k7;

@@ -113,7 +113,7 @@ Every key, its default and range: [docs/CONFIGURATION.md](docs/CONFIGURATION.md)
 
 ## Troubleshooting
 
-Logs (read them over FTP): `/data/spotify-radio/spotify-radio.log` (the radio; one older copy as `.log.1`), `/data/soloist/slx.log` (Soloist), `/data/sr/launch.log` (the watchdog).
+Logs (read them over FTP): `/data/spotify-radio/spotify-radio.log` (the radio; the previous run, or the older part of a long one, as `.log.1`), `/data/soloist/slx.log` (Soloist), `/data/sr/launch.log` (the watchdog).
 
 | Symptom | Look for / try |
 |---|---|

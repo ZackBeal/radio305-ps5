@@ -104,7 +104,10 @@ bool NativeSink::resolve() {
   }
   // The bootstrap must fit in the bss's last page, after its end.
   const uint64_t gap = gapFor(a_.bssEnd), pageEnd = (a_.bssEnd + 0x3FFF) & ~0x3FFFull;
-  if (gap + 0x100 > pageEnd) {
+  gaps_.clear();
+  for (int i = 0; i < kGapChoices; ++i)
+    if (gapFor(a_.bssEnd, i) + 0x100 <= pageEnd) gaps_.push_back(kModuleBase + gapFor(a_.bssEnd, i));
+  if (gap + 0x100 > pageEnd || gaps_.empty()) {
     logf("native: no room for the bootstrap after the bss end %#llx", (unsigned long long)a_.bssEnd);
     return false;
   }
@@ -176,6 +179,7 @@ bool NativeSink::install(double now) {
   BlockSpec spec;
   spec.slot = slotVa;
   spec.gap = kModuleBase + gapFor(a_.bssEnd);
+  spec.gaps = gaps_;
   spec.blocks = blocks;
   spec.ours = [this](uint64_t b) { return isOurBlock(b); };
   spec.size = kBlockSize;

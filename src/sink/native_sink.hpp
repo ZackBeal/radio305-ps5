@@ -114,6 +114,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // 256 KB slot after the image (0xE880000; VI-Patch's block takes the first), or, if something
   // else holds that one, one of the next kBlockChoices - 1 slots.
   static uint64_t gapFor(uint64_t bssEnd) { return ((bssEnd + 0xFF) & ~0xFFull) + 0x800; }
+  // ...and fallbacks in the same page if another mod uses that one (statically unreferenced, not
+  // in the patch set, all zero live 2026-12-10; docs/gta6-radio-re.md task C).
+  static constexpr int kGapChoices = 4;
+  static uint64_t gapFor(uint64_t bssEnd, int i) {
+    static constexpr uint64_t kOff[kGapChoices] = {0x800, 0x600, 0xA00, 0x300};
+    return ((bssEnd + 0xFF) & ~0xFFull) + kOff[i];
+  }
   static uint64_t blockFor(uint64_t bssEnd) { return ((((bssEnd + 0x3FFF) & ~0x3FFFull) + 0x3FFFF) & ~0x3FFFFull) + 0x80000; }
   static constexpr int kBlockChoices = 4;
   static uint64_t blockFor(uint64_t bssEnd, int i) { return blockFor(bssEnd) + uint64_t(i) * kBlockSize; }
@@ -147,6 +154,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   SigValues sigs_;
   Addrs a_;
   bool resolved_ = false;
+  std::vector<uint64_t> gaps_;  // bootstrap window candidates (absolute), from resolve()
   uint32_t hash_ = kStationHash;
   bool takeover_ = false;
   bool songLineOn_ = false;

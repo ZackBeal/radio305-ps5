@@ -27,13 +27,15 @@ namespace sr {
 
 void logf(const char* fmt, ...) {
   // stderr (klog under elfldr, if it redirects) and <kDataDir>/spotify-radio.log, which can be
-  // fetched over FTP. Truncated on each start; past kMaxLog it moves to spotify-radio.log.1 (one
-  // old copy kept), so a session of days can't fill the disk.
+  // fetched over FTP. At each start the previous run's log moves to spotify-radio.log.1 (so a
+  // restart never destroys the evidence of what happened before it); past kMaxLog the current one
+  // moves there too (one old copy kept), so a session of days can't fill the disk.
   static constexpr long kMaxLog = 4L << 20;
   static std::mutex mu;
   static const std::string path = std::string(kDataDir) + "/spotify-radio.log";
   static FILE* file = [] {
     ensureDir(kDataDir);
+    std::rename(path.c_str(), (path + ".1").c_str());  // (no previous log: nothing happens)
     return std::fopen(path.c_str(), "w");
   }();
   static long size = 0;
