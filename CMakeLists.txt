@@ -38,6 +38,7 @@ add_executable(spotify-radio
   src/art/online_cover.cpp
   src/audio/pcm_pipeline.cpp
   src/sink/sinks.cpp
+  src/sink/song_notifier.cpp
   src/platform/platform.cpp
   src/game/ps5_game_memory.cpp
   src/sink/native_sink.cpp
@@ -119,6 +120,11 @@ add_executable(song_line_test tests/song_line_test.cpp src/game/song_line.cpp sr
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/platform/platform.cpp)
 target_include_directories(song_line_test PRIVATE src)
 add_test(NAME song_line COMMAND song_line_test)
+
+add_executable(song_notifier_test tests/song_notifier_test.cpp src/sink/song_notifier.cpp)
+target_include_directories(song_notifier_test PRIVATE src)
+target_link_libraries(song_notifier_test PRIVATE Threads::Threads)
+add_test(NAME song_notifier COMMAND song_notifier_test)
 
 add_executable(wheel_refresh_test tests/wheel_refresh_test.cpp src/game/wheel_refresh.cpp src/platform/platform.cpp)
 target_include_directories(wheel_refresh_test PRIVATE src)

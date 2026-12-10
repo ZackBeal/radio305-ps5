@@ -119,6 +119,7 @@ Logs (read them over FTP): `/data/spotify-radio/spotify-radio.log` (the radio; t
 |---|---|
 | The station isn't on the wheel | `native: not installed yet: …` says what it waits for (usually the game's radio, which loads with the first drive). `signature value '…' missing`: `gta6-sigs.txt` is for another game version. `station takeover: …` stood aside: another mod already manages that station. |
 | Station there, no sound | `slx.log`: is Soloist paired and playing (`now playing` in the radio log)? Is the phone connected to the console's Connect device? `native: off air` just means the station isn't tuned right now. |
+| The phone hangs on "connecting" to the console, or the console stopped being the active device | Force-stop the Spotify app on the phone and pick the console again. (Seen live: the app's own connection state got stuck; restarting Soloist alone didn't help.) |
 | The phone doesn't see the console | Soloist runs (`slx.log`), and the phone is on the same network. |
 | No album art | Is `dns=` set? `http:` / `soloist: cover …` lines name the failing host: allow it ([network access](docs/CONFIGURATION.md#network-access)). |
 | L2/R2 do nothing | The wheel must be open on our station (`radio wheel open on our station` in the log). |
@@ -138,7 +139,7 @@ Full instructions (SDK setup, `sr-launch.elf`, game signatures, reproducible bui
 
 ## Testing
 
-18 host test suites run with `ctest` (audio pipeline, the in-game mixer executed on the host, station takeover, the song-line emulation, wheel text, icon, covers, HTTP, music folders, the fake libpulse, …). Two of them, the fake-libpulse tests, need the PulseAudio headers and are skipped without them. There are no automated tests against a real console or the game; those are done by hand.
+20 host test suites run with `ctest` (audio pipeline, the in-game mixer executed on the host, station takeover, the song-line emulation, wheel text, icon, covers, HTTP, music folders, the fake libpulse, …). Two of them, the fake-libpulse tests, need the PulseAudio headers and are skipped without them. There are no automated tests against a real console or the game; those are done by hand.
 
 ## Project layout
 

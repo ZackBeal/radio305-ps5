@@ -27,6 +27,7 @@
 #include "game/game_memory.hpp"
 #include "platform/platform.hpp"
 #include "sink/sinks.hpp"
+#include "sink/song_notifier.hpp"
 #include "game/game_kernel.hpp"
 #include "game/sig_values.hpp"
 #include "sink/native_sink.hpp"
@@ -195,6 +196,11 @@ int main(int argc, char** argv) {
   std::vector<sr::MetadataSink*> meta;
   if (native) meta.push_back(native);
   else meta.push_back(&toast);
+  std::unique_ptr<sr::SongNotifier> songNotifier;  // song_notify=1: a PS5 notification per new song
+  if (native && cfg.songNotify) {
+    songNotifier = std::make_unique<sr::SongNotifier>([](const std::string& t) { sr::notify(t); });
+    meta.push_back(songNotifier.get());
+  }
 
   if (!cfg.cover.empty()) {
     std::string bytes, err;

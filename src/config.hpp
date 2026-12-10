@@ -34,6 +34,8 @@
 //   wheel_icon=1              album art (or the input's picture) on the station's wheel icon
 //   live_label=1              the open wheel shows a new song at once; watch = log only; 0 = off
 //   song_line=0               1 = use the game's song line when the station has a title text
+//                             (experimental: v1 shows only the first song; leave it at 0)
+//   song_notify=0             1 = a PS5 notification for each new song (once it has played 2 s)
 //
 // Album art and network
 //   dns=192.0.2.1             DNS server for cover downloads (your router; the payload has no
@@ -68,6 +70,7 @@ struct Config {
   std::string coverSource = "deezer";   // cover_source=deezer|musicbrainz
   int liveLabel = 2;                    // live_label=1 (2 = on, the default) | watch (1: log only) | 0
   bool songLine = false;                // song_line=0|1; fall back to the name text during gaps
+  bool songNotify = false;              // song_notify=0|1: PS5 notification per new song
   uint32_t radioStation = 0xFD094486u;  // the hidden station taken over (Thrillbilly)
   std::string radioDir = "/data/vi-patch/radio";
   std::string spotifyFolder = "Spotify";

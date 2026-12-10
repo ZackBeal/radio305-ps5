@@ -13,7 +13,7 @@ cmake --build build-host -j
 (cd build-host && ctest --output-on-failure)
 ```
 
-- **18 test suites.** The two `fakepulse_*` suites are skipped (CMake prints "PulseAudio headers not found") when the headers are missing; the other 16 always run.
+- **20 test suites.** The two `fakepulse_*` suites are skipped (CMake prints "PulseAudio headers not found") when the headers are missing; the other 18 always run.
 - `-DSR_WITH_TLS=OFF` builds without mbedTLS (no HTTPS, so no album art over the network) and skips the fetch step.
 - The host build also produces the `sigscan` tool (`build-host/sigscan`).
 - `build*/` and `dist/` are git-ignored. Keep build trees out of `/tmp` if it is small on your machine; `-B` can point anywhere.

@@ -96,6 +96,16 @@ int main() {
   fill(4, 0.25f);
   hook(other.b, 0, 0, 0, 0, 0);
   CHECK(pool[4 * 256 + 9] == 0.25f && st->hits == 2);
+  // 3b. target 0xFFFF ("no sound id yet"): never matches, even a player whose id is 0xFFFF
+  {
+    Player none(0xFFFF, 6, 7);
+    st->target = 0xFFFF;
+    fill(6, 0.25f);
+    const uint32_t hits = st->hits;
+    hook(none.b, 0, 0, 0, 0, 0);
+    CHECK(pool[6 * 256 + 9] == 0.25f && st->hits == hits);
+    st->target = 52;
+  }
   // 4. next tick, both again: only the owner gets the next block
   setTick(++tick);
   fill(2, 0.5f);
@@ -135,7 +145,7 @@ int main() {
   hook(b.b, 0, 0, 0, 0, 0);
   CHECK(pool[2 * 256 + 7] == 0.5f);
   // the original ran on every call
-  CHECK(g_origCalls == int(st->calls) && st->calls == 12);
+  CHECK(g_origCalls == int(st->calls) && st->calls == 13);
 
   // 8. copy jobs (the wheel icon): done in the next call, only while the texture is still the one
   st->enabled = 1;

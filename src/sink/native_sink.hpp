@@ -154,6 +154,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   SigValues sigs_;
   Addrs a_;
   bool resolved_ = false;
+  int target_ = -1;  // the sound id our mixer serves (MixerState.target)
   std::vector<uint64_t> gaps_;  // bootstrap window candidates (absolute), from resolve()
   uint32_t hash_ = kStationHash;
   bool takeover_ = false;

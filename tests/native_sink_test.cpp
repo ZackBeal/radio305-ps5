@@ -366,6 +366,28 @@ int main() {
     s16.uninstall();
     CHECK(g14.get<uint64_t>(BLK + 0x1000) == 0x1234);
   }
+  // The station listed before it has a sound id (0xFFFF, early in a game start): no install until
+  // it has one; a later change of the id moves the mixer's target along.
+  {
+    FakeKernel k20;
+    FakeGame g20(k20);
+    setupGame(g20, k20);
+    const uint64_t st1 = 0x1000000000ull + 0x3000;
+    g20.put<uint16_t>(st1 + 8, 0xFFFF);
+    NativeSink s20(g20, k20, sigs());
+    fakeTime(s20);
+    PcmPipeline p20(48000, {48000, 2});
+    CHECK(s20.prepare(p20));
+    s20.step(1900);
+    CHECK(!s20.installed() && g20.bootRuns == 0 && g20.get<uint64_t>(B + VT) == B + GEN);
+    g20.put<uint16_t>(st1 + 8, 52);
+    s20.step(1931);
+    CHECK(s20.installed() && g20.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);
+    g20.put<uint16_t>(st1 + 8, 61);
+    s20.step(1933);
+    CHECK(g20.get<uint32_t>(BLK + 0x1000 + 0x20) == 61);
+    s20.uninstall();
+  }
   // A block from before the tag (our mixer state, no tag): still ours, reused and tagged.
   {
     FakeKernel k17;

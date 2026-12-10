@@ -152,6 +152,9 @@ bool NativeSink::install(double now) {
   };
   const int target = targetSoundId();
   if (target < 0) return why("radio not loaded (our station isn't in the list yet)");
+  // 0xFFFF = no sound id yet (the station is listed before it's set up, e.g. early in a game start:
+  // live 2026-12-10, our mixer then caught ~140 unrelated players a tick and silenced them).
+  if (target == 0xFFFF) return why("our station has no sound id yet (the radio is still loading)");
   const uint64_t slotVa = kModuleBase + a_.vt;
   std::vector<uint64_t> blocks;
   for (int i = 0; i < kBlockChoices; ++i) blocks.push_back(kModuleBase + blockFor(a_.bssEnd, i));
@@ -227,7 +230,7 @@ bool NativeSink::install(double now) {
       mem_.write(block + kOffState + offsetof(MixerState, gain), &g, 4);
       mem_.write(block + kOffState + offsetof(MixerState, wpos), &rpos, 4);  // empty ring
       mem_.write(block + kOffState + offsetof(MixerState, enabled), &on, 4);
-      block_ = block, old_ = chain, pid_ = mem_.pid();
+      block_ = block, old_ = chain, pid_ = mem_.pid(), target_ = target;
       w_ = rpos, lastRpos_ = rpos, lastRposT_ = now, offAir_ = false, gainDirty_ = false;
       lastCalls_ = c1, lastTick_ = 0, behind_ = true, nextCheck_ = 0;
       seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
@@ -263,7 +266,7 @@ bool NativeSink::install(double now) {
     nextTry_ = now + 10;
     return false;
   }
-  block_ = block, old_ = old, pid_ = mem_.pid();
+  block_ = block, old_ = old, pid_ = mem_.pid(), target_ = target;
   w_ = 0, lastRpos_ = 0, lastRposT_ = now, offAir_ = false, gainDirty_ = false;
   lastCalls_ = 0, lastTick_ = 0, behind_ = false, nextCheck_ = 0;
   seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
@@ -495,6 +498,16 @@ void NativeSink::step(double now) {
       block_ = 0;
       mem_.attach();
       return;
+    }
+    // The station's sound id can change (set late, or the radio rebuilt): follow it; 0xFFFF (none)
+    // matches nothing in the mixer.
+    const int t = targetSoundId();
+    if (t >= 0 && t != target_) {
+      const uint32_t v = uint32_t(t);
+      if (mem_.write(block_ + kOffState + offsetof(MixerState, target), &v, 4)) {
+        logf("native: our station's sound id changed %d -> %d", target_, t);
+        target_ = t;
+      }
     }
     // Another hook in slot 0: if it still calls us (it took our mixer as its "original"),
     // putting ourselves in front of it would make the two call each other forever. Chain in

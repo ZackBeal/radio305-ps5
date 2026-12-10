@@ -92,7 +92,7 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 
     }
   }
   const unsigned char* self = (const unsigned char*)a;
-  if (*(const u16*)(self + 0x34) != st.target) return r;
+  if (st.target == 0xFFFF || *(const u16*)(self + 0x34) != st.target) return r;  /* 0xFFFF: no id */
   st.hits++;
   const u64 eng = *(const u64*)st.engine;
   const u64 mx = *(const u64*)st.mixer;

@@ -52,7 +52,8 @@ The authoritative list is [`src/config.hpp`](../src/config.hpp) / [`src/config.c
 | `wheel_hint` | `1` | Show the button line (`[L2] [R2] Skip   Both: Input`) under the song. `0` = off. |
 | `wheel_icon` | `1` | Album art (or the input's picture) on the station's wheel icon. `0`: the station keeps its own icon. |
 | `live_label` | `1` | The open wheel shows a new song at once. `watch`: log only, don't refresh. `0`: off. |
-| `song_line` | `0` | Experimental: `1` puts the song in the game's own song line when the station has a title text. In gaps it still appears in the station name. |
+| `song_line` | `0` | Experimental, **leave at 0**: `1` puts the song in the game's own song line, but the game only reads it once, so it keeps showing the first song (see `docs/design/song-line.md`; a v2 is being designed). |
+| `song_notify` | `0` | `1` = a PS5 notification ("♫ title — artist") for each new song, once it has played 2 s (quick skips and input switches announce only where you land). Status lines aren't announced. |
 
 ### Album art and network
 

@@ -27,6 +27,8 @@ wheel_icon=1
 live_label=1
 # Experimental: put the title and artist in the game's song line when available.
 song_line=0
+# 1 = a PS5 notification for each new song
+song_notify=0
 
 # ---- album art ----
 # your router (the payload has no resolver of its own); without it there is no album art
