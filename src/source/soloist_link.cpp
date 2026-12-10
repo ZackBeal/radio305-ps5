@@ -138,6 +138,14 @@ void SoloistLink::fetchCover(std::string url) {
   }).detach();
 }
 
+void SoloistLink::setLink(SourceLink l) {
+  if (l == link_) return;
+  link_ = l;
+  static const char* const kName[] = {"connecting", "offline", "signed out", "ready"};
+  logf("soloist: link %s", kName[int(l)]);
+  for (auto* m : meta_) m->onLink(l);
+}
+
 void SoloistLink::handle(const std::string& text) {
   json m = json::parse(text, nullptr, false);
   if (m.is_discarded() || !m.is_object()) return;
@@ -146,9 +154,13 @@ void SoloistLink::handle(const std::string& text) {
     std::lock_guard<std::mutex> lk(wsMx_);
     if (fd_ >= 0) wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}");
   }
-  if (type == "auth_state" && m.value("logged_in", false)) {
-    std::lock_guard<std::mutex> lk(wsMx_);
-    if (fd_ >= 0) wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}");
+  if (type == "auth_state") {
+    const bool in = m.value("logged_in", false);
+    setLink(in ? SourceLink::Ready : SourceLink::SignedOut);
+    if (in) {
+      std::lock_guard<std::mutex> lk(wsMx_);
+      if (fd_ >= 0) wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}");
+    }
   }
   if (type == "error") logf("soloist: error %s", m.value("message", "").c_str());
 
@@ -184,11 +196,11 @@ void SoloistLink::handle(const std::string& text) {
   if (st.contains("status") && st["status"].is_string()) {
     const std::string s = st["status"].get<std::string>();
     if ((s == "playing" || s == "paused" || s == "idle") && s != lastStatus_) {
+      logf("soloist: status %s", s.c_str());
       lastStatus_ = s;
       for (auto* sink : meta_) sink->onPlaybackState(s == "playing");
       if (s == "idle" && !lastKey_.empty()) {  // nothing loaded any more: no stale song on the wheel
-        lastKey_.clear();
-        logf("soloist: idle: song cleared");
+        lastKey_.clear(), lastCover_.clear();  // (the next song brings its cover again)
         for (auto* sink : meta_) sink->onNowPlaying(NowPlaying{});
       }
     }
@@ -197,6 +209,13 @@ void SoloistLink::handle(const std::string& text) {
 
 void SoloistLink::run() {
   int lastFail = 0;  // log each kind of failure once, until it changes
+  link_ = SourceLink::Ready;
+  setLink(SourceLink::Connecting);
+  auto downSince = std::chrono::steady_clock::now();
+  auto down = [&] {  // not connected: Connecting at first, Offline once it has lasted
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - downSince).count();
+    if (s >= kOfflineAfterS) setLink(SourceLink::Offline);
+  };
   while (running_) {
     in_addr ip{};
     inet_pton(AF_INET, host_.c_str(), &ip);
@@ -204,6 +223,7 @@ void SoloistLink::run() {
     if (fd < 0) {
       if (lastFail != 1) logf("soloist: cannot connect to %s:%u (errno %d); retrying", host_.c_str(), port_, errno);
       lastFail = 1;
+      down();
       std::this_thread::sleep_for(std::chrono::seconds(3));
       continue;
     }
@@ -239,6 +259,7 @@ void SoloistLink::run() {
       if (lastFail != 3) logf("soloist: WebSocket handshake failed (%s)", resp.substr(0, resp.find('\r')).c_str());
       lastFail = 3;
       close(fd);
+      down();
       std::this_thread::sleep_for(std::chrono::seconds(3));
       continue;
     }
@@ -249,6 +270,7 @@ void SoloistLink::run() {
     }
     logf("soloist: connected to %s:%u", host_.c_str(), port_);
     lastFail = 0;
+    setLink(SourceLink::Ready);  // (an auth_state saying otherwise follows)
     std::string msg;
     while (running_) {
       uint8_t h[2];
@@ -296,6 +318,9 @@ void SoloistLink::run() {
     }
     close(fd);
     logf("soloist: disconnected; retrying");
+    lastStatus_.clear();  // its status is asked for again on the next connection
+    if (running_) setLink(SourceLink::Connecting);
+    downSince = std::chrono::steady_clock::now();
     std::this_thread::sleep_for(std::chrono::seconds(2));
   }
 }

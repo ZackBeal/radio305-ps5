@@ -20,6 +20,7 @@ The station is **Thrillbilly Mud Club Radio**, a station the game hides; the pay
 
 - Taps fire on release, about 40 ms after you let go, and every quick tap counts. A trigger already held when the wheel opens (the gas) or held longer than 1.5 s (braking) never skips.
 - **Inputs:** Spotify, then the songs right in `/data/vi-patch/radio/` ("Local"), then one input per subfolder there (and in `USB:/radio/`). A folder's `station.txt` names it, `cover.png`/`cover.jpg` is its picture; `radio.txt` sets `shuffle=` and `tags=`. Leaving Spotify pauses it, coming back resumes it. The last input is remembered.
+- **When Spotify has nothing to play,** the station says why instead of a blank "Spotify": *Starting...* (Soloist still coming up), *Offline* (Soloist isn't running), *Not signed in*, or *Nothing playing* with the console's device name to pick in the Spotify app. The icon shows a grey speaker then, and the button line drops "Skip". Paused reads *Spotify (paused)* with the song still shown.
 - **Album art:** Spotify's cover follows each track on the station's wheel icon. Local songs use their embedded cover, then their folder's picture, then (opt-in, `online_covers=1`) one looked up online, then a plain "no artwork" picture.
 - **Phone:** play, pause, seek and pick music in the Spotify app; the console shows up as a Connect device.
 - **Volume:** Spotify gets +6 dB with a peak limiter so it matches GTA's stations. The app's volume slider is ignored (`SR_PULSE_VOLUME=fixed`).
@@ -36,7 +37,7 @@ The station is **Thrillbilly Mud Club Radio**, a station the game hides; the pay
 | `tools/sr-launch/` | **sr-launch.elf**: the one payload to send after loading homebrew. Starts the radio payload and slx, then stays as a watchdog that restarts a crashed part (with backoff) and leaves a deliberately stopped one alone. |
 | `tools/sigscan/` | Host tool: resolves the signatures against the game's eboot and exports `gta6-sigs.txt`. |
 | `tools/radio-probe/` | The read-only probe used for the reverse engineering ([`docs/gta6-radio-re.md`](docs/gta6-radio-re.md)). |
-| `tests/` | 18 host test suites (audio pipeline, the in-game mixer executed on the host, station takeover, wheel text, icon, covers, HTTP, music folders, the fake libpulse, …). |
+| `tests/` | 17 host test suites (audio pipeline, the in-game mixer executed on the host, station takeover, wheel text, icon, covers, HTTP, music folders, the fake libpulse, …). |
 
 Background: [`docs/native-radio-plan.md`](docs/native-radio-plan.md) (the plan), [`docs/gta6-radio-re.md`](docs/gta6-radio-re.md) (every finding with the instruction that proves it), [`docs/original-plan.md`](docs/original-plan.md) (the first design, kept for its reasoning).
 
@@ -70,7 +71,7 @@ scripts/build-ps5.sh        # -> dist/spotify-radio.elf
 port/slx/build-ps5.sh       # -> dist/soloist-ps5/slx.elf (+ tools)
 $PS5_PAYLOAD_SDK/bin/prospero-clang -O2 -o dist/soloist-ps5/sr-launch.elf tools/sr-launch/launch.c -lkernel
 
-# host tests (18 suites; the 2 fake-libpulse ones need the PulseAudio headers) and the sigscan tool
+# host tests (17 suites; the 2 fake-libpulse ones need the PulseAudio headers) and the sigscan tool
 cmake -S . -B build-host && cmake --build build-host && (cd build-host && ctest)
 build-host/sigscan /path/to/eboot.bin export > gta6-sigs.txt   # the game's addresses for the console
 ```
@@ -99,12 +100,10 @@ After the tests and builds pass, the release gets `spotify-radio.elf`, `slx.elf`
 | `examples/spotify-radio.config.txt` (edit `dns=`) | `/data/spotify-radio/config.txt` |
 | `gta6-sigs.txt` (from `sigscan … export`) | `/data/sr/gta6-sigs.txt` |
 | `spotify-radio.elf`, `slx.elf` | `/data/sr/payloads/` |
-| your music (optional) | `/data/vi-patch/radio/` (or `radio_dir=`), `USB:/radio/` |
+| your music (optional) | `/data/vi-patch/radio/` (the folder VI-Patch users already have; or `radio_dir=`), `USB:/radio/` |
 | `sr-launch.elf` | send it to elfldr after loading homebrew (`/data/sr/sr-launch.elf` is a handy place) |
 
 Soloist's one-time setup (API key, pairing) is done once with the same loader. Then: load homebrew, start GTA VI, send `sr-launch.elf`. The radio payload waits for the game's radio and installs itself; no order to keep.
-
-> `sr-launch` still starts `/data/sr/payloads/vi-patch.elf` first if that file exists. Leave it out for the standalone setup.
 
 **Stop** any part by creating its `quit` file (an empty upload over FTP is enough): `/data/spotify-radio/quit` (restores the station and the game's mixer, then exits), `/data/soloist/quit`, `/data/sr/quit` (the watchdog; the payloads keep running).
 
@@ -156,7 +155,7 @@ Logs (FTP): `/data/spotify-radio/spotify-radio.log` (the radio; one older copy a
 
 ## Cost in game
 
-Measured during play (percent of one of the PS5's 16 hardware threads), before the native mixer replaced VI-Patch: Soloist ≈ 8%, radio payload ≈ 7%. Together that's under 1% of the console. About 110 MB of memory, most of it Soloist.
+Measured during play (percent of one of the PS5's 16 hardware threads), with an earlier build of the radio payload: Soloist ≈ 8%, radio payload ≈ 7%. Together that's under 1% of the console. About 110 MB of memory, most of it Soloist.
 
 ## Known limits
 

@@ -1,9 +1,13 @@
 #pragma once
-// Routes our station between Spotify (folder 0) and the music folders ("channels").
-// A channel is picked by VI-Patch's "folder k" (L3 on its wheel) or by our own L2+R2
-// (nextFolder); from then on next/prev/pause go to that folder's source, only its audio
-// reaches the game, and the station's name shows it. Spotify is paused while a music
-// folder plays and picks up again when you come back to it.
+// Routes our station between Spotify (folder 0) and the music folders (the "inputs"). L2+R2
+// on the wheel picks the next one (nextFolder); from then on next/prev/pause go to that
+// folder's source, only its audio reaches the game, and the station's name shows it. Spotify
+// is paused while a music folder plays and picks up again when you come back to it.
+//
+// What the Spotify input shows follows what Spotify can do right now (showSpotify): the song
+// (name "Spotify (paused)" while paused), or, with nothing to play, a status line ("Starting...",
+// "Offline", "Not signed in", "Nothing playing" + how to connect) with the idle picture and no
+// Skip hint.
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -25,19 +29,20 @@ class StationSwitch final : public Controllable {
   struct Gains {
     float spotifyDb = 6.0f, musicDb = 0.0f;
   };
-  // Whoever shows the station in the game (VI-Patch's sink, or our NativeSink). Any may be empty.
+  // Whoever shows the station in the game (NativeSink). Any may be empty.
   struct Display {
     std::function<void(const std::string&)> setName;  // the channel's name
     std::function<void(float)> setBoostDb;            // Spotify's or the music's make-up gain
     // a music folder is on: its picture (128x128 RGBA, empty = none) instead of the album art; then
     // each song's own embedded cover, or the folder's picture again for a song without one
     std::function<void(const std::vector<uint8_t>&)> folderPicture;
+    std::function<void(bool)> setSkippable;  // false: nothing to skip (the Skip hint goes)
   };
   StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipeline& pipe, std::vector<MetadataSink*> outs,
                 Display display, Gains gains, std::string spotifyCoverPath);
   ~StationSwitch();
   // The file the current channel's name is written to on every switch (MusicLibrary::startFolder
-  // reads it back at the next start). Empty = not remembered (VI-Patch keeps its own).
+  // reads it back at the next start). Empty = not remembered.
   void setRememberPath(std::string path) { rememberPath_ = std::move(path); }
   // For a song with no picture of its own and none in its folder: the cover's encoded bytes from
   // elsewhere (OnlineCovers), on the art thread. Set before start().
@@ -47,6 +52,8 @@ class StationSwitch final : public Controllable {
     lookup_ = std::move(f);
   }
 
+  // Line 3 of "Nothing playing": how to start Spotify here (e.g. In Spotify, play on "PS5 Radio").
+  void setConnectHint(std::string h) { connectHint_ = std::move(h); }
   // Spotify's controls (SoloistLink or the bridge) and whether its audio is let through.
   void setSpotify(Controllable* c, std::atomic<bool>* netMuted);
   // Give this to the Spotify side instead of the real sinks.
@@ -54,13 +61,13 @@ class StationSwitch final : public Controllable {
   // FilePlayer's track callback.
   void onFileTrack(const NowPlaying& np);
 
-  void start(int k);         // the folder VI-Patch starts on (no Spotify pause/flush)
-  void selectFolder(int k);  // "folder k" from VI-Patch
+  void start(int k);         // the folder to start on (no Spotify pause/flush)
+  void selectFolder(int k);  // switch to folder k
   void nextFolder();         // L2+R2: the next channel that can play (wraps; empty folders skipped)
   int folder() const { return cur_; }
   bool spotifyActive() const { return lib_.folders()[size_t(cur_)].spotify; }
 
-  // Controllable: VI-Patch's next / prev / Radio On-Off
+  // Controllable: the wheel's next / previous, and pause
   void next() override;
   void previous() override;
   void setPaused(bool p) override;
@@ -72,11 +79,13 @@ class StationSwitch final : public Controllable {
     void onNowPlaying(const NowPlaying& np) override;
     void onPlaybackState(bool playing) override;
     void onCoverArt(const std::vector<uint8_t>& rgba) override;
+    void onLink(SourceLink link) override;
 
    private:
     StationSwitch& s_;
   };
   void enter(int k, bool announce);
+  void showSpotify(bool force);  // mx_ held, the Spotify input on
   void runArt();  // the songs' embedded covers, off the audio threads (latest song wins)
 
   const MusicLibrary& lib_;
@@ -93,12 +102,16 @@ class StationSwitch final : public Controllable {
   int cur_ = 0;
   Controllable* spotify_ = nullptr;
   std::atomic<bool>* netMuted_ = nullptr;
-  bool userPaused_ = false;      // Radio Off in VI-Patch
+  bool userPaused_ = false;      // setPaused(true)
   bool spotifyPlaying_ = false;  // Soloist's last playback_state
   bool resumeSpotify_ = false;   // we paused it when leaving folder 0
   bool haveSpotifyNp_ = false;
   NowPlaying spotifyNp_;
   std::vector<uint8_t> spotifyCover_;
+  SourceLink link_ = SourceLink::Ready;  // sources without a link (the PC bridge) never change it
+  std::string connectHint_ = "Pick this console in Spotify";
+  std::string shownName_, shownText_;    // what showSpotify last sent (sent again only on a change)
+  int shownPic_ = 0;                     // 0 none yet, 1 the idle picture, 2 album art
 
   std::mutex artMx_;  // taken after mx_ when both are needed
   std::condition_variable artCv_;

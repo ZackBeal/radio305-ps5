@@ -20,6 +20,8 @@ class GameMemory {
   virtual int pid() const { return -1; }
 };
 
+inline constexpr const char* kGta6TitleId = "PPSA38500";  // GTA VI (the signatures are for v01.002.001)
+
 // PS5: finds the eboot.bin process whose title id == titleId. nullptr off-console.
 std::unique_ptr<GameMemory> makePs5GameMemory(const std::string& titleId);
 

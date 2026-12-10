@@ -15,4 +15,9 @@ struct NowPlaying {
   uint32_t durationMs = 0;
 };
 
+// Whether the Spotify side can play at all (SoloistLink): still connecting to Soloist, Soloist
+// unreachable for a while, Soloist signed out of Spotify, or ready (then playing / paused /
+// nothing loaded is up to Spotify).
+enum class SourceLink { Connecting, Offline, SignedOut, Ready };
+
 }  // namespace sr

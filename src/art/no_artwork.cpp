@@ -29,7 +29,18 @@ bool inNote(float x, float y) {
   }
   return false;
 }
-std::vector<uint8_t> draw() {
+// A speaker (the console as a Connect device, waiting): a rounded cabinet outline, a tweeter dot,
+// a woofer ring with its dust cap.
+bool inSpeaker(float x, float y) {
+  auto inRound = [](float x, float y, float x0, float y0, float x1, float y1, float r) {
+    const float cx = x < x0 + r ? x0 + r : x > x1 - r ? x1 - r : x, cy = y < y0 + r ? y0 + r : y > y1 - r ? y1 - r : y;
+    return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r && x >= x0 && x <= x1 && y >= y0 && y <= y1;
+  };
+  if (inRound(x, y, 36, 18, 92, 110, 12) && !inRound(x, y, 42, 24, 86, 104, 6)) return true;  // cabinet
+  const float t = (x - 64) * (x - 64) + (y - 44) * (y - 44), w = (x - 64) * (x - 64) + (y - 78) * (y - 78);
+  return t <= 7.5f * 7.5f || (w <= 18.0f * 18.0f && w >= 12.0f * 12.0f) || w <= 5.0f * 5.0f;
+}
+std::vector<uint8_t> draw(bool (*inside)(float, float)) {
   std::vector<uint8_t> px(kIconBytes);
   constexpr int kSub = 4;  // 4x4 samples per pixel: smooth edges
   for (int y = 0; y < kIconSize; ++y)
@@ -37,7 +48,7 @@ std::vector<uint8_t> draw() {
       int hit = 0;
       for (int sy = 0; sy < kSub; ++sy)
         for (int sx = 0; sx < kSub; ++sx)
-          hit += inNote(float(x) + (float(sx) + 0.5f) / kSub, float(y) + (float(sy) + 0.5f) / kSub);
+          hit += inside(float(x) + (float(sx) + 0.5f) / kSub, float(y) + (float(sy) + 0.5f) / kSub);
       // background: light grey, darker towards the bottom and the corners
       const float fx = (float(x) - 64.0f) / 64.0f, fy = (float(y) - 64.0f) / 64.0f;
       const float bg = 238.0f - 26.0f * (float(y) / 127.0f) - 10.0f * (fx * fx + fy * fy);
@@ -51,7 +62,12 @@ std::vector<uint8_t> draw() {
 }  // namespace
 
 const std::vector<uint8_t>& noArtworkPicture() {
-  static const std::vector<uint8_t> px = draw();
+  static const std::vector<uint8_t> px = draw(inNote);
+  return px;
+}
+
+const std::vector<uint8_t>& idlePicture() {
+  static const std::vector<uint8_t> px = draw(inSpeaker);
   return px;
 }
 

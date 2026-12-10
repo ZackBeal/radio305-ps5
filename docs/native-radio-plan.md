@@ -1,5 +1,7 @@
 # Native radio: removing the VI-Patch dependency
 
+> **Done (2026-12-10).** Everything below is implemented and live-tested, and the VI-Patch code is gone from the payload and the launcher (`sink=native` with our own station takeover is the default and only game sink). The plan is kept as written for its reasoning; the findings are in `gta6-radio-re.md`.
+
 Goal: spotify-radio works with no VI-Patch installed and no files in `/data/vi-patch/radio/`. Game addresses are found by signature, not pinned.
 
 ## 1. What VI-Patch does for us today

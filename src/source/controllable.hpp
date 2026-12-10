@@ -1,6 +1,6 @@
 #pragma once
 namespace sr {
-// What VI-Patch's control port drives: the Spotify session or a test source.
+// What the wheel's triggers drive: Soloist, the station switch, or a test source.
 class Controllable {
  public:
   virtual ~Controllable() = default;

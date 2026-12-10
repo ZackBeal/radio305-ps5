@@ -1,8 +1,7 @@
 #pragma once
-// Plays the music folders of VI-Patch's radio/ directory into the pipeline (48 kHz
+// Plays the music folders (radio_dir) into the pipeline (48 kHz
 // s16 stereo, like the Spotify path). One folder is active at a time; every folder
-// keeps its place (song and position) while another one plays, as in VI-Patch's
-// player. Shuffle and tags follow radio.txt.
+// keeps its place (song and position) while another one plays. Shuffle and tags follow radio.txt.
 #include <atomic>
 #include <functional>
 #include <mutex>

@@ -8,5 +8,8 @@
 namespace sr {
 
 const std::vector<uint8_t>& noArtworkPicture();
+// The same style with a speaker: the Spotify input with nothing to play (not connected, nothing
+// playing, Soloist offline or signed out).
+const std::vector<uint8_t>& idlePicture();
 
 }  // namespace sr

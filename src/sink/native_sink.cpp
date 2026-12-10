@@ -103,21 +103,13 @@ bool NativeSink::resolve() {
   return resolved_ = true;
 }
 
-// The target station's sound id (station +0x8): a fixed one, or the hidden station's from the
-// radio manager's station list.
+// The target station's sound id (station +0x8), from the radio manager's station list.
 int NativeSink::targetSoundId() {
   uint64_t mgr = 0;
   uint32_t count = 0;
   if (!mem_.read(kModuleBase + a_.mgr, &mgr, 8) || !mgr || !mem_.read(mgr + a_.count, &count, 4) || !count ||
       count > 512)
     return -1;
-  if (fixedStation_ >= 0) return fixedStation_;  // the radio is loaded: that's all a fixed id needs
-  if (fixedStation_ == kTunedStation) {  // the station tuned right now: [mgr+0xF68] -> u16 sound id at +8
-    uint64_t tuned = 0;
-    uint16_t id = 0;
-    if (!mem_.read(mgr + kOffTuned, &tuned, 8) || !tuned || !mem_.read(tuned + 8, &id, 2) || !id) return -1;
-    return id;
-  }
   std::vector<uint64_t> list(count);
   if (!mem_.read(mgr + a_.list, list.data(), 8 * size_t(count))) return -1;
   for (uint64_t st : list) {
@@ -138,8 +130,6 @@ bool NativeSink::install(double now) {
     lastWhy_ = r;
     return false;
   };
-  if (gate_)
-    if (const char* wait = gate_()) return why(wait);
   const int target = targetSoundId();
   if (target < 0) return why("radio not loaded (our station isn't in the list yet)");
   const uint64_t slotVa = kModuleBase + a_.vt, block = kModuleBase + blockFor(a_.bssEnd);
@@ -178,8 +168,8 @@ bool NativeSink::install(double now) {
   }
   if (mapper_.reused()) logf("native: reusing our block at %#llx", (unsigned long long)block);
 
-  // A reused block that something still calls: another hook (e.g. VI-Patch, started after an
-  // earlier run of ours) took our mixer as its "original". Installing in front of it would make
+  // A reused block that something still calls: another mod's hook (started after an earlier run
+  // of ours) took our mixer as its "original". Installing in front of it would make
   // the two call each other forever. Stay behind it: refresh the mixer in place, slot untouched.
   if (mapper_.reused()) {
     uint32_t c0 = 0, c1 = 0;
@@ -316,10 +306,11 @@ void NativeSink::stepTakeover(double now) {
     // (one write, never "new channel / old song")
     if (tkTextGen_ != textGen_ && pendGen_ != textGen_) pendGen_ = textGen_, pendSince_ = now;
     if (tkTextGen_ != textGen_ && now - pendSince_ >= 0.1) {
-      // the trigger hint with the game's own glyphs, as VI-Patch shows it (only when we handle them)
+      // the trigger hint with the game's own glyphs (only when we handle the triggers)
       std::string hint;
       if (onInput_ && hint_)
-        hint = !hintOverride_[channels_ > 1 ? 0 : 1].empty() ? hintOverride_[channels_ > 1 ? 0 : 1]
+        hint = !skippable_                                     ? (channels_ > 1 ? kHintInputOnly : "")
+               : !hintOverride_[channels_ > 1 ? 0 : 1].empty() ? hintOverride_[channels_ > 1 ? 0 : 1]
                : channels_ > 1                                 ? kHintInputs
                                                                : kHintSkip;
       tk_->setText(channel_, title_, artist_, hint);
@@ -535,7 +526,6 @@ void NativeSink::step(double now) {
   } else if (queued < kHighWater / 2) {
     lastRposT_ = now;
   }
-  if (!gateOpen_) return;
   if (offAir_) {
     const size_t frames = std::min<size_t>(size_t((now - drainT_) * 48000.0), scratch_.size() / 2);
     drainT_ = now;

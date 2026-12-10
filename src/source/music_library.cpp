@@ -112,17 +112,14 @@ void MusicLibrary::stationInfo(MusicFolder& f) const {
         if ((e == "png" || e == "jpg" || e == "jpeg") && loadCover(d + "/" + n, f.cover)) break;
       }
   }
-  std::replace(f.shown.begin(), f.shown.end(), '|', '/');  // folders.txt uses |
-  if (f.shown.size() > 60) f.shown.resize(60);              // VI-Patch keeps 63 bytes
 }
 
 void MusicLibrary::scan(const std::string& radioDir, const std::vector<std::string>& extraRoots,
                         const std::string& spotifyName, const std::vector<uint8_t>& spotifyCover) {
-  radioDir_ = radioDir;
   folders_.clear();
   settings_ = {};
   std::string txt;
-  if (readFile(radioDir + "/radio.txt", txt)) {
+  if (!radioDir.empty() && readFile(radioDir + "/radio.txt", txt)) {
     if (txt.find("shuffle=0") != std::string::npos) settings_.shuffle = false;
     if (txt.find("tags=0") != std::string::npos) settings_.tags = false;
   }
@@ -130,15 +127,13 @@ void MusicLibrary::scan(const std::string& radioDir, const std::vector<std::stri
   MusicFolder sp;
   sp.name = spotifyName;
   sp.spotify = true;
-  for (const auto& root : std::vector<std::string>{radioDir}) {
-    if (isDir(root + "/" + spotifyName)) sp.dirs.push_back(root + "/" + spotifyName);
-  }
+  if (!radioDir.empty() && isDir(radioDir + "/" + spotifyName)) sp.dirs.push_back(radioDir + "/" + spotifyName);
   folders_.push_back(sp);
 
-  std::vector<std::string> roots{radioDir};
+  std::vector<std::string> roots{radioDir};  // (empty = Spotify only: music=0)
   roots.insert(roots.end(), extraRoots.begin(), extraRoots.end());
   for (const auto& root : roots) {
-    if (!isDir(root)) continue;
+    if (root.empty() || !isDir(root)) continue;
     scanDir(root, rootName_);
     for (const auto& n : listDir(root)) {
       const std::string p = root + "/" + n;
@@ -159,55 +154,17 @@ size_t MusicLibrary::trackCount() const {
   return n;
 }
 
-bool MusicLibrary::writeForVipatch(std::string& err) const {
-  const std::string covers = radioDir_ + "/covers";
-  ensureDir(covers.c_str());
-  std::string list = std::to_string(folders_.size()) + "\n";
-  for (size_t k = 0; k < folders_.size(); ++k) {
-    const auto& f = folders_[k];
-    const std::string cp = covers + "/" + std::to_string(k) + ".rgba";
-    bool cover = false;
-    if (f.cover.size() == kIconBytes) {
-      if (FILE* o = std::fopen(cp.c_str(), "wb")) {
-        cover = std::fwrite(f.cover.data(), 1, f.cover.size(), o) == f.cover.size();
-        std::fclose(o);
-      }
-    } else {
-      std::remove(cp.c_str());
-    }
-    // Spotify has no files; "1 song" keeps it in VI-Patch's L3 rotation.
-    const size_t songs = f.spotify ? 1 : f.tracks.size();
-    list += std::to_string(k) + "|" + std::to_string(songs) + "|" + (cover ? "1" : "0") + "|" + f.shown + "\n";
-  }
-  for (size_t k = folders_.size(); k < kMaxFolders; ++k)  // stale pictures of folders that are gone
-    std::remove((covers + "/" + std::to_string(k) + ".rgba").c_str());
-  const std::string tmp = radioDir_ + "/folders.txt.tmp", dst = radioDir_ + "/folders.txt";
-  FILE* o = std::fopen(tmp.c_str(), "w");
-  if (!o) {
-    err = "cannot write " + tmp;
-    return false;
-  }
-  const bool ok = std::fwrite(list.data(), 1, list.size(), o) == list.size();
-  std::fclose(o);
-  if (!ok || std::rename(tmp.c_str(), dst.c_str())) {
-    err = "cannot write " + dst;
-    return false;
-  }
-  return true;
-}
-
 int MusicLibrary::startFolder(const std::string& lastFile) const {
-  int k = 0;  // VI-Patch: the first folder with songs; Spotify (folder 0) always counts
-  if (folders_.size() > 1) {
+  if (folders_.size() > 1 && !lastFile.empty()) {
     std::string last;
-    if (readFile(lastFile.empty() ? radioDir_ + "/last-folder.txt" : lastFile, last)) {
+    if (readFile(lastFile, last)) {
       last = last.substr(0, last.find_first_of("\r\n"));
       for (size_t i = 0; i < folders_.size(); ++i)
         if (!last.empty() && folders_[i].shown == last && (folders_[i].spotify || !folders_[i].tracks.empty()))
           return int(i);
     }
   }
-  return k;
+  return 0;
 }
 
 }  // namespace sr

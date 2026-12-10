@@ -1,7 +1,7 @@
 #pragma once
 // Non-Spotify sources for bring-up: a 440 Hz tone and a looping WAV file. Both push
 // into the pipeline exactly like a real source (partial accepts, backpressure)
-// and both answer the same controls VI-Patch sends.
+// and both answer the same controls as the real sources.
 #include <atomic>
 #include <cstdint>
 #include <string>

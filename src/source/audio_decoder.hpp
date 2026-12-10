@@ -1,6 +1,5 @@
 #pragma once
-// Local music files (MP3, FLAC, OGG Vorbis, WAV) for the folders in VI-Patch's
-// radio/ directory, with the same decoders VI-Patch's own player uses.
+// Local music files (MP3, FLAC, OGG Vorbis, WAV) for the music folders (dr_libs, stb_vorbis).
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,7 +22,7 @@ class AudioDecoder {
   static std::unique_ptr<AudioDecoder> open(const std::string& path, bool tags, std::string& err);
 };
 
-// .mp3 .flac .ogg .wav (any case), like VI-Patch's player.
+// .mp3 .flac .ogg .wav (any case).
 bool isAudioFile(const std::string& name);
 
 // ID3v2 title/artist from the start of an MP3 file. Exposed for tests.

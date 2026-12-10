@@ -28,11 +28,8 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "net_port") netPort = std::atoi(v.c_str());
   else if (key == "soloist_ws") soloistWs = v;
   else if (key == "dns") dns = v;
-  else if (key == "diag_onfoot") radioDiag = v == "1";
   else if (key == "music") music = v != "0";
   else if (key == "sigs") sigs = v;
-  else if (key == "native_station") nativeStation = v.empty() ? -1 : v == "tuned" ? -2 : std::atoi(v.c_str());
-  else if (key == "vipatch") vipatch = v != "0";
   else if (key == "wheel_hint") wheelHint = v != "0";
   else if (key == "wheel_icon") wheelIcon = v != "0";
   else if (key == "online_covers") onlineCovers = v == "1";
@@ -74,7 +71,7 @@ Config Config::load(int argc, char** argv) {
       const auto eq = line.find('=');
       if (eq == std::string::npos) continue;
       const std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
-      if (!c.set(k, v)) logf("config: unknown key '%s'", k.c_str());
+      if (!c.set(k, v)) logf("config: unknown key '%s' (ignored)", k.c_str());
     }
     logf("config: read %s", path.c_str());
   }

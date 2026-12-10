@@ -1,5 +1,5 @@
 #pragma once
-// Album art -> the 128x128 RGBA picture VI-Patch's radio-wheel icon uses.
+// Album art -> a 128x128 RGBA picture (the wheel icon is made from it: 256x256 BC7).
 #include <cstddef>
 #include <cstdint>
 #include <string>

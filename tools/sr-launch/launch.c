@@ -1,13 +1,11 @@
 // sr-launch.elf: start the Spotify-radio stack in order and keep it running.
 //
-//   /data/sr/payloads/vi-patch.elf       VI-Patch (yours; never bundled here)
 //   /data/sr/payloads/spotify-radio.elf  the radio payload
 //   /data/sr/payloads/slx.elf            the Soloist loader (port/slx)
 //
-// 1. VI-Patch, unless it is already running; wait for its "ready" line.
-// 2. spotify-radio.elf, unless its PID file names a live process; wait for the file.
-// 3. slx.elf, the same way (/data/soloist/slx.pid).
-// 4. Watch: a PID file whose process is gone means a crash -> restart it, with
+// 1. spotify-radio.elf, unless its PID file names a live process; wait for the file.
+// 2. slx.elf, the same way (/data/soloist/slx.pid).
+// 3. Watch: a PID file whose process is gone means a crash -> restart it, with
 //    backoff. No PID file means it was stopped on purpose (quit file): leave it.
 // Touch /data/sr/quit to stop the watchdog (the payloads keep running).
 // Log: /data/sr/launch.log
@@ -52,22 +50,6 @@ static int proc_comm(pid_t pid, char* comm, size_t n) {
   snprintf(comm, n, "%s", kp[0].ki_comm);
   return kp[0].ki_pid == pid;
 }
-/* VI-Patch renames its process "vi-patch.elf"; our other payloads stay "payload.elf" */
-static int any_proc_named(const char* name) {
-  int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC};
-  size_t len = 0;
-  if (sysctl(mib, 3, 0, &len, 0, 0)) return -1;
-  len += len / 4;
-  char* buf = malloc(len);
-  if (!buf || sysctl(mib, 3, buf, &len, 0, 0)) { free(buf); return -1; }
-  const struct kinfo_proc* first = (const struct kinfo_proc*)buf;
-  const size_t stride = first->ki_structsize > 0 ? (size_t)first->ki_structsize : sizeof *first;
-  int found = 0;
-  for (size_t o = 0; o + stride <= len; o += stride) found |= !strcmp(((const struct kinfo_proc*)(buf + o))->ki_comm, name);
-  free(buf);
-  return found;
-}
-
 static pid_t read_pid(const char* path) {
   FILE* f = fopen(path, "r");
   if (!f) return -1;
@@ -113,16 +95,6 @@ static int send_elf(const char* path) {
   return rc;
 }
 
-static int file_contains(const char* path, const char* needle) {
-  FILE* f = fopen(path, "r");
-  if (!f) return 0;
-  char line[512];
-  int hit = 0;
-  while (!hit && fgets(line, sizeof line, f)) hit = strstr(line, needle) != 0;
-  fclose(f);
-  return hit;
-}
-
 typedef struct {
   const char* name;
   const char* elf;
@@ -158,26 +130,11 @@ int main(void) {
   unlink(DIR "/quit");
   L("sr-launch start (pid %d)", getpid());
 
-  /* 1. VI-Patch */
-  if (any_proc_named("vi-patch.elf") == 1) {
-    L("VI-Patch already running");
-  } else {
-    unlink("/data/vi-patch/payload.log");
-    if (send_elf(DIR "/payloads/vi-patch.elf") == 0) {
-      int ready = 0;
-      for (int i = 0; i < 300 && !ready; ++i) { /* up to 30 s */
-        usleep(100000);
-        ready = file_contains("/data/vi-patch/payload.log", "ready");
-      }
-      L("VI-Patch %s", ready ? "ready" : "started (no ready line yet)");
-    }
-  }
-
   comp comps[2] = {
       {"spotify-radio", DIR "/payloads/spotify-radio.elf", "/data/spotify-radio/pid", 0, 0, 0, 0, 1},
       {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid", 0, 0, 0, 0, 1},
   };
-  /* 2 + 3: start what isn't running */
+  /* 1 + 2: start what isn't running */
   for (int i = 0; i < 2; ++i) {
     const pid_t p = read_pid(comps[i].pidfile);
     if (alive(p)) {
@@ -191,7 +148,7 @@ int main(void) {
     if (i == 0) sleep(1); /* the radio first: Soloist's audio connects to it */
   }
 
-  /* 4. watch */
+  /* 3. watch */
   static const int backoff[] = {5, 15, 30, 60, 120, 300};
   for (;;) {
     sleep(5);

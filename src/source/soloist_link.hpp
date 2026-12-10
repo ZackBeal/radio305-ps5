@@ -20,6 +20,7 @@ namespace sr {
 class SoloistLink final : public Controllable {
  public:
   static constexpr size_t kMaxMessage = 4u << 20;  // one WebSocket message (Soloist's states are ~10 KB)
+  static constexpr double kOfflineAfterS = 45;     // unreachable this long: Offline (before: Connecting)
 
   SoloistLink(std::string wsHostPort, std::string dnsServer, std::string caBundle, std::vector<MetadataSink*> meta);
   ~SoloistLink() override;
@@ -33,6 +34,7 @@ class SoloistLink final : public Controllable {
   void handle(const std::string& text);
   void command(const char* name);
   void fetchCover(std::string url);
+  void setLink(SourceLink l);  // to the sinks, on change
 
   std::string host_;
   uint16_t port_ = 9090;
@@ -43,6 +45,7 @@ class SoloistLink final : public Controllable {
   std::mutex wsMx_;
   int fd_ = -1;  // guarded by wsMx_ for writes
   std::string lastKey_, lastStatus_, lastCover_;
+  SourceLink link_ = SourceLink::Ready;  // run() thread; starts at Connecting
   // Cover downloads run detached (a dead network can hold one for ~30 s, which must not hold up a
   // stop), so what they deliver to lives here: the destructor clears `alive` under the lock, after
   // which no download touches the sinks.

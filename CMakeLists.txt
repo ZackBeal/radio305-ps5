@@ -40,8 +40,6 @@ add_executable(spotify-radio
   src/sink/sinks.cpp
   src/platform/platform.cpp
   src/game/ps5_game_memory.cpp
-  src/sink/vipatch_sink.cpp
-  src/sink/vipatch_control.cpp
   src/sink/native_sink.cpp
   src/game/ps5_game_kernel.cpp
   src/game/block_mapper.cpp
@@ -95,13 +93,6 @@ add_executable(pipeline_test tests/pipeline_test.cpp src/audio/pcm_pipeline.cpp)
 target_include_directories(pipeline_test PRIVATE src)
 target_link_libraries(pipeline_test PRIVATE Threads::Threads)
 add_test(NAME pipeline COMMAND pipeline_test)
-
-add_executable(vipatch_sink_test tests/vipatch_sink_test.cpp src/audio/pcm_pipeline.cpp
-  src/sink/vipatch_sink.cpp src/sink/vipatch_control.cpp src/platform/platform.cpp
-  src/art/cover_art.cpp)
-target_include_directories(vipatch_sink_test PRIVATE src)
-target_link_libraries(vipatch_sink_test PRIVATE Threads::Threads)
-add_test(NAME vipatch_sink COMMAND vipatch_sink_test)
 
 add_executable(native_sink_test tests/native_sink_test.cpp src/sink/native_sink.cpp src/game/sig_values.cpp src/game/block_mapper.cpp
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
@@ -163,7 +154,7 @@ target_include_directories(sigscan PRIVATE src)
 
 add_executable(music_test tests/music_test.cpp src/source/audio_decoder.cpp src/source/decoders_impl.c
   src/source/music_library.cpp src/source/file_player.cpp src/source/station_switch.cpp src/source/embedded_art.cpp
-  src/audio/pcm_pipeline.cpp src/art/cover_art.cpp src/platform/platform.cpp src/sink/vipatch_sink.cpp)
+  src/audio/pcm_pipeline.cpp src/art/cover_art.cpp src/art/no_artwork.cpp src/platform/platform.cpp)
 target_include_directories(music_test PRIVATE src)
 target_link_libraries(music_test PRIVATE Threads::Threads)
 add_test(NAME music COMMAND music_test ${CMAKE_SOURCE_DIR}/tests/assets/music)

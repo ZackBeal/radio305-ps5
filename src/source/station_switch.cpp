@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "../art/cover_art.hpp"
+#include "../art/no_artwork.hpp"
 #include "../platform/platform.hpp"
 #include "embedded_art.hpp"
 
@@ -71,26 +72,77 @@ void StationSwitch::SpotifyMeta::onNowPlaying(const NowPlaying& np) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.spotifyNp_ = np;
   s_.haveSpotifyNp_ = true;
-  if (s_.lib_.folders()[size_t(s_.cur_)].spotify)
-    for (auto* m : s_.outs_) m->onNowPlaying(np);
+  if (np.title.empty()) s_.spotifyCover_.clear();  // nothing loaded: its cover goes with it
+  if (s_.lib_.folders()[size_t(s_.cur_)].spotify) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onPlaybackState(bool playing) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.spotifyPlaying_ = playing;
-  if (s_.lib_.folders()[size_t(s_.cur_)].spotify)
+  if (s_.lib_.folders()[size_t(s_.cur_)].spotify) {
     for (auto* m : s_.outs_) m->onPlaybackState(playing);
+    s_.showSpotify(false);
+  }
+}
+void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
+  std::lock_guard<std::mutex> lk(s_.mx_);
+  s_.link_ = link;
+  if (s_.lib_.folders()[size_t(s_.cur_)].spotify) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onCoverArt(const std::vector<uint8_t>& rgba) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.spotifyCover_ = rgba;
-  if (s_.lib_.folders()[size_t(s_.cur_)].spotify)
+  if (s_.lib_.folders()[size_t(s_.cur_)].spotify && s_.link_ == SourceLink::Ready && !s_.spotifyNp_.title.empty()) {
     for (auto* m : s_.outs_) m->onCoverArt(rgba);
+    s_.shownPic_ = 2;
+  }
   // Remembered for the Spotify folder's picture at the next game start.
   if (!s_.spotifyCoverPath_.empty() && rgba.size() == kIconBytes)
     if (FILE* f = std::fopen(s_.spotifyCoverPath_.c_str(), "wb")) {
       std::fwrite(rgba.data(), 1, rgba.size(), f);
       std::fclose(f);
     }
+}
+
+void StationSwitch::showSpotify(bool force) {
+  const MusicFolder& f = lib_.folders()[size_t(cur_)];
+  std::string name = f.shown;
+  NowPlaying np;
+  bool song = false;
+  switch (link_) {
+    case SourceLink::Connecting:
+      np.title = "Starting...";
+      break;
+    case SourceLink::Offline:
+      np.title = "Offline", np.artist = "Soloist isn't running";
+      break;
+    case SourceLink::SignedOut:
+      np.title = "Not signed in", np.artist = "Pair it again from the Spotify app";
+      break;
+    case SourceLink::Ready:
+      if (haveSpotifyNp_ && !spotifyNp_.title.empty()) {
+        np = spotifyNp_, song = true;
+        if (!spotifyPlaying_) name += " (paused)";
+      } else {
+        np.title = "Nothing playing", np.artist = connectHint_;
+      }
+      break;
+  }
+  if (display_.setName && (force || name != shownName_)) display_.setName(name);
+  shownName_ = name;
+  if (display_.setSkippable) display_.setSkippable(song);
+  const std::string text = np.title + "\n" + np.artist;
+  if (force || text != shownText_)
+    for (auto* m : outs_) m->onNowPlaying(np);
+  shownText_ = text;
+  if (song) {  // its album art (none yet: what's there stays until it arrives)
+    if (!spotifyCover_.empty() && (force || shownPic_ != 2)) {
+      for (auto* m : outs_) m->onCoverArt(spotifyCover_);
+      shownPic_ = 2;
+    }
+  } else if (display_.folderPicture && (force || shownPic_ != 1)) {
+    display_.folderPicture(idlePicture());
+    shownPic_ = 1;
+  }
 }
 
 void StationSwitch::onFileTrack(const NowPlaying& np) {
@@ -110,23 +162,20 @@ void StationSwitch::onFileTrack(const NowPlaying& np) {
 void StationSwitch::enter(int k, bool announce) {
   const MusicFolder& f = lib_.folders()[size_t(k)];
   cur_ = k;
-  if (display_.setName) display_.setName(f.shown);
   if (display_.setBoostDb) display_.setBoostDb(f.spotify ? gains_.spotifyDb : gains_.musicDb);
   if (f.spotify) {
     files_.activate(-1);
     if (netMuted_) *netMuted_ = false;
-    if (announce) {
-      if (haveSpotifyNp_)
-        for (auto* m : outs_) m->onNowPlaying(spotifyNp_);
-      else
-        for (auto* m : outs_) m->onNowPlaying({f.shown, "", "", "", "", 0});
-      // The folder's own picture was just put up by VI-Patch; the album art replaces it.
-      if (!spotifyCover_.empty())
-        for (auto* m : outs_) m->onCoverArt(spotifyCover_);
+    if (resumeSpotify_ && !userPaused_ && spotify_) {  // we paused it on the way out: resume
+      spotify_->setPaused(false);
+      spotifyPlaying_ = true;  // (Soloist confirms in a moment: no "(paused)" flash meanwhile)
     }
-    if (resumeSpotify_ && !userPaused_ && spotify_) spotify_->setPaused(false);
     resumeSpotify_ = false;
+    if (announce) showSpotify(true);  // the song and its art, or what Spotify is waiting for
   } else {
+    if (display_.setName) display_.setName(f.shown);
+    if (display_.setSkippable) display_.setSkippable(true);
+    shownPic_ = 0;
     if (netMuted_) *netMuted_ = true;
     // the song's art thread decides the picture (its own, the folder's, online, none): no flash of
     // the fallback first; without one, the folder's picture right away

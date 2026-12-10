@@ -1,21 +1,21 @@
 #pragma once
-// sink=native: our own audio path into GTA VI's radio, without VI-Patch's ring and without ever
-// stopping the game (see docs/gta6-radio-re.md and docs/native-radio-plan.md).
+// sink=native: our own audio path into GTA VI's radio, without ever stopping the game (see
+// docs/gta6-radio-re.md and docs/native-radio-plan.md).
 //
 // Once the game's radio is live, BlockMapper gives us an RWX block at a fixed address right after
 // the image (made through a one-shot bootstrap the game's own audio thread runs; reused if an
 // earlier run left it). Our mixer (src/game/mixer/mixer.c) goes into it, and the radio wave
 // player's vtable slot 0 is pointed at it with one live 8-byte write. The mixer calls whatever
-// slot 0 held before (GenerateFrame, or another mod's hook such as VI-Patch's), then, for players
+// slot 0 held before (GenerateFrame, or another mod's hook), then, for players
 // of the target station, writes this mixer tick's 256 frames from the ring into their channel
 // buffers. This sink keeps that ring fed from the pipeline (<= 0.3 s ahead), follows skips
 // (flush), other mods re-hooking and game restarts. On stop it puts the old pointer back and
 // disables the mixer; the block stays (the game's process owns it) for the next run.
 //
 // Target station: a hidden station (default Thrillbilly 0xFD094486; sound id read from the
-// station list), or a fixed sound id for tests. Its unlock, name and now-playing line are either
-// VI-Patch's (stage 1) or, with setTakeover(true), ours: StationTakeover (src/game/), which
-// this sink then also feeds with the track info (it is a MetadataSink too).
+// station list). With setTakeover(true) (always, in the payload) StationTakeover (src/game/)
+// unlocks it, names it and shows the song, which this sink feeds (it is a MetadataSink too), and
+// the wheel's triggers, the icon and the live label follow. Without it (unit tests): audio only.
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -42,7 +42,7 @@ namespace sr {
 
 class NativeSink final : public PcmSink, public MetadataSink {
  public:
-  static constexpr uint32_t kStationHash = 0xFD094486u;  // Thrillbilly Mud Club Radio (VI-Patch's Custom)
+  static constexpr uint32_t kStationHash = 0xFD094486u;  // Thrillbilly Mud Club Radio
   static constexpr uint64_t kBlockSize = 0x40000;
   static constexpr uint64_t kOffState = 0x1000, kOffRing = 0x4000;
   static constexpr uint32_t kRingFrames = 16384;  // = mixer.c RING
@@ -61,18 +61,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
 
   void setVolume(int v) { volume_ = v < 0 ? 0 : v > 100 ? 100 : v; gainDirty_ = true; }
   void setBoostDb(float db) { leveler_.setBoostDb(db); }
-  void setGateOpen(bool open) { gateOpen_ = open; }
-  // Play on this station sound id instead of the hidden one (tests without VI-Patch's unlock);
-  // kTunedStation = whichever station is tuned when the mixer installs.
-  static constexpr int kTunedStation = -2;
   static constexpr uint64_t kOffTuned = 0xF68;  // radio_mgr: the tuned station object (live 2026-12-09)
-  void setStation(int soundId) { fixedStation_ = soundId; }
-  // Installing waits while this returns a reason (nullptr = go). Stage 1: VI-Patch must hook
-  // slot 0 first; if it finds our mixer there it takes the game for another build and turns its
-  // radio side off (no unlock refresh, label or L3). Called from the sink thread.
-  void setInstallGate(std::function<const char*()> gate) { gate_ = std::move(gate); }
-  // Our own station takeover (unlock, name + song text, no game song line) instead of VI-Patch's.
-  // Set before start().
+  // Our station takeover (unlock, name + song text, no game song line, triggers, icon). Set
+  // before start().
   void setTakeover(bool on) { takeover_ = on; }
   void setStationHash(uint32_t h) { hash_ = h; }
   void setChannel(const std::string& name);  // first line of the station's name ("Spotify")
@@ -87,6 +78,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // The hint line: L2 / R2 skip; L2+R2 together = the next input (Spotify, music folders).
   static constexpr const char* kHintSkip = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip";
   static constexpr const char* kHintInputs = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   Both: Input";
+  static constexpr const char* kHintInputOnly = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Both: Input";  // nothing to skip
   // Preview file: line 1 replaces the hint with several inputs, line 2 (optional) with one;
   // picked up within a second, shown at once in an open wheel (live label).
   static constexpr const char* kHintFile = "/data/spotify-radio/wheel-hint.txt";
@@ -100,6 +92,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
   void setFolderPicture(const std::vector<uint8_t>& rgba);
   // Channels behind the station (> 1 adds the L2+R2 hint to the station's text).
   void setChannelCount(int n) { channels_ = n; ++textGen_; }
+  // Whether the input has something to skip (Spotify with nothing playing hasn't): the hint
+  // then only offers the input switch, or nothing with a single input.
+  void setSkippable(bool on) {
+    std::lock_guard<std::mutex> l(textMu_);
+    if (skippable_ != on) skippable_ = on, ++textGen_;
+  }
   bool installed() const { return block_ != 0; }
   bool offAir() const { return offAir_; }
 
@@ -140,7 +138,6 @@ class NativeSink final : public PcmSink, public MetadataSink {
   SigValues sigs_;
   Addrs a_;
   bool resolved_ = false;
-  int fixedStation_ = -1;
   uint32_t hash_ = kStationHash;
   bool takeover_ = false;
   std::unique_ptr<StationTakeover> tk_;
@@ -151,6 +148,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   std::atomic<uint64_t> textGen_{1};
   uint64_t tkTextGen_ = 0;
   std::atomic<int> channels_{1};
+  bool skippable_ = true;  // textMu_
   // input: polled from the sink thread, handled on inputThread_
   TriggerGesture gesture_;
   double nextPoll_ = 0;
@@ -183,12 +181,11 @@ class NativeSink final : public PcmSink, public MetadataSink {
   std::mutex inputMu_;
   std::condition_variable inputCv_;
   std::deque<TriggerGesture::Event> inputQ_;
-  std::function<const char*()> gate_;
   PcmPipeline* pipe_ = nullptr;
   std::thread thread_;
   std::atomic<bool> running_{false};
   std::atomic<int> volume_{100};
-  std::atomic<bool> gainDirty_{true}, gateOpen_{true}, offAir_{false};
+  std::atomic<bool> gainDirty_{true}, offAir_{false};
   Leveler leveler_;
 
   // sink-thread state

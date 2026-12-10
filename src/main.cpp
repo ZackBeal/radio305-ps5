@@ -1,9 +1,9 @@
 // spotify-radio.elf: Spotify (Soloist) and your music on a GTA VI radio station.
 //
 // Settings: <kDataDir>/config.txt (every key is documented in config.hpp); on host also
-// --key value. The usual setup: source=net (Soloist's audio through slx's fake libpulse),
-// soloist_ws (its API: song, art, skip), sink=native vipatch=0 (our mixer and our station
-// takeover in the game, no VI-Patch).
+// --key value. The defaults are the usual setup: source=net (Soloist's audio through slx's fake
+// libpulse), soloist_ws (its API: song, art, skip), sink=native (our mixer and our station in
+// the game).
 // Stop: create <kDataDir>/quit (e.g. upload an empty file over FTP). The payload deletes it,
 // puts the game back as it was (station, icon, mixer hook) and exits.
 #include <signal.h>
@@ -25,14 +25,11 @@
 #include "audio/pcm_pipeline.hpp"
 #include "config.hpp"
 #include "game/game_memory.hpp"
-#include "game/vipatch_layout.hpp"
 #include "platform/platform.hpp"
 #include "sink/sinks.hpp"
 #include "game/game_kernel.hpp"
 #include "game/sig_values.hpp"
 #include "sink/native_sink.hpp"
-#include "sink/vipatch_control.hpp"
-#include "sink/vipatch_sink.hpp"
 #include "source/file_player.hpp"
 #include "source/music_library.hpp"
 #include "source/net_source.hpp"
@@ -53,6 +50,26 @@ void runOffAirDrain(sr::PcmPipeline& pipe) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     if (pipe.msSinceLastPull() > 150) pipe.pull(scratch.data(), tick);
   }
+}
+
+// The name Soloist shows in the Spotify app's device list: slx.conf's "arg=-n" / "arg=NAME"
+// (or "arg=--name"). Empty if it can't be told.
+std::string soloistDeviceName() {
+  std::string text;
+  if (!sr::readFile("/data/soloist/slx.conf", text)) return "";
+  std::string prev, line;
+  for (size_t p = 0; p <= text.size();) {
+    size_t e = text.find('\n', p);
+    if (e == std::string::npos) e = text.size();
+    line = text.substr(p, e - p);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    p = e + 1;
+    if (line.rfind("arg=", 0) != 0) continue;
+    const std::string arg = line.substr(4);
+    if ((prev == "-n" || prev == "--name") && !arg.empty()) return arg;
+    prev = arg;
+  }
+  return "";
 }
 
 // Polls for <kDataDir>/quit once a second.
@@ -115,143 +132,68 @@ int main(int argc, char** argv) {
   std::atomic<sr::StationSwitch*> stations{nullptr};  // music=1: Spotify + the music folders
 
   // ---- sink ----
-  std::unique_ptr<sr::GameMemory> gameMem, nativeMem;
+  std::unique_ptr<sr::GameMemory> gameMem;
   std::unique_ptr<sr::GameKernel> gameKernel;
   std::unique_ptr<sr::PcmSink> sink;
-  std::unique_ptr<sr::VipatchSink> vipatchMeta;  // sink=native: VI-Patch keeps the label/icon (stage 1)
-  sr::VipatchSink* vipatch = nullptr;
   sr::NativeSink* native = nullptr;
   if (cfg.sink == "native") {
-    // Our own mixer in the game for the audio. vipatch=1 (stage 1): VI-Patch still unlocks the
-    // station and shows its name and icon, so its sink runs in metadata-only mode beside it.
-    // vipatch=0: our station takeover does that part too.
-    gameMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
-    nativeMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
-    if (!gameMem || !nativeMem) {
-      sr::logf("sink=native needs the PS5 build");
+    // Our mixer in the game for the audio, and our station takeover for everything you see.
+    gameMem = sr::makePs5GameMemory(sr::kGta6TitleId);
+    if (!gameMem) {
+      sr::logf("sink=native needs the PS5 build; use sink=tcp on host");
       return 1;
     }
-    gameKernel = sr::makePs5GameKernel(*nativeMem);
+    gameKernel = sr::makePs5GameKernel(*gameMem);
     sr::SigValues sigs;
     if (!gameKernel || !sigs.load(cfg.sigs)) {
-      sr::notify("Spotify Radio: sink=native needs " + cfg.sigs + " (sigscan export)");
+      sr::notify("Spotify Radio: needs " + cfg.sigs + " (sigscan export)");
       return 1;
     }
-    auto ns = std::make_unique<sr::NativeSink>(*nativeMem, *gameKernel, std::move(sigs));
-    ns->setVolume(cfg.volume);
-    ns->setBoostDb(cfg.boostDb);
-    if (cfg.nativeStation != -1) {  // a sound id, or kTunedStation (-2)
-      ns->setStation(cfg.nativeStation);
-      if (cfg.nativeStation == sr::NativeSink::kTunedStation)
-        sr::logf("native: playing on the station tuned when the mixer installs (native_station=tuned)");
-      else
-        sr::logf("native: playing on station sound id %d (native_station)", cfg.nativeStation);
-    }
+    auto ns = std::make_unique<sr::NativeSink>(*gameMem, *gameKernel, std::move(sigs));
     native = ns.get();
     sink = std::move(ns);
-    if (!cfg.vipatch) {  // no VI-Patch: the station takeover is ours too
-      if (cfg.nativeStation != -1) {
-        sr::logf("native: vipatch=0 takes over the hidden station: native_station ignored");
-        native->setStation(-1);
+    native->setVolume(cfg.volume);
+    native->setBoostDb(cfg.boostDb);
+    native->setTakeover(true);
+    native->setStationHash(cfg.radioStation);
+    native->setHint(cfg.wheelHint);
+    native->setIcon(cfg.wheelIcon);
+    native->setLiveLabel(cfg.liveLabel == 0 ? sr::WheelRefresh::Mode::Off
+                         : cfg.liveLabel == 1 ? sr::WheelRefresh::Mode::Watch
+                                              : sr::WheelRefresh::Mode::On);
+    native->setOnInput([&target, &stations](sr::TriggerGesture::Event e) {  // the wheel's triggers on our station
+      if (e == sr::TriggerGesture::Event::NextChannel) {
+        if (auto* s = stations.load()) s->nextFolder();
+        else sr::logf("native: L2+R2: only one input (music=0, or not source=net)");
+        return;
       }
-      native->setTakeover(true);
-      native->setStationHash(cfg.radioStation);
-      native->setHint(cfg.wheelHint);
-      native->setIcon(cfg.wheelIcon);
-      native->setLiveLabel(cfg.liveLabel == 0 ? sr::WheelRefresh::Mode::Off
-                           : cfg.liveLabel == 1 ? sr::WheelRefresh::Mode::Watch
-                                                : sr::WheelRefresh::Mode::On);
-      native->setOnInput([&target, &stations](sr::TriggerGesture::Event e) {  // the wheel's triggers on our station
-        if (e == sr::TriggerGesture::Event::NextChannel) {
-          if (auto* s = stations.load()) s->nextFolder();
-          else sr::logf("native: L2+R2: only one input (Spotify; music=0 or not sink=net)");
-          return;
-        }
-        auto* t = target.load();
-        if (!t) return;
-        if (e == sr::TriggerGesture::Event::Next) t->next();
-        else if (e == sr::TriggerGesture::Event::Previous) t->previous();
-      });
-      sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x unlocked, named and labelled by us (no VI-Patch)",
-               cfg.volume, cfg.boostDb, cfg.radioStation);
-    } else {
-      vipatchMeta = std::make_unique<sr::VipatchSink>(*gameMem);
-      vipatchMeta->setAudio(false);
-      if (cfg.nativeStation == -1) {  // Custom: VI-Patch unlocks it, so it must hook slot 0 before us
-        auto* vp = vipatchMeta.get();
-        native->setInstallGate([vp]() -> const char* {
-          return vp->ringReady() ? nullptr : "waiting for VI-Patch's radio inject (it must hook the wave player first)";
-        });
-      }
-      vipatchMeta->setVolume(cfg.volume);
-      vipatch = vipatchMeta.get();
-      sr::logf("native: volume %d, boost %+.1f dB (limited); label/icon via VI-Patch", cfg.volume, cfg.boostDb);
-    }
-  } else if (cfg.sink == "vipatch") {
-    gameMem = sr::makePs5GameMemory(sr::vipatch::kTitleId);
-    if (!gameMem) {
-      sr::logf("sink=vipatch needs the PS5 build; use sink=tcp on host");
-      return 1;
-    }
-    auto vs = std::make_unique<sr::VipatchSink>(*gameMem);
-    vs->setVolume(cfg.volume);
-    vs->setBoostDb(cfg.boostDb);
-    vs->setRadioDiag(cfg.radioDiag);
-    sr::logf("vi-patch: volume %d, boost %+.1f dB (limited)", cfg.volume, cfg.boostDb);
-    vipatch = vs.get();
-    sink = std::move(vs);
+      auto* t = target.load();
+      if (!t) return;
+      if (e == sr::TriggerGesture::Event::Next) t->next();
+      else if (e == sr::TriggerGesture::Event::Previous) t->previous();
+    });
+    sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x", cfg.volume, cfg.boostDb, cfg.radioStation);
   } else if (cfg.sink == "tcp") {
     sink = std::make_unique<sr::TcpDebugSink>();
   } else {
-    sr::logf("unknown sink '%s'", cfg.sink.c_str());
+    sr::logf("unknown sink '%s' (native or tcp)", cfg.sink.c_str());
     return 1;
   }
 
   sr::PcmPipeline pipe(inRate, sink->format());
-  if (vipatchMeta) vipatchMeta->start(pipe);  // metadata only: it never pulls
   if (!sink->start(pipe)) {
     sr::notify("Spotify Radio: sink '" + std::string(sink->name()) + "' failed to start");
     return 1;
-  }
-
-  // ---- controls from VI-Patch (R2/L2 on the wheel, Radio On/Off, volume) ----
-  sr::VipatchControl control;
-  if (vipatch) {
-    sr::VipatchControl::Handlers h;
-    h.next = [&] { if (auto* t = target.load()) t->next(); };
-    h.prev = [&] { if (auto* t = target.load()) t->previous(); };
-    h.setPaused = [&](bool p) {
-      vipatch->setGateOpen(!p);
-      if (native) native->setGateOpen(!p);
-      if (auto* t = target.load()) t->setPaused(p);
-    };
-    h.setVolume = [&](int v) {
-      vipatch->setVolume(v);
-      if (native) native->setVolume(v);
-    };
-    h.status = [&] {
-      const bool off = native ? native->offAir() : vipatch->offAir();
-      return std::string(off ? "paused" : "playing") + " 1/1 vol " +
-             std::to_string(vipatch->volume()) + " mode always Spotify";
-    };
-    h.folder = [&](int k) {
-      if (auto* s = stations.load()) s->selectFolder(k);
-    };
-    if (!control.start(std::move(h))) {
-      sr::notify("Spotify Radio: could not take over VI-Patch's radio player ports");
-      sink->stop();
-      return 1;
-    }
   }
   std::thread quitWatcher(runQuitWatcher);
   std::thread drain;
   if (!sink->handlesOffAir()) drain = std::thread(runOffAirDrain, std::ref(pipe));
 
+  // Who shows the song: our station in the game; a system toast for the debug sink.
   sr::NotificationMetadataSink toast;
   std::vector<sr::MetadataSink*> meta;
-  if (!(native && !vipatch)) meta.push_back(&toast);  // our own station shows the song in the wheel: no toasts
-  if (vipatch) meta.push_back(vipatch);
-  if (native && !vipatch) meta.push_back(native);  // vipatch=0: the song goes into our station's name
+  if (native) meta.push_back(native);
+  else meta.push_back(&toast);
 
   if (cfg.source != "spotify" && !cfg.cover.empty()) {
     std::string bytes, err;
@@ -275,18 +217,17 @@ int main(int argc, char** argv) {
     for (auto* m : meta) m->onNowPlaying({cfg.title, cfg.artist, "", "", "wav", 0});
     wav->run(pipe, g_running);
   } else if (cfg.source == "net") {
-    // music=1: Spotify is channel 0, the music folders follow. With VI-Patch: on its Custom
-    // radio (we write folders.txt as VI-Patch's player would; L3 switches). Without it
-    // (sink=native vipatch=0): on our station, L2+R2 switches, the choice is remembered.
+    // Spotify is input 0; with music=1 your music folders follow (L2+R2 on the wheel switches,
+    // the choice is remembered for the next start). The switch also decides what the Spotify
+    // input shows when there's nothing to play.
     std::unique_ptr<sr::MusicLibrary> lib;
     std::unique_ptr<sr::FilePlayer> files;
     std::unique_ptr<sr::OnlineCovers> covers;  // before sw: its art thread may still use it while sw stops
     std::unique_ptr<sr::StationSwitch> sw;
     std::thread filesThread;
     std::vector<sr::MetadataSink*> spotifyMeta = meta;
-    const bool ownChannels = native && !vipatch;
     const std::string lastChannel = std::string(sr::kDataDir) + "/last-channel.txt";
-    if (cfg.music && (vipatch || ownChannels)) {
+    if (native) {
       const std::string coverPath = std::string(sr::kDataDir) + "/spotify-cover.rgba";
       std::string last;
       std::vector<uint8_t> lastCover;
@@ -294,35 +235,31 @@ int main(int argc, char** argv) {
       std::vector<std::string> usb;
       for (int u = 0; u < 8; ++u) usb.push_back("/mnt/usb" + std::to_string(u) + "/radio");
       lib = std::make_unique<sr::MusicLibrary>();
-      if (ownChannels) lib->setRootName(cfg.localName);
-      lib->scan(cfg.radioDir, usb, cfg.spotifyFolder, lastCover);
+      lib->setRootName(cfg.localName);
+      if (!cfg.music) usb.clear();
+      lib->scan(cfg.music ? cfg.radioDir : std::string(), usb, cfg.spotifyFolder, lastCover);
+      int playable = 0;
       for (size_t k = 0; k < lib->folders().size(); ++k) {
         const auto& f = lib->folders()[k];
-        sr::logf("radio: folder %zu \"%s\": %s, picture %s", k, f.shown.c_str(),
+        playable += f.spotify || !f.tracks.empty();
+        sr::logf("radio: input %zu \"%s\": %s, picture %s", k, f.shown.c_str(),
                  f.spotify ? "Spotify" : (std::to_string(f.tracks.size()) + " songs").c_str(),
-                 f.cover.empty() ? "VI icon" : "yes");
+                 f.cover.empty() ? "none" : "yes");
       }
-      std::string err;
-      if (vipatch && !lib->writeForVipatch(err)) sr::logf("radio: %s", err.c_str());
       sr::StationSwitch::Display show;
-      if (vipatch) {
-        show.setName = [vipatch](const std::string& n) { vipatch->setStation(n); };
-        show.setBoostDb = [vipatch](float db) { vipatch->setBoostDb(db); };
-        show.folderPicture = [vipatch](const std::vector<uint8_t>&) { vipatch->clearCover(); };  // VI-Patch shows it
-      } else {
-        show.setName = [native](const std::string& n) { native->setChannel(n); };
-        show.setBoostDb = [native](float db) { native->setBoostDb(db); };
-        show.folderPicture = [native](const std::vector<uint8_t>& c) { native->setFolderPicture(c); };
-        int playable = 0;
-        for (const auto& f : lib->folders()) playable += f.spotify || !f.tracks.empty();
-        native->setChannelCount(playable);
-        sr::logf("radio: %d channel(s) on our station; L2+R2 switches", playable);
-      }
+      show.setName = [native](const std::string& n) { native->setChannel(n); };
+      show.setBoostDb = [native](float db) { native->setBoostDb(db); };
+      show.folderPicture = [native](const std::vector<uint8_t>& c) { native->setFolderPicture(c); };
+      show.setSkippable = [native](bool on) { native->setSkippable(on); };
+      native->setChannelCount(playable);
+      sr::logf("radio: %d input(s) on our station; L2+R2 switches", playable);
       files = std::make_unique<sr::FilePlayer>(*lib, [&](const sr::NowPlaying& np) {
         if (auto* s = stations.load()) s->onFileTrack(np);
       });
       sw = std::make_unique<sr::StationSwitch>(*lib, *files, pipe, meta, std::move(show),
                                                sr::StationSwitch::Gains{cfg.boostDb, cfg.musicBoostDb}, coverPath);
+      const std::string device = soloistDeviceName();
+      sw->setConnectHint(device.empty() ? "Pick this console in Spotify" : "In Spotify, play on \"" + device + "\"");
       spotifyMeta = {&sw->spotifyMeta()};
       filesThread = std::thread([&] { files->run(pipe, g_running); });
     }
@@ -337,7 +274,7 @@ int main(int argc, char** argv) {
     }
     if (sw) {
       sw->setSpotify(spotify, &net.muted);
-      if (ownChannels && cfg.onlineCovers) {
+      if (cfg.onlineCovers) {
         if (cfg.dns.empty()) {
           sr::logf("radio: online_covers=1 needs dns= in config.txt: no online covers");
         } else {
@@ -356,18 +293,9 @@ int main(int argc, char** argv) {
                    cfg.coverSource.c_str());
         }
       }
-      if (ownChannels) {
-        sw->setRememberPath(lastChannel);
-        sw->start(lib->startFolder(lastChannel));
-      } else {
-        sw->start(lib->startFolder());
-      }
+      sw->setRememberPath(lastChannel);
+      sw->start(lib->startFolder(lastChannel));
       stations = sw.get();
-      // A new game starts on VI-Patch's last-folder.txt choice: follow it.
-      if (vipatch)
-        vipatch->setOnRingReady([&] {
-          if (auto* s = stations.load()) s->selectFolder(lib->startFolder());
-        });
       target = sw.get();
     } else {
       target = spotify;
@@ -375,10 +303,8 @@ int main(int argc, char** argv) {
     net.run(pipe, g_running);
     target = nullptr;
     stations = nullptr;
-    if (vipatch) vipatch->setOnRingReady(nullptr);
     // The sink's input thread may be inside a wheel command that uses sw / files / link right
     // now: stop it (and the game side) before they go away. stop() is idempotent.
-    control.stop();
     sink->stop();
     if (filesThread.joinable()) filesThread.join();
     link.reset();
@@ -388,9 +314,7 @@ int main(int argc, char** argv) {
   g_running = false;
   if (quitWatcher.joinable()) quitWatcher.join();
   if (drain.joinable()) drain.join();
-  control.stop();
   sink->stop();
-  if (vipatchMeta) vipatchMeta->stop();
   sr::logf("stopped cleanly");
   return 0;
 }

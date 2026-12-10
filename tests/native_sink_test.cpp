@@ -252,23 +252,23 @@ int main() {
     s3.uninstall();
   }
 
-  // VI-Patch started while our mixer was in the slot and chained to it (slot = its hook, which
-  // calls our block). A new run must stay behind it, never point the slot at us (a loop).
+  // Another mod's hook started while our mixer was in the slot and chained to it (slot = its hook,
+  // which calls our block). A new run must stay behind it, never point the slot at us (a loop).
   {
-    const uint64_t viHook = B + 0xE802800;
-    g.put<uint64_t>(B + VT, viHook);
+    const uint64_t otherHook = B + 0xE802800;
+    g.put<uint64_t>(B + VT, otherHook);
     CHECK(g.get<uint64_t>(BLK + 0x1000) == B + GEN);   // our mixer still chains to GenerateFrame
     CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 0);  // disabled by the uninstall
     NativeSink s4(g, k, sigs());
     s4.mapper().setTime([] { return g_clock; }, [&](double d) {
       g_clock += d;
-      g.put<uint32_t>(BLK + 0x1000 + 0x34, g.get<uint32_t>(BLK + 0x1000 + 0x34) + 57);  // VI-Patch calls us
+      g.put<uint32_t>(BLK + 0x1000 + 0x34, g.get<uint32_t>(BLK + 0x1000 + 0x34) + 57);  // the other hook calls us
     });
     PcmPipeline p4(48000, {48000, 2});
     CHECK(s4.prepare(p4));
     s4.step(350);
     CHECK(s4.installed());
-    CHECK(g.get<uint64_t>(B + VT) == viHook);           // slot untouched
+    CHECK(g.get<uint64_t>(B + VT) == otherHook);           // slot untouched
     CHECK(g.get<uint64_t>(BLK + 0x1000) == B + GEN);    // chain untouched (no loop)
     CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 1);   // enabled again
     CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);  // target
@@ -278,43 +278,11 @@ int main() {
     s4.step(350.01);
     CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x24) > g.get<uint32_t>(BLK + 0x1000 + 0x28));
     s4.uninstall();
-    CHECK(g.get<uint64_t>(B + VT) == viHook);
+    CHECK(g.get<uint64_t>(B + VT) == otherHook);
     CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x44) == 0);
     g.put<uint64_t>(B + VT, B + GEN);
   }
 
-  // fixed station (tests without the unlock)
-  {
-    FakeKernel k4;
-    FakeGame g4(k4);
-    setupGame(g4, k4);
-    NativeSink s4(g4, k4, sigs());
-    fakeTime(s4);
-    s4.setStation(31);
-    PcmPipeline p4(48000, {48000, 2});
-    CHECK(s4.prepare(p4));
-    s4.step(400);
-    CHECK(s4.installed());
-    CHECK(g4.get<uint32_t>(BLK + 0x1000 + 0x20) == 31);
-  }
-  {  // install gate (stage 1: VI-Patch hooks first): nothing happens until it opens
-    FakeKernel k11;
-    FakeGame g11(k11);
-    setupGame(g11, k11);
-    NativeSink s11(g11, k11, sigs());
-    fakeTime(s11);
-    bool open = false;
-    s11.setInstallGate([&]() -> const char* { return open ? nullptr : "waiting"; });
-    PcmPipeline p11(48000, {48000, 2});
-    CHECK(s11.prepare(p11));
-    s11.step(1100);
-    CHECK(!s11.installed());
-    CHECK(g11.bootRuns == 0);
-    CHECK(g11.get<uint64_t>(B + VT) == B + GEN);
-    open = true;
-    s11.step(1103.1);
-    CHECK(s11.installed());
-  }
   {  // takeover on, but a signature file without its values: refuses to start, writes nothing
     FakeKernel k12;
     FakeGame g12(k12);
@@ -347,24 +315,6 @@ int main() {
     s13.uninstall();
     CHECK(g13.get<uint64_t>(B + VT) == B + GEN);
   }
-  {  // the tuned station ([mgr+0xF68] -> sound id at +8); waits while nothing is tuned
-    FakeKernel k10;
-    FakeGame g10(k10);
-    setupGame(g10, k10);
-    NativeSink s10(g10, k10, sigs());
-    fakeTime(s10);
-    s10.setStation(NativeSink::kTunedStation);
-    PcmPipeline p10(48000, {48000, 2});
-    CHECK(s10.prepare(p10));
-    s10.step(1000);
-    CHECK(!s10.installed());
-    const uint64_t mgr = 0x1000000000ull;
-    g10.put<uint64_t>(mgr + 0xF68, mgr + 0x2000);  // station 0 (sound id 13)
-    s10.step(1003.1);
-    CHECK(s10.installed());
-    CHECK(g10.get<uint32_t>(BLK + 0x1000 + 0x20) == 13);
-  }
-
   // refusals: nothing is left installed or half-written
   {  // the lookup disagrees with the game's imports
     FakeKernel k5;

@@ -1,6 +1,6 @@
 #pragma once
 // Everything game-specific lives behind these two interfaces. The Spotify
-// side never knows whether audio goes to VI-Patch, a TCP socket, or /dev/null.
+// side never knows whether audio goes into the game, a TCP socket, or /dev/null.
 #include <atomic>
 #include <memory>
 #include <string>
@@ -32,6 +32,8 @@ class MetadataSink {
   virtual void onPlaybackState(bool playing) { (void)playing; }
   // 128x128 RGBA (kIconBytes) album art for the current track.
   virtual void onCoverArt(const std::vector<uint8_t>& rgba) { (void)rgba; }
+  // The source's connection (Soloist); sources without one never call it (= Ready).
+  virtual void onLink(SourceLink link) { (void)link; }
 };
 
 // Streams raw s16le stereo over TCP at real-time pace — emulates a game that
@@ -54,9 +56,9 @@ class TcpDebugSink final : public PcmSink {
   std::thread thread_;
 };
 
-// VipatchSink (the real game hook) lives in vipatch_sink.hpp.
+// NativeSink (the game) lives in native_sink.hpp.
 
-// Fallback HUD: system toast on track change (works with no game integration).
+// System toast on track change (with sink=tcp, where there is no station to show it).
 class NotificationMetadataSink final : public MetadataSink {
  public:
   void onNowPlaying(const NowPlaying& np) override;

@@ -1,4 +1,4 @@
-// Music folders next to Spotify: decoders + tags, the VI-Patch folder list, and the
+// Music folders next to Spotify: decoders + tags, the folder list, and the
 // Spotify <-> folder switch (controls, labels, audio).
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,6 +20,7 @@
 #include "source/audio_decoder.hpp"
 #include "source/file_player.hpp"
 #include "source/music_library.hpp"
+#include "art/no_artwork.hpp"
 #include "source/station_switch.hpp"
 
 using namespace sr;
@@ -135,7 +136,6 @@ static std::string makeRadio() {
   writeText(r + "/Chill/station.txt", "# my station\n\n  Chill|Vibes  \n");
   writeText(r + "/Spotify/station.txt", "My Spotify\n");
   writeText(r + "/Empty/readme.txt", "no music here");
-  writeText(r + "/covers/9.rgba", "stale");
   writeText(r + "/radio.txt", "mode=car\nshuffle=0\nvolume=100\n");
   return r;
 }
@@ -147,24 +147,18 @@ static void testLibrary(const std::string& r) {
   CHECK(f.size() == 3);
   if (f.size() != 3) return;
   CHECK(f[0].spotify && f[0].shown == "My Spotify" && f[0].tracks.empty() && f[0].cover.empty());
-  CHECK(f[1].name == "Custom" && f[1].tracks.size() == 1);
-  CHECK(f[2].name == "Chill" && f[2].shown == "Chill/Vibes" && f[2].tracks.size() == 2);
+  CHECK(f[1].name == "Local" && f[1].shown == "Local" && f[1].tracks.size() == 1);
+  CHECK(f[2].name == "Chill" && f[2].shown == "Chill|Vibes" && f[2].tracks.size() == 2);
   CHECK(f[2].cover.size() == kIconBytes);
   CHECK(!lib.settings().shuffle && lib.settings().tags);
-  std::string err;
-  CHECK(lib.writeForVipatch(err));
-  std::string list;
-  CHECK(readFile(r + "/folders.txt", list));
-  CHECK(list == "3\n0|1|0|My Spotify\n1|1|0|Custom\n2|2|1|Chill/Vibes\n");
-  struct stat st;
-  CHECK(stat((r + "/covers/2.rgba").c_str(), &st) == 0 && size_t(st.st_size) == kIconBytes);
-  CHECK(stat((r + "/covers/0.rgba").c_str(), &st) != 0);
-  CHECK(stat((r + "/covers/9.rgba").c_str(), &st) != 0);  // stale picture removed
-  CHECK(lib.startFolder() == 0);
-  writeText(r + "/last-folder.txt", "Chill/Vibes\n");
-  CHECK(lib.startFolder() == 2);
-  writeText(r + "/last-folder.txt", "Gone\n");
-  CHECK(lib.startFolder() == 0);
+  // the input to start on: the one remembered by name, if it can still play; else Spotify
+  const std::string last = r + "/last-channel.txt";
+  CHECK(lib.startFolder("") == 0 && lib.startFolder(last) == 0);
+  writeText(last, "Chill|Vibes\n");
+  CHECK(lib.startFolder(last) == 2);
+  writeText(last, "Gone\n");
+  CHECK(lib.startFolder(last) == 0);
+  std::remove(last.c_str());
   // The last album art stands in for the Spotify folder's picture.
   MusicLibrary lib2;
   std::vector<uint8_t> art(kIconBytes, 7);
@@ -173,11 +167,11 @@ static void testLibrary(const std::string& r) {
   rmdir((r + "/Spotify").c_str());
   lib2.scan(r, {}, "Spotify", art);
   CHECK(lib2.folders()[0].shown == "Spotify" && lib2.folders()[0].cover == art);
-  // Without VI-Patch the songs right in radio/ get our own name (local_name).
+  // local_name: the songs right in radio/ under another name
   MusicLibrary lib3;
-  lib3.setRootName("Local");
+  lib3.setRootName("Mine");
   lib3.scan(r, {}, "Spotify", {});
-  CHECK(lib3.folders().size() == 3 && lib3.folders()[1].name == "Local" && lib3.folders()[1].shown == "Local");
+  CHECK(lib3.folders().size() == 3 && lib3.folders()[1].name == "Mine" && lib3.folders()[1].shown == "Mine");
 }
 
 struct RecMeta : MetadataSink {
@@ -252,7 +246,7 @@ static void testSwitch(const std::string& r) {
   CHECK(sp.pauses == 1);
   CHECK(muted);
   CHECK(waitFor([&] { return out.last().title == "Flac Title"; }));
-  CHECK(out.last().album == "Chill/Vibes");
+  CHECK(out.last().album == "Chill|Vibes");
   CHECK(waitFor([&] { return pulled > 9600; }));
   CHECK(peak > 1000);
   sw.spotifyMeta().onNowPlaying({"Changed On Phone", "", "", "", "spotify:track:2", 0});  // hidden while away
@@ -294,6 +288,64 @@ static void testSwitch(const std::string& r) {
   consumer.join();
 }
 
+// What the Spotify input shows in each state: status lines + the idle picture + no Skip while
+// there's nothing to play, the song + its art otherwise, "(paused)" in the name; nothing is sent
+// again unless it changed.
+static void testSpotifyStates(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  FilePlayer files(lib, nullptr);
+  std::string name;
+  int names = 0, idlePics = 0, otherPics = 0;
+  bool skippable = true;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n, ++names; };
+  d.folderPicture = [&](const std::vector<uint8_t>& p) { ++(p == idlePicture() ? idlePics : otherPics); };
+  d.setSkippable = [&](bool on) { skippable = on; };
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  sw.setConnectHint("In Spotify, play on \"PS5 Radio\"");
+  std::atomic<bool> muted{false};
+  RecSpotify sp;
+  sw.setSpotify(&sp, &muted);
+  MetadataSink& m = sw.spotifyMeta();
+  m.onLink(SourceLink::Connecting);
+  sw.start(0);
+  CHECK(name == "Spotify" && out.last().title == "Starting..." && !skippable && idlePics == 2);  // (once before start)
+  m.onLink(SourceLink::Offline);
+  CHECK(out.last().title == "Offline" && out.last().artist == "Soloist isn't running" && idlePics == 2);
+  m.onLink(SourceLink::SignedOut);
+  CHECK(out.last().title == "Not signed in");
+  m.onLink(SourceLink::Ready);
+  CHECK(out.last().title == "Nothing playing" && out.last().artist == "In Spotify, play on \"PS5 Radio\"");
+  const size_t sent = out.np.size();
+  m.onLink(SourceLink::Ready);
+  m.onPlaybackState(false);
+  CHECK(out.np.size() == sent && name == "Spotify");  // nothing changed: nothing sent
+  // a song: its lines, Skip back; the picture waits for its art
+  m.onNowPlaying({"Song", "Artist", "", "", "spotify:track:1", 0});
+  m.onPlaybackState(true);
+  CHECK(out.last().title == "Song" && out.last().artist == "Artist" && skippable && name == "Spotify");
+  CHECK(out.covers == 0);
+  m.onCoverArt(std::vector<uint8_t>(kIconBytes, 9));
+  CHECK(out.covers == 1 && idlePics == 2);
+  // paused: the name says so, the song stays (sent once, not again)
+  const size_t before = out.np.size();
+  m.onPlaybackState(false);
+  CHECK(name == "Spotify (paused)" && out.np.size() == before);
+  m.onPlaybackState(true);
+  CHECK(name == "Spotify");
+  // Soloist drops: the status, the idle picture; back: the song and its art again
+  m.onLink(SourceLink::Connecting);
+  CHECK(out.last().title == "Starting..." && idlePics == 3 && !skippable);
+  m.onLink(SourceLink::Ready);
+  CHECK(out.last().title == "Song" && out.covers == 2 && skippable);
+  // nothing loaded any more: no stale song, the idle picture
+  m.onNowPlaying(NowPlaying{});
+  CHECK(out.last().title == "Nothing playing" && idlePics == 4 && !skippable && otherPics == 0);
+}
+
 int main(int argc, char** argv) {
   g_assets = argc > 1 ? argv[1] : "tests/assets/music";
   testDecoders();
@@ -301,6 +353,7 @@ int main(int argc, char** argv) {
   const std::string r = makeRadio();
   testLibrary(r);
   testSwitch(r);
+  testSpotifyStates(r);
   std::system(("rm -rf '" + r.substr(0, r.rfind('/')) + "'").c_str());
   if (g_fail) {
     std::fprintf(stderr, "%d check(s) failed\n", g_fail);

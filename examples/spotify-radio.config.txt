@@ -11,9 +11,8 @@ soloist_ws=127.0.0.1:9090
 music=1
 local_name=Local
 
-# ---- where it plays: our own mixer and station in the game, no VI-Patch ----
+# ---- where it plays: our own mixer and station in the game ----
 sink=native
-vipatch=0
 radio_station=thrillbilly
 
 # ---- sound ----
