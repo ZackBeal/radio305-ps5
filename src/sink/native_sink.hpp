@@ -17,7 +17,9 @@
 // VI-Patch's (stage 1) or, with setTakeover(true), ours: StationTakeover (src/game/), which
 // this sink then also feeds with the track info (it is a MetadataSink too).
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -31,6 +33,7 @@
 #include "../game/game_memory.hpp"
 #include "../game/sig_values.hpp"
 #include "../game/station_takeover.hpp"
+#include "../game/trigger_gesture.hpp"
 #include "sinks.hpp"
 
 namespace sr {
@@ -74,6 +77,11 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // MetadataSink: the song shown under the channel name (takeover only).
   void onNowPlaying(const NowPlaying& np) override;
   StationTakeover::Status takeoverStatus() const { return tkStatus_; }
+  // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel
+  // (TriggerGesture). The handler runs on its own thread, never on the audio one.
+  void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
+  // Channels behind the station (> 1 adds the L2+R2 hint to the station's text).
+  void setChannelCount(int n) { channels_ = n; ++textGen_; }
   bool installed() const { return block_ != 0; }
   bool offAir() const { return offAir_; }
 
@@ -96,8 +104,11 @@ class NativeSink final : public PcmSink, public MetadataSink {
     uint64_t vt = 0, gen = 0, mixer = 0, pool = 0, engine = 0, tick = 0, mgr = 0, count = 0, list = 0, asset = 0;
     uint64_t bssEnd = 0, gotMprot = 0, gotErr = 0;
     uint64_t wheel = 0, callbacks = 0, currentTrack = 0, tCount = 0, tBitmap = 0, tPool = 0, tStride = 0;  // takeover
+    uint64_t pad0 = 0, padHeld = 0, cbVtable = 0;                                                         // input
   };
   void stepTakeover(double now);
+  void pollInput(double now);
+  bool wheelOnOurs();
   bool resolve();
   bool install(double now);
   bool writeFrames(const int16_t* f, uint32_t n);
@@ -118,7 +129,18 @@ class NativeSink final : public PcmSink, public MetadataSink {
   const char* tkWhy_ = nullptr;
   std::mutex textMu_;  // the track info, from the metadata threads
   std::string channel_ = "Spotify", title_, artist_;
-  uint64_t textGen_ = 1, tkTextGen_ = 0;
+  std::atomic<uint64_t> textGen_{1};
+  uint64_t tkTextGen_ = 0;
+  std::atomic<int> channels_{1};
+  // input: polled from the sink thread, handled on inputThread_
+  TriggerGesture gesture_;
+  double nextPoll_ = 0;
+  bool wasOpen_ = false;
+  std::function<void(TriggerGesture::Event)> onInput_;
+  std::thread inputThread_;
+  std::mutex inputMu_;
+  std::condition_variable inputCv_;
+  std::deque<TriggerGesture::Event> inputQ_;
   std::function<const char*()> gate_;
   PcmPipeline* pipe_ = nullptr;
   std::thread thread_;

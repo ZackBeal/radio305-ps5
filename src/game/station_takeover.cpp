@@ -35,16 +35,19 @@ StationTakeover::StationTakeover(GameMemory& mem, const TakeoverAddrs& a, uint64
   want_ = format("Spotify", "", "");
 }
 
-std::string StationTakeover::format(const std::string& channel, const std::string& title, const std::string& artist) {
+std::string StationTakeover::format(const std::string& channel, const std::string& title, const std::string& artist,
+                                    const std::string& hint) {
   std::string s = clean(channel);
   if (s.empty()) s = "Spotify";
   for (const std::string& f : {clean(title), clean(artist)})
     if (!f.empty()) s += "~n~" + f;
+  if (!hint.empty()) s += "~n~~n~" + hint;  // an empty line keeps the buttons apart from the song
   return s;
 }
 
-void StationTakeover::setText(const std::string& channel, const std::string& title, const std::string& artist) {
-  want_ = format(channel, title, artist);
+void StationTakeover::setText(const std::string& channel, const std::string& title, const std::string& artist,
+                              const std::string& hint) {
+  want_ = format(channel, title, artist, hint);
 }
 
 bool StationTakeover::save() { return m_.write(block_ + kOffState, &s_, sizeof s_); }

@@ -52,8 +52,10 @@ class StationTakeover {
 
   StationTakeover(GameMemory& mem, const TakeoverAddrs& a, uint64_t block, uint32_t stationHash);
 
-  // What our station shows. Sink thread only (step() writes it to the game).
-  void setText(const std::string& channel, const std::string& title, const std::string& artist);
+  // What our station shows. Sink thread only (step() writes it to the game). hint: our own line
+  // under an empty one, kept as it is (game markup allowed, e.g. ~INPUT_SCRIPT_RT~ glyphs).
+  void setText(const std::string& channel, const std::string& title, const std::string& artist,
+               const std::string& hint = "");
   Status step(double now);
   // Everything back: text pointers, the hook, the unlock (waits up to wheelWaitS for the wheel
   // to be closed; if it stays open the station stays on the wheel, playing its own music).
@@ -61,8 +63,10 @@ class StationTakeover {
   const char* why() const { return why_; }
   uint64_t station() const { return st_; }
 
-  // "channel~n~title~n~artist", made safe for the game's text format ('~' starts its markup).
-  static std::string format(const std::string& channel, const std::string& title, const std::string& artist);
+  // "channel~n~title~n~artist[~n~~n~hint]"; channel, title and artist made safe for the game's
+  // text format ('~' starts its markup).
+  static std::string format(const std::string& channel, const std::string& title, const std::string& artist,
+                            const std::string& hint = "");
 
   // = our saved state at block + kOffState
   struct Saved {

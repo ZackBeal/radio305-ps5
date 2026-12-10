@@ -131,6 +131,10 @@ add_executable(station_takeover_test tests/station_takeover_test.cpp src/game/st
 target_include_directories(station_takeover_test PRIVATE src)
 add_test(NAME station_takeover COMMAND station_takeover_test)
 
+add_executable(trigger_gesture_test tests/trigger_gesture_test.cpp)
+target_include_directories(trigger_gesture_test PRIVATE src)
+add_test(NAME trigger_gesture COMMAND trigger_gesture_test)
+
 add_executable(bc7_test tests/bc7_test.cpp src/art/bc7.cpp src/art/cover_art.cpp src/platform/platform.cpp)
 target_include_directories(bc7_test PRIVATE src)
 add_test(NAME bc7 COMMAND bc7_test ${CMAKE_SOURCE_DIR}/tests/assets/cover_src.jpg)

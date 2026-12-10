@@ -333,7 +333,7 @@ int main() {
     NativeSink s13(g13, k13,
                    sigs("radio_mgr.wheel=0x964\nradio_mgr.callbacks=0xd78\nstation_current_track=0x1b482b0\n"
                         "text_store.count=0xa0000\ntext_store.bitmap=0xa0008\ntext_store.pool=0xa0010\n"
-                        "text_store.stride=0xa0018\n"));
+                        "text_store.stride=0xa0018\npad0=0xadb0000\npad.held=0x30\ncallback_vtable=0xa2ee5a8\n"));
     fakeTime(s13);
     s13.setTakeover(true);
     PcmPipeline p13(48000, {48000, 2});

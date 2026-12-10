@@ -119,6 +119,10 @@ int main(int argc, char** argv) {
   }
 #endif
 
+  // what the controls act on (set once the source runs)
+  std::atomic<sr::Controllable*> target{nullptr};
+  std::atomic<sr::StationSwitch*> stations{nullptr};  // music=1: Spotify + VI-Patch's music folders
+
   // ---- sink ----
   std::unique_ptr<sr::GameMemory> gameMem, nativeMem;
   std::unique_ptr<sr::GameKernel> gameKernel;
@@ -161,6 +165,13 @@ int main(int argc, char** argv) {
       }
       native->setTakeover(true);
       native->setStationHash(cfg.radioStation);
+      native->setOnInput([&target](sr::TriggerGesture::Event e) {  // the wheel's L2 / R2 on our station
+        auto* t = target.load();
+        if (!t) return;
+        if (e == sr::TriggerGesture::Event::Next) t->next();
+        else if (e == sr::TriggerGesture::Event::Previous) t->previous();
+        else sr::logf("native: L2+R2: only one channel so far (Spotify)");
+      });
       sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x unlocked, named and labelled by us (no VI-Patch)",
                cfg.volume, cfg.boostDb, cfg.radioStation);
     } else {
@@ -204,8 +215,6 @@ int main(int argc, char** argv) {
   }
 
   // ---- controls from VI-Patch (R2/L2 on the wheel, Radio On/Off, volume) ----
-  std::atomic<sr::Controllable*> target{nullptr};
-  std::atomic<sr::StationSwitch*> stations{nullptr};  // music=1: Spotify + VI-Patch's music folders
   sr::VipatchControl control;
   if (vipatch) {
     sr::VipatchControl::Handlers h;

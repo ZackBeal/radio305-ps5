@@ -53,7 +53,8 @@ bool NativeSink::resolve() {
     } tk[] = {{"radio_mgr.wheel", &a_.wheel},          {"radio_mgr.callbacks", &a_.callbacks},
               {"station_current_track", &a_.currentTrack}, {"text_store.count", &a_.tCount},
               {"text_store.bitmap", &a_.tBitmap},      {"text_store.pool", &a_.tPool},
-              {"text_store.stride", &a_.tStride}};
+              {"text_store.stride", &a_.tStride},      {"pad0", &a_.pad0},
+              {"pad.held", &a_.padHeld},               {"callback_vtable", &a_.cbVtable}};
     for (const auto& x : tk)
       if (!sigs_.get(x.n, *x.v)) {
         logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
@@ -246,11 +247,64 @@ void NativeSink::stepTakeover(double now) {
   }
   {
     std::lock_guard<std::mutex> l(textMu_);
-    if (tkTextGen_ != textGen_) tk_->setText(channel_, title_, artist_), tkTextGen_ = textGen_;
+    if (tkTextGen_ != textGen_) {
+      // the trigger hint with the game's own glyphs, as VI-Patch shows it (only when we handle them)
+      std::string hint;
+      if (onInput_)
+        hint = channels_ > 1 ? "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Channel"
+                             : "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip song";
+      tk_->setText(channel_, title_, artist_, hint);
+      tkTextGen_ = textGen_;
+    }
   }
   tkStatus_ = tk_->step(now);
   if (tk_->why() != tkWhy_ && tk_->why()) logf("native: station takeover: %s", tk_->why());
   tkWhy_ = tk_->why();
+}
+
+// The radio wheel is open (its script's station callback is registered: count > 0 and an entry
+// of the callback class; none for the weapon wheel, phone, map or pause menu) and our station is
+// the one tuned / highlighted in it ([mgr+0xF68]).
+bool NativeSink::wheelOnOurs() {
+  uint64_t mgr = 0, arr = 0, tuned = 0;
+  uint32_t count = 0;
+  if (!tk_ || !tk_->station() || !mem_.read(kModuleBase + a_.mgr, &mgr, 8) || !mgr ||
+      !mem_.read(mgr + a_.callbacks + 0x14, &count, 4) || !count || count > 16 ||
+      !mem_.read(mgr + a_.callbacks + 0x18, &arr, 8) || !arr)
+    return false;
+  uint64_t ent[4] = {};
+  const uint32_t n = std::min<uint32_t>(count, 4);
+  if (!mem_.read(arr, ent, 8 * size_t(n))) return false;
+  bool open = false;
+  for (uint32_t i = 0; i < n && !open; ++i) {
+    uint64_t vt = 0;
+    open = ent[i] && mem_.read(ent[i], &vt, 8) && vt == kModuleBase + a_.cbVtable;
+  }
+  return open && mem_.read(mgr + kOffTuned, &tuned, 8) && tuned == tk_->station();
+}
+
+// Every 20 ms with the station ours: the wheel state, and the pad only while it matters.
+void NativeSink::pollInput(double now) {
+  if (!onInput_ || now < nextPoll_) return;
+  nextPoll_ = now + 0.02;
+  const bool open = tkStatus_ == StationTakeover::Status::Active && wheelOnOurs();
+  if (open != wasOpen_) logf("native: radio wheel %s on our station", open ? "open" : "closed");
+  wasOpen_ = open;
+  if (!open && !gesture_.active()) {
+    gesture_.feed(int64_t(now * 1000), false, 0);
+    return;
+  }
+  uint32_t held = 0;
+  mem_.read(kModuleBase + a_.pad0 + a_.padHeld, &held, 4);
+  const TriggerGesture::Event e = gesture_.feed(int64_t(now * 1000), open, held);
+  if (e == TriggerGesture::Event::None) return;
+  static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next channel"};
+  logf("native: wheel %s", kName[int(e)]);
+  {
+    std::lock_guard<std::mutex> l(inputMu_);
+    if (inputQ_.size() < 8) inputQ_.push_back(e);
+  }
+  inputCv_.notify_one();
 }
 
 void NativeSink::uninstall() {
@@ -335,7 +389,7 @@ void NativeSink::step(double now) {
     }
     lastCalls_ = calls, lastTick_ = tick;
   }
-  if (takeover_) stepTakeover(now);
+  if (takeover_) stepTakeover(now), pollInput(now);
   if (gainDirty_.exchange(false)) {
     const float g = float(volume_.load()) / 100.0f / 32768.0f;
     mem_.write(block_ + kOffState + offsetof(MixerState, gain), &g, 4);
@@ -392,6 +446,20 @@ bool NativeSink::prepare(PcmPipeline& pipe) {
 bool NativeSink::start(PcmPipeline& pipe) {
   if (!prepare(pipe)) return false;
   running_ = true;
+  if (onInput_)
+    inputThread_ = std::thread([this] {  // wheel commands (e.g. Soloist's next) off the audio thread
+      std::unique_lock<std::mutex> l(inputMu_);
+      while (running_) {
+        inputCv_.wait(l, [this] { return !running_ || !inputQ_.empty(); });
+        while (running_ && !inputQ_.empty()) {
+          const TriggerGesture::Event e = inputQ_.front();
+          inputQ_.pop_front();
+          l.unlock();
+          onInput_(e);
+          l.lock();
+        }
+      }
+    });
   thread_ = std::thread([this] {
     while (running_) {
       step(steadyNow());
@@ -405,6 +473,11 @@ bool NativeSink::start(PcmPipeline& pipe) {
 
 void NativeSink::stop() {
   if (!running_.exchange(false)) return;
+  {
+    std::lock_guard<std::mutex> l(inputMu_);
+  }
+  inputCv_.notify_all();
+  if (inputThread_.joinable()) inputThread_.join();
   if (thread_.joinable()) thread_.join();
 }
 
