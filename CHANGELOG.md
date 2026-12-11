@@ -4,8 +4,15 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-11
+
+First public release. Tested on one console (firmware 4.03) with GTA VI PPSA38500 01.002.001.
+
+### Added
+- README: how it works (audio-flow diagram) and the planned inputs (YouTube, internet radio).
+
 ### Changed
-- Moved the Soloist loader to the `slx-ps5` submodule, pinned to v0.1.1. Its fake-libpulse tests now run in that repository; Radio 305 has 17 host suites.
+- Moved the Soloist loader to the `slx-ps5` submodule, pinned to v0.1.2. Its fake-libpulse tests now run in that repository; Radio 305 has 17 host suites.
 - Added per-file GPL-3.0-or-later notices to original source files.
 - Updated installation documentation, branding and playback screenshots.
 - Audio TCP listeners bind to loopback by default. Use `net_bind` for the optional PC bridge or remote debug output.
