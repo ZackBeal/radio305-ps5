@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // radio-probe.elf: READ-ONLY check of the GTA VI signature table against the running
 // game (phase 2 of docs/history/native-radio-plan.md). Writes nothing to the game.
 //

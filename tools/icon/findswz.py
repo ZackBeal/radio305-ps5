@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # findswz.py IN: find the bit interleave of the 16x16-block tile swizzle (and the tile order)
 # that makes neighbouring 4x4 blocks fit best. Blocks are decoded once by Pillow (as a 4-px
 # wide strip), then placements are scored by edge differences.

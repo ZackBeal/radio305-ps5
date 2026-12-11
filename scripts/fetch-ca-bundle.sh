@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Puts the pinned Mozilla CA bundle (from curl.se) at
 # third_party/ca-bundle/cacert.pem, unless it is already there. The download
 # is checked against its SHA-256 before it is kept.

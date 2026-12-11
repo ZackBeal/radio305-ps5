@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // sink=native: our own audio path into GTA VI's radio, without ever stopping the game (see
 // docs/gta6-radio-re.md and docs/history/native-radio-plan.md).

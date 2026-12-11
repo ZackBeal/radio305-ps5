@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // The payload SDK's kernel read/write (kernel_copyin/out, and everything built on it:
 // kernel_proc_copyin/out's physical fallback, kernel_get/set_vmem_protection, ucred and dynlib

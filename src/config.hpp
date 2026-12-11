@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Settings. elfldr can't pass argv, so on the console they come from <kDataDir>/config.txt
 // (key=value, # comments; unknown keys are logged and ignored). On host, --key value overrides.

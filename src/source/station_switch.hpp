@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Routes our station between Spotify (folder 0) and the music folders (the "inputs"). L2+R2
 // on the wheel picks the next one (nextFolder); from then on next/prev/pause go to that

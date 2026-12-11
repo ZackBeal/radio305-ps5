@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // NativeSink + BlockMapper against a fake game: the bootstrap's one-shot mmap, install with live
 // slot writes, ring feed, flush, other hooks (bypassing us or calling us), game restart, block
 // reuse, an orphaned mixer, uninstall, and the cases that must refuse.

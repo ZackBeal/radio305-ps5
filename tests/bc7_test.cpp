@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // BC7 mode-6 encoder + the game's icon layout. Optional argv[2]: write an encoded 256x256 test
 // icon there, for an independent decode (Pillow, scratch tool untile.py "row ps5").
 #include <cmath>

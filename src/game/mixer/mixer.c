@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* Our mixer, run inside GTA VI as slot 0 of the radio wave player's vtable (see
  * docs/gta6-radio-re.md). It lives in a block the probe allocates in the game (remote mmap),
  * linked flat: code at +0, state at +0x1000, float block at +0x2000, ring at +0x4000.

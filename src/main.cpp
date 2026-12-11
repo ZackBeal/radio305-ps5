@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // radio305-core.elf: Spotify (Soloist) and your music on a GTA VI radio station.
 //
 // Settings: <kDataDir>/config.txt (every key is documented in config.hpp); on host also

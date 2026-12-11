@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Our own RWX block inside the game, made without stopping it (docs/gta6-radio-re.md,
 // "Our own block, no ptrace"; proven live by radio-probe bootmap, 2026-12-09):

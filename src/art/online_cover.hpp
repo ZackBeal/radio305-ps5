@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Album art for local songs that carry none, looked up online by artist and title (opt-in:
 // online_covers=1, since it sends both to the service). Two sources (cover_source=):

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // TriggerGesture: L2 / R2 / L2+R2 on release, only from a press with the wheel open on our
 // station, debounced release, long holds dropped, quick taps each count, triggers held when the
 // wheel opens.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Everything game-specific lives behind these two interfaces. The Spotify
 // side never knows whether audio goes into the game, a TCP socket, or /dev/null.

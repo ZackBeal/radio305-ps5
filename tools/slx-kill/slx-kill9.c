@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // One-off: stop a running slx.elf that predates its quit-file support. Matches only
 // "payload.elf" processes with >= 10 threads and > 120 MB of address space (the
 // Soloist loader; radio305-core.elf has a handful of threads), never itself.

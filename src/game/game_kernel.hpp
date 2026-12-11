@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Kernel-side help for the process GameMemory is attached to (PS5: kstuff through the payload
 // SDK). Nothing here stops the game: ptrace stops break GTA VI (docs/gta6-radio-re.md).

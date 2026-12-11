@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Glue between the sources (push, s16 stereo) and the sink (pull, the sink's rate).
 // Backpressure: when the sink stops pulling (pause menu, loading), pushInput() returns

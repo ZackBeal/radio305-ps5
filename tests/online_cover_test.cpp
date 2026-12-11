@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // OnlineCovers with a fake fetch: the MusicBrainz search URL, release groups from its answer
 // (confident matches only, official albums first, each once), the Cover Art Archive URL, 404 =
 // the next release group, the cache (a hit, a miss remembered), offline = not cached and a pause.

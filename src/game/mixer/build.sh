@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Builds the in-game mixer as a flat image and writes mixer_bin.h (radio-probe embeds it).
 set -euo pipefail
 d=$(cd "$(dirname "$0")" && pwd)

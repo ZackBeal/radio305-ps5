@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // cpu-sample.elf: read-only CPU/memory sampler. Every 30 s for 20 minutes it logs
 // each busy process's CPU use over the interval (percent of one hardware thread; 8 cores x 2 = 1600%)
 // and resident memory, to /data/radio305/launcher/cpu.log. Our processes are labelled from their

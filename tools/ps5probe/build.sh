@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Builds ps5probe.elf (with target.elf embedded) using the pinned PS5 payload SDK.
 set -euo pipefail
 # Local paths (SDK, VM) can go in .env.local at the repo root (git-ignored).

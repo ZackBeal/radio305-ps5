@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Small network helpers for the console (no libc resolver there): TCP connect with a real
 // timeout, an A-record lookup against a given DNS server, and an HTTP GET that can do HTTPS

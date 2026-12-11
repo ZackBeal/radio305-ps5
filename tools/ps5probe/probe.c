@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // ps5probe: can the PS5 host Soloist the way we plan? Three console-only questions:
 //  1. Can a payload map ~24 MB and execute code from it (Soloist's code segment)?
 //  2. Does a payload's own thread-local block (PT_TLS) of Soloist's exact size and

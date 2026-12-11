@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // kill-pid.elf: SIGKILL the pid in /data/radio305/launcher/kill-pid.txt, but only if it is one of our
 // payloads ("payload.elf"); logs to /data/radio305/launcher/kill-pid.log.
 #include <signal.h>

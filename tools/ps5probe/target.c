@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // ps5probe target: makes the same raw Linux system call Soloist makes at startup
 // (mmap = Linux syscall 9) every 200 ms and logs what comes back. Without a
 // supervisor, FreeBSD reads 9 as link(NULL, ...) and fails harmlessly with EFAULT.

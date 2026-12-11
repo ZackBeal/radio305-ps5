@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // The inputs of our station: Spotify first, then your music. radio_dir (default
 // /data/radio305/music; /data/vi-patch/radio is still scanned if present) and /mnt/usb0..7/radio: the songs

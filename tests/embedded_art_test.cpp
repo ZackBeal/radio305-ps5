@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // Embedded cover pictures from hand-built tags: ID3v2.3 APIC (another picture first, the front
 // cover wins), ID3v2.4 with a data length indicator and frame unsynchronisation, ID3v2.2 PIC,
 // UTF-16 descriptions, FLAC PICTURE blocks, files on disk (MP3 and FLAC), broken sizes.

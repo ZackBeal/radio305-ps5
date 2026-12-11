@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # dis.sh EBOOT VA [BYTES]: disassemble code at a module-relative VA (text segment: file = VA + 0x4000
 # in the 01.002.001 eboot; the section headers are bogus, so llvm-objdump refuses the file).
 set -euo pipefail

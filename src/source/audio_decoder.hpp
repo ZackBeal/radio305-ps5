@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Local music files (MP3, FLAC, OGG Vorbis, WAV) for the music folders (dr_libs, stb_vorbis).
 #include <cstddef>

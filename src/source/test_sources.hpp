@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Non-Spotify sources for bring-up: a 440 Hz tone and a looping WAV file. Both push
 // into the pipeline exactly like a real source (partial accepts, backpressure)

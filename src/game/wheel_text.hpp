@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // One line of text for the radio wheel (a channel name, a song title, an artist), from whatever
 // a tag, a file name or Spotify gave us:

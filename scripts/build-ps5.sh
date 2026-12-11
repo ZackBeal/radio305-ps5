@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Cross-build radio305-core.elf with the pinned ps5-payload-sdk (v0.50, see docs/BUILDING.md).
 # Output: dist/radio305-core.elf + dist/radio305-core.elf.sha256
 set -euo pipefail

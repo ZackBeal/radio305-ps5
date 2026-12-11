@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // TLS for net::httpGet (mbedTLS 3.6, SR_WITH_TLS): the server's certificate chain is checked
 // against a CA bundle (PEM) and its name against the host; TLS 1.2 / 1.3.

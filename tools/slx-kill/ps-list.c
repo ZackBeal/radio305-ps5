@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // List processes (pid, name, threads, VM size) to /data/soloist/ps.log. Read-only.
 #include <stdio.h>
 #include <stdlib.h>

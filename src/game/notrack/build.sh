@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Assembles the "no track" stub (notrack.s) into a flat 0x100-byte image and writes notrack_bin.h.
 set -euo pipefail
 d=$(cd "$(dirname "$0")" && pwd)

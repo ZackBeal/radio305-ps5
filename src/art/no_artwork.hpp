@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // The picture for a song with no cover anywhere (no embedded art, no folder picture): a soft grey
 // gradient with a grey double note, drawn here (our own design, no image file), 128x128 RGBA like

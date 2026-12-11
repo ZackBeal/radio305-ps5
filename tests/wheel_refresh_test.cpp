@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // WheelRefresh against a fake game: the queued-script-event manager with the wheel's queue in
 // its second bucket, the radio manager's wheel list. Checked: nothing while the wheel is closed
 // or busy, the slot lookup, the quiet rules (queue, pad, L2 / R2), the wheel's last event must

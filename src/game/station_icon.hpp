@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Album art on our station's own wheel icon, data only (docs/gta6-radio-re.md, "Album art").
 //

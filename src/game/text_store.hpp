@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // The game's localized text, looked up by hash the way the game does it (docs/gta6-radio-re.md,
 // "Station name"): a pool of text stores (signatures text_store.*; live ones marked in a bitmap),

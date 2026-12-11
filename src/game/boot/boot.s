@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 ZackBeal */
 # One-shot bootstrap (docs/gta6-radio-re.md, "No ptrace on the game").
 #
 # Lives in the eboot's free bss gap and is entered as the radio wave player's vtable slot 0

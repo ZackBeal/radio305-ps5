@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Make-up gain with a peak limiter, applied to s16 stereo before it reaches the game.
 // Spotify delivers loudness-normalised audio (about -14 LUFS), noticeably quieter than

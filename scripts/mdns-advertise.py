@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 """Advertise a Spotify Connect device that lives behind NAT (the FreeBSD test VM)
 on the LAN, pointing at a port forwarded on this host. Test tool only.
 

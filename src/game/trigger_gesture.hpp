@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Wheel triggers for our station: L2 = previous, R2 = next, L2 + R2 together = next input.
 //

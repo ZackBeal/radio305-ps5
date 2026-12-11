@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // Music folders next to Spotify: decoders + tags, the folder list, and the
 // Spotify <-> folder switch (controls, labels, audio).
 #include <sys/stat.h>

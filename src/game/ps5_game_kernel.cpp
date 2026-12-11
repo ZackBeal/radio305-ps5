@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // GameKernel on the PS5: the payload SDK's kernel helpers (kstuff). Proven live with
 // tools/radio-probe modes bssexec, bootmap and mixnative (2026-12-09).
 #include "game_kernel.hpp"

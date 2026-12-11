@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # FreeBSD 14.5 test VM for the Soloist-on-PS5 work (PS5 is FreeBSD-derived).
 #   scripts/vm.sh setup   overlay disk + SSH key + cloud-init seed (once)
 #   scripts/vm.sh start   boot headless (serial log in $VM/serial.log)

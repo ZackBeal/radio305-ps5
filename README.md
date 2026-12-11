@@ -122,7 +122,7 @@ Other streaming services would need an official client or SDK that runs on the c
 
 ## Credits and licenses
 
-Original project code is licensed under [GPL-3.0-or-later](LICENSE). Components with their own licenses are listed in [THIRD_PARTY.md](THIRD_PARTY.md) and [src/third_party/PROVENANCE.md](src/third_party/PROVENANCE.md).
+Copyright (C) 2026 ZackBeal. Original project code is licensed under [GPL-3.0-or-later](LICENSE). Developed with AI assistance. Components with their own licenses are listed in [THIRD_PARTY.md](THIRD_PARTY.md) and [src/third_party/PROVENANCE.md](src/third_party/PROVENANCE.md).
 
 - **VI-Patch** by ZiZc3 and contributors: the first Custom station for GTA VI. Its behaviour pointed the way for the station unlock, the wheel label refresh and the folder system. It is used for leads only; **no VI-Patch code is used** in this project (the vendored decoder files are upstream public-domain libraries; see [THIRD_PARTY.md](THIRD_PARTY.md)).
 - **mackron/dr_libs** (dr_mp3, dr_flac, dr_wav) and **nothings/stb** (stb_vorbis, stb_image), public domain.

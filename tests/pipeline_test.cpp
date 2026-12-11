@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // Host-only sanity tests: g++ -std=c++17 -O2 -pthread -Isrc tests/pipeline_test.cpp src/audio/pcm_pipeline.cpp
 // The checks are assert()s, several with the work inside them: keep them in every build type
 // (a Release build defines NDEBUG, which used to compile the whole test away).

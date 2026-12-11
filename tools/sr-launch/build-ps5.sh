@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Build the single-payload launcher dist/radio305.elf (+ .sha256):
 # sr-launch with radio305-core.elf, slx.elf and the example configs embedded
 # (tools/sr-launch/blobs.S). Build the other two payloads first.

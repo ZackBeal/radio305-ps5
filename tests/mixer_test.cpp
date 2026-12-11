@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // The in-game mixer image (src/game/mixer/mixer_bin.h), executed for real on the host: loaded
 // into an RWX block laid out like ours in the game (code +0, state +0x1000, float block +0x2000,
 // ring +0x4000), called as a wave player's GenerateFrame with fake players, mixer tick and

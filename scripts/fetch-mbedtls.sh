@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Puts the pinned mbedTLS (3.6.8 LTS, HTTPS for album art) at third_party/mbedtls, unless it is
 # already there (a checkout or a symlink to one). The release tarball is checked against its
 # SHA-256 before anything is unpacked.

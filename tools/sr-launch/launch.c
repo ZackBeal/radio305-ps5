@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // sr-launch.elf: start the Radio 305 stack in order and keep it running.
 //
 // The two payloads are embedded (blobs.S: dist/radio305-core.elf and

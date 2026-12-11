@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Usage: python3 -I tools/icon/untile.py ICON.bin OUT.png row ps5   (the game layout; needs Pillow)
 # untile.py IN OUT.png [order]: game icon bytes (BC7, 256x256, 16 tiles of 64x64, tiles row by row,
 # blocks row by row inside a tile) -> PNG, decoded by Pillow through a DX10 DDS header.

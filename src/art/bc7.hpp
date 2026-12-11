@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // BC7 for GTA VI's streamed radio-wheel icons (see docs/gta6-radio-re.md, "Album art").
 // Icons are 256x256 BC7 = 64 KB, stored as 16 tiles of 64x64 px (4 KB) in row order; inside a

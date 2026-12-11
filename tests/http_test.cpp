@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // net::httpGet's pieces: URLs, redirect locations, raw replies.
 #include <cstdio>
 #include <string>

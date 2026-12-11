@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Read/write another process's memory (the game). The PS5 implementation uses the
 // payload SDK's debugger copyin/copyout; tests use a fake.

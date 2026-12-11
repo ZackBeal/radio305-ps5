@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // Signature scanner: pattern parsing, wildcard matching, uniqueness, RIP-relative
 // resolution and cross-reference search on a synthetic image.
 #include <cstdio>

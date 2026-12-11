@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Assembles the one-shot bootstrap (boot.s) into a flat 0x100-byte image and writes boot_bin.h.
 set -euo pipefail
 d=$(cd "$(dirname "$0")" && pwd)

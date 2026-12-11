@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Game addresses resolved from signatures on the PC (sigscan EBOOT export -> name=0x.. lines),
 // loaded on the console. The game's code is execute-only, so signatures are resolved against

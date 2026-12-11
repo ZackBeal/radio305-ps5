@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // "No track" for our stations: the radio wheel's now-playing line stays empty on a station we
 // took over, so the game's own song for it never shows (docs/gta6-radio-re.md, "Now-playing").

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Plays the music folders (radio_dir) into the pipeline (48 kHz
 // s16 stereo, like the Spotify path). One folder is active at a time; every folder

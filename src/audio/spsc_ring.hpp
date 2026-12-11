@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Lock-free single-producer / single-consumer ring of interleaved PCM frames.
 // Producer: PcmPipeline::pushInput (serialized there). Consumer: the PcmSink's thread.

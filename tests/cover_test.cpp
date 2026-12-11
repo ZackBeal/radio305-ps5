@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // cover_test [image.jpg [out.rgba]]: resampler + decoder.
 #include <atomic>
 #include <chrono>

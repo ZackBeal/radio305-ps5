@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // NoTrackHook on the host, executed for real: a fake "current track" function with the game's
 // first 8 bytes and our stub share one RWX page; GameMemory maps straight onto local memory.
 #include <sys/mman.h>

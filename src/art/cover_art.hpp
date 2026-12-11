@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Album art -> a 128x128 RGBA picture (the wheel icon is made from it: 256x256 BC7).
 #include <cstddef>

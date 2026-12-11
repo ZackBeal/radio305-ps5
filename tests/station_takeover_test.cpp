@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // StationTakeover against a fake game: radio manager + station list + assets, a text store in
 // the game's Swiss-table layout, the now-playing function's entry. Unlock, name, song text,
 // the game resetting a text, a crash and a second run, undo, another mod's hook, a station

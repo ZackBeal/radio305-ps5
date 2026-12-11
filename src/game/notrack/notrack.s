@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 ZackBeal */
 # "No track" for our stations (docs/gta6-radio-re.md, "Now-playing line").
 #
 # The game's "current track of a station" (signature station_current_track; rdi = station)

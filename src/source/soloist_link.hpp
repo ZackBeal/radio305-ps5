@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // SoloistLink: talks to Spotify Soloist's local WebSocket API (soloist --ws ADDR:PORT)
 // when Soloist runs on the same console (port/slx):

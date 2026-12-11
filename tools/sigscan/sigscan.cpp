@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // Host tool for writing and checking game signatures against the decrypted eboot.
 //   sigscan EBOOT find "48 8B 05 ?? ?? ?? ??"   every match (module-relative VAs)
 //   sigscan EBOOT xref 0xDCEC6C0 [N]           code that references an address (RIP-relative),

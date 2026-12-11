@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 ZackBeal */
 /* Embedded files for the single-payload launcher (radio305.elf).
  *
  * Paths are relative to the repository root; tools/sr-launch/build-ps5.sh

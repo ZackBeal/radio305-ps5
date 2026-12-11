@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 """Spotify Soloist (on this PC) -> radio305-core.elf source=net (on the PS5).
 
   1. Makes a PipeWire/Pulse null sink "soloist_ps5" for Soloist to play into

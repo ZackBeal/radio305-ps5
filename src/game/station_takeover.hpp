@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Takes over one of the game's radio stations for our audio, with data writes plus the one
 // "no track" hook (docs/gta6-radio-re.md: unlock, name, now-playing; all proven live):

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 // StationIcon against a fake game: the radio manager's UI table, the icon index (buckets,
 // counts, pages), the asset row, the streaming slots, a streamed icon texture and its 64 KB of
 // pixels, our block. Checked: nothing while the icon isn't streamed in, the original saved into

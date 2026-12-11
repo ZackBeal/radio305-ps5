@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // GTA VI (PPSA38500) signatures: game addresses found by pattern instead of pinned.
 // Cut with tools/sigscan against the decrypted eboot; each must match exactly once.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // Stateful stereo s16 linear resampler, for local files that aren't 48 kHz (most are 44.1 kHz)
 // and the test tone. Spotify arrives at 48 kHz already (fake libpulse resamples it).
