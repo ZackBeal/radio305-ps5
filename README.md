@@ -1,15 +1,33 @@
+<p align="center">
+  <img src="docs/images/banner.svg" alt="Radio 305 on a neon-lit cassette car stereo" width="1200">
+</p>
+
 # Radio 305
+
+**Your music on the GTA VI radio wheel.**
 
 Radio 305 is a custom radio station for GTA VI on PS5, named for Miami's area code. Play music from folders on the console or a USB drive, or stream Spotify through your own Soloist client. Both use the same radio engine, designed to take more inputs over time.
 
 > **Tested with: PS5 firmware 4.03, GTA VI PPSA38500 01.002.001.** Other firmware or game versions may not work.
 
-## The radio engine
+**On this page:** [Features](#features-at-a-glance) · [Screenshots](#screenshots) · [Quick start](#install-and-quick-start) · [In the game](#in-the-game) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Build](#building-from-source)
+
+## Features at a glance
 
 - **Native playback.** Everything runs on the console, with no PC needed for playback. Audio goes through GTA VI's radio mixer, keeping its spatial audio, ducking and pause behavior.
 - **Built into the wheel.** The hidden Thrillbilly station shows the active input's name, live song text and album art on its wheel icon. L2/R2 skip tracks or switch inputs right on the wheel.
 - **Checked against the running game.** Radio 305 uses a built-in table derived from game signatures. It validates the table live and refuses to install without a matching table. It never stops the game or attaches a debugger (`ptrace`).
 - **Clean shutdown.** On normal exit it restores the station, artwork and mixer hook it owns. It steps aside if another mod hooks the same now-playing function. Coexistence with frame generation has been tested.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/images/wheel.gif" alt="The radio wheel open on Radio 305: R2 skips through Spotify songs, the title, artist and album art update live, then L2+R2 switches to the Local input" width="640">
+</p>
+
+## The radio engine
+
+![Radio 305 audio flow: radio305.elf starts slx.elf and radio305-core.elf; optional Spotify via Soloist and local music from console folders or USB feed the core, which plays through the GTA VI radio mixer.](docs/audio-flow.svg)
 
 | Part | What it is |
 |---|---|
@@ -25,12 +43,6 @@ See [Architecture](docs/ARCHITECTURE.md) for how the components fit together.
 - Your own copy of GTA VI. See the tested version above.
 - **Local music** needs no account, Soloist or API key.
 - **Optional Spotify input** requires your own **Spotify Premium** account, **Soloist for Linux x86-64** (tested with v2.0.0) and **Soloist API key**. Spotify prohibits redistribution of Soloist archives and binaries; neither is included in this repository or its releases.
-
-### Spotify support and terms
-
-[Spotify's Soloist documentation](https://developer.spotify.com/documentation/soloist) lists Linux, Apple Silicon Mac and x86-64 Windows. It does not list PS5. This project runs the Linux client through an unofficial compatibility layer, and Spotify's documentation does not confirm permission for that setup.
-
-Soloist's documentation links to Spotify's [Terms and Conditions of Use](https://www.spotify.com/legal/end-user-agreement/), which grant personal, non-commercial use. Spotify's [developer compliance guidance](https://developer.spotify.com/compliance-tips) also identifies game integrations and mixing Spotify content with other audio as disallowed uses. A Premium account and a personal API key do not establish permission to route Spotify into GTA's mixer. Spotify approval for this integration has not been established. Use at your own risk.
 
 ## Install and quick start
 
@@ -61,17 +73,29 @@ When Soloist saves the API key, a PS5 notification confirms success and `api-key
 
 ## Network access
 
-| Direction | What |
+Local music needs no internet at all. Everything else is outbound only; nothing listens on the internet side.
+
+**Outbound connections**
+
+| Used by | When | Hosts | Port |
+|---|---|---|---|
+| DNS lookups (radio and Soloist) | whenever a host below is needed | the console's DNS server (`dns=auto`, `SLX_DNS=auto`), or the address you set | UDP 53 |
+| Spotify (Soloist) | Spotify input: login, playback, Connect | `spotify.com`, `spotifycdn.com`, `spotifycdn.net`, `scdn.co`, `audio-ak-spotify-com.akamaized.net`, `audio4-ak-spotify-com.akamaized.net`, `heads4-ak-spotify-com.akamaized.net` | any (not narrowed down yet; mostly 443) |
+| Spotify cover images (radio) | Spotify input: the wheel icon | the image URL Soloist reports, normally Spotify's image CDN under `scdn.co` | 443 |
+| Deezer cover lookup (radio) | `online_covers=1`, `cover_source=deezer` (the default source): a local song with no embedded or folder cover | `api.deezer.com` (search by artist and title), `cdn-images.dzcdn.net` (the image) | 443 |
+| MusicBrainz cover lookup (radio) | `online_covers=1`, `cover_source=musicbrainz` | `musicbrainz.org`, `coverartarchive.org`, `archive.org` | 443 (the Cover Art Archive also redirects through 80) |
+
+The Deezer lookup only fetches artwork: no account, no music from Deezer. It sends the artist and title of each local song without a cover once, and caches the answer (misses included) in `/data/radio305/cover-cache`. With `online_covers=0` (the default) no request is made for local songs.
+
+**Local network and the console itself**
+
+| What | Where |
 |---|---|
-| Internet, Spotify only | Soloist's login and audio, and Spotify cover images. See the [host list](docs/CONFIGURATION.md#network-access). Local playback works offline. |
-| Internet, optional | Online covers for local songs without artwork (`online_covers=1`): Deezer by default, or MusicBrainz plus the Cover Art Archive. See the same list. |
-| Local network only | The phone finds the console as a Spotify Connect device on the same network. FTP and the payload loader (port 9021) are LAN. The radio payload and Soloist talk on `127.0.0.1` (audio on 9204, Soloist's API on 9090). |
+| Spotify Connect (your phone finds "Radio 305" and hands playback to it) | your local network: phone and console on the same network |
+| FTP and the payload loader (port 9021) | your local network |
+| Radio payload and Soloist | `127.0.0.1` only (audio on 9204, Soloist's API on 9090) |
 
-The project sends no telemetry and makes no update checks.
-
-The shipped configs use `dns=auto` and `SLX_DNS=auto` to use the console's DNS settings. Set a DNS server address in either config to override it.
-
-Recommended: block the console's internet except for these hosts, so it can't reach Sony's update servers. Domain-based firewall rules only see names the gateway resolves; see [docs/CONFIGURATION.md](docs/CONFIGURATION.md#network-access).
+No telemetry and no update checks. Recommended: block the console's internet except for the hosts above, so it can't reach Sony's update servers. Domain-based firewall rules only see names the gateway itself resolves, so let the console's DNS server forward to the gateway (details in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#network-access)).
 
 ## In the game
 
@@ -134,6 +158,20 @@ tools/sr-launch/build-ps5.sh              # builds radio305.elf (embeds the two 
 ```
 
 See [Building and testing](docs/BUILDING.md) for SDK setup, host tests, game signatures and reproducible builds.
+
+## Future inputs
+
+The engine doesn't care where the audio comes from. An input only has to deliver 48 kHz stereo PCM, the current title, artist and cover, and handle next / previous / pause; the station, wheel text, artwork, L2/R2 controls and the game's mixer are shared. Today's inputs are Spotify (through Soloist) and local folders (console and USB).
+
+Candidates, roughly in order of how practical they are on the console:
+
+| Input | Notes |
+|---|---|
+| Internet radio (Icecast / SHOUTcast streams) | Plain HTTP(S) streams with ICY song titles; the most direct next step. |
+| Self-hosted music servers (Jellyfin, Navidrome / Subsonic, Plex) | Your own library over the network, with their documented APIs. |
+| Other streaming services (Deezer, Tidal, Apple Music, YouTube Music, ...) | Only where the service offers an official client or SDK that can run on the console and its terms allow it. None is planned yet. |
+
+Nothing here is promised or scheduled. Inputs live in `src/source/` (see `Controllable`, `MetadataSink` and the Spotify and folder inputs); contributions are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Status and limitations
 
