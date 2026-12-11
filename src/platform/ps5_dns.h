@@ -1,7 +1,7 @@
 #pragma once
 // The console's DNS server from its own network settings (libSceNetCtl), as a dotted IPv4
 // string. Payloads have no /etc/resolv.conf; this spares users typing their router's address.
-// Shared by spotify-radio (C++) and slx (C). PS5 builds only; link SceNetCtl.
+// Shared by radio305 (C++) and slx (C). PS5 builds only; link SceNetCtl.
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>

@@ -1,7 +1,7 @@
 // cpu-sample.elf: read-only CPU/memory sampler. Every 30 s for 20 minutes it logs
 // each busy process's CPU use over the interval (percent of one hardware thread; 8 cores x 2 = 1600%)
-// and resident memory, to /data/sr/cpu.log. Our processes are labelled from their
-// PID files. Touch /data/sr/cpu-quit to stop early.
+// and resident memory, to /data/radio305/launcher/cpu.log. Our processes are labelled from their
+// PID files. Touch /data/radio305/launcher/cpu-quit to stop early.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,9 +69,9 @@ static int by_pct(const void* a, const void* b) {
 
 static snap A[MAXP], B[MAXP];
 int main(void) {
-  mkdir("/data/sr", 0777);
-  unlink("/data/sr/cpu-quit");
-  FILE* log = fopen("/data/sr/cpu.log", "w");
+  mkdir("/data/radio305/launcher", 0777);
+  unlink("/data/radio305/launcher/cpu-quit");
+  FILE* log = fopen("/data/radio305/launcher/cpu.log", "w");
   if (!log) return 1;
   fprintf(log, "cpu-sample pid %d: %d s intervals, %% of one hardware thread (16 threads = 1600%%)\n", getpid(), INTERVAL);
   fflush(log);
@@ -82,12 +82,12 @@ int main(void) {
     int quit = 0;
     for (int s = 0; s < INTERVAL && !quit; ++s) {
       sleep(1);
-      quit = access("/data/sr/cpu-quit", F_OK) == 0;
+      quit = access("/data/radio305/launcher/cpu-quit", F_OK) == 0;
     }
     const int nb = take(B);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const double us = (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3;
-    const pid_t soloist = read_pid("/data/soloist/slx.pid"), radio = read_pid("/data/spotify-radio/pid");
+    const pid_t soloist = read_pid("/data/soloist/slx.pid"), radio = read_pid("/data/radio305/pid");
     row rows[MAXP];
     int nr = 0;
     double total = 0;
@@ -108,7 +108,7 @@ int main(void) {
     fprintf(log, "\n%s  interval %.1f s  all processes %.1f%%\n", ts, us / 1e6, total);
     for (int r = 0; r < nr; ++r) {
       const snap* p = &B[rows[r].idx];
-      const char* tag = p->pid == soloist ? "  <- Soloist (slx)" : p->pid == radio ? "  <- spotify-radio" : !strcmp(p->comm, "eboot.bin") ? "  <- game" : !strcmp(p->comm, "vi-patch.elf") ? "  <- VI-Patch" : "";
+      const char* tag = p->pid == soloist ? "  <- Soloist (slx)" : p->pid == radio ? "  <- radio305" : !strcmp(p->comm, "eboot.bin") ? "  <- game" : !strcmp(p->comm, "vi-patch.elf") ? "  <- VI-Patch" : "";
       /* top 10, plus ours and the game wherever they rank */
       if (r < 10 || *tag)
         fprintf(log, "  %6.2f%%  pid %5d %-20s thr %3d rss %5llu MB%s\n", rows[r].pct, p->pid, p->comm, p->threads,
@@ -119,7 +119,7 @@ int main(void) {
     na = nb;
     t0 = t1;
     if (quit) {
-      unlink("/data/sr/cpu-quit");
+      unlink("/data/radio305/launcher/cpu-quit");
       fprintf(log, "\nstopped by cpu-quit\n");
       break;
     }

@@ -26,13 +26,13 @@ int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
 namespace sr {
 
 void logf(const char* fmt, ...) {
-  // stderr (klog under elfldr, if it redirects) and <kDataDir>/spotify-radio.log, which can be
-  // fetched over FTP. At each start the previous run's log moves to spotify-radio.log.1 (so a
+  // stderr (klog under elfldr, if it redirects) and <kDataDir>/radio305.log, which can be
+  // fetched over FTP. At each start the previous run's log moves to radio305.log.1 (so a
   // restart never destroys the evidence of what happened before it); past kMaxLog the current one
   // moves there too (one old copy kept), so a session of days can't fill the disk.
   static constexpr long kMaxLog = 4L << 20;
   static std::mutex mu;
-  static const std::string path = std::string(kDataDir) + "/spotify-radio.log";
+  static const std::string path = std::string(kDataDir) + "/radio305.log";
   static FILE* file = [] {
     ensureDir(kDataDir);
     std::rename(path.c_str(), (path + ".1").c_str());  // (no previous log: nothing happens)
@@ -47,7 +47,7 @@ void logf(const char* fmt, ...) {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   std::lock_guard<std::mutex> l(mu);
-  std::fprintf(stderr, "[spotify-radio] %s\n", msg);
+  std::fprintf(stderr, "[radio305] %s\n", msg);
   if (file && size > kMaxLog) {
     std::fclose(file);
     std::rename(path.c_str(), (path + ".1").c_str());

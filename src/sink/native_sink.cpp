@@ -86,7 +86,7 @@ bool NativeSink::chooseSigs() {
   }
   logf("native: no signature table fits this game version: not installing (built for %s; a gta6-sigs.txt from "
        "sigscan export adds another version)", builtinSigsName());
-  notify(std::string("Spotify Radio: this GTA VI version isn't supported (built for ") + builtinSigsName() + ")");
+  notify(std::string("Radio 305: this GTA VI version isn't supported (built for ") + builtinSigsName() + ")");
   sigsRefused_ = true;
   return false;
 }

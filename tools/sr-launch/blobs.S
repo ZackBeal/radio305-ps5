@@ -1,4 +1,4 @@
-/* Embedded files for the single-payload launcher (ps5-spotify-radio.elf).
+/* Embedded files for the single-payload launcher (radio305.elf).
  *
  * Paths are relative to the repository root; tools/sr-launch/build-ps5.sh
  * runs from there and passes -DSR_HAS_CA=1 only when
@@ -9,7 +9,7 @@
 	.globl sr_blob_radio_start
 	.globl sr_blob_radio_end
 sr_blob_radio_start:
-	.incbin "dist/spotify-radio.elf"
+	.incbin "dist/radio305-core.elf"
 sr_blob_radio_end:
 
 	.balign 8
@@ -23,7 +23,7 @@ sr_blob_slx_end:
 	.globl sr_blob_config_start
 	.globl sr_blob_config_end
 sr_blob_config_start:
-	.incbin "examples/spotify-radio.config.txt"
+	.incbin "examples/radio305.config.txt"
 sr_blob_config_end:
 
 	.balign 8

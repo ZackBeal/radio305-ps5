@@ -18,9 +18,9 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-After the tests and builds pass, the release gets `ps5-spotify-radio.elf` (the one payload users send), the separate `spotify-radio.elf` and `slx.elf`, and `SHA256SUMS`. Users verify downloads with `sha256sum -c SHA256SUMS`. Soloist is supplied separately and is never part of a release.
+After the tests and builds pass, the release gets `radio305.elf` (the one payload users send), the separate `radio305-core.elf` and `slx.elf`, and `SHA256SUMS`. Users verify downloads with `sha256sum -c SHA256SUMS`. Soloist is supplied separately and is never part of a release.
 
-`ps5-spotify-radio.elf` is the one payload most users send: it embeds `spotify-radio.elf`, `slx.elf`, the example configs and (when fetched) the CA bundle, creates the folders and default configs on first run, and falls back to a developer override under `/data/sr/payloads/` when those files are present. The workflow builds it with `tools/sr-launch/build-ps5.sh` after the other two payloads.
+`radio305.elf` is the one payload most users send: it embeds `radio305-core.elf`, `slx.elf`, the example configs and (when fetched) the CA bundle, creates the folders and default configs on first run, and falls back to a developer override under `/data/radio305/launcher/payloads/` when those files are present. The workflow builds it with `tools/sr-launch/build-ps5.sh` after the other two payloads.
 
 Before tagging, move the "Unreleased" entries in [CHANGELOG.md](../CHANGELOG.md) under the new version.
 

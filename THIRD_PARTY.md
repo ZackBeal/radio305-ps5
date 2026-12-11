@@ -16,8 +16,8 @@ The license text for each is in the header of its file.
 
 | Component | Used for | License | How |
 |---|---|---|---|
-| [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6.8 | HTTPS for album art | Apache-2.0 or GPL-2.0-or-later (your choice) | `scripts/fetch-mbedtls.sh`, SHA-256 checked, statically linked into `spotify-radio.elf` |
-| Mozilla CA certificate data via [curl.se](https://curl.se/ca/certs.html) | TLS trust roots, embedded in `ps5-spotify-radio.elf` and written to `/data/soloist/ca-bundle.pem` | MPL-2.0 | `scripts/fetch-ca-bundle.sh` (pinned dated bundle), SHA-256 checked |
+| [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6.8 | HTTPS for album art | Apache-2.0 or GPL-2.0-or-later (your choice) | `scripts/fetch-mbedtls.sh`, SHA-256 checked, statically linked into `radio305-core.elf` |
+| Mozilla CA certificate data via [curl.se](https://curl.se/ca/certs.html) | TLS trust roots, embedded in `radio305.elf` and written to `/data/soloist/ca-bundle.pem` | MPL-2.0 | `scripts/fetch-ca-bundle.sh` (pinned dated bundle), SHA-256 checked |
 | [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) v0.50 | cross-compiling the payloads; its runtime libraries are linked into them | see the SDK's repository (not summarised here) | the CI downloads the release zip and checks its SHA-256; local builds use your own copy |
 
 Release binaries therefore contain Mbed TLS and parts of the SDK; whoever distributes them must meet those licenses (notices and corresponding source). See [docs/RELEASING.md](docs/RELEASING.md).

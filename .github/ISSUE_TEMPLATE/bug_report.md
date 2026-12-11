@@ -12,7 +12,7 @@ labels: bug
 - Soloist version:
 - Release / commit of this project:
 
-**Relevant log lines** (from `spotify-radio.log`, `slx.log` or `launch.log`)
+**Relevant log lines** (from `radio305.log`, `slx.log` or `launch.log`)
 
 Remove anything personal first: Spotify username, account or console IDs, IP addresses, host names, local paths.
 

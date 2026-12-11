@@ -1,16 +1,16 @@
-// sr-launch.elf: start the Spotify-radio stack in order and keep it running.
+// sr-launch.elf: start the Radio 305 stack in order and keep it running.
 //
-// The two payloads are embedded (blobs.S: dist/spotify-radio.elf and
+// The two payloads are embedded (blobs.S: dist/radio305-core.elf and
 // dist/soloist-ps5/slx.elf), so this one file is all a user sends. A file at
-//   /data/sr/payloads/spotify-radio.elf  or  /data/sr/payloads/slx.elf
+//   /data/radio305/launcher/payloads/radio305-core.elf  or  /data/radio305/launcher/payloads/slx.elf
 // overrides the embedded copy (developer override, logged at each send).
 //
-// 1. spotify-radio.elf, unless its PID file names a live process; wait for the file.
+// 1. radio305-core.elf, unless its PID file names a live process; wait for the file.
 // 2. slx.elf, the same way (/data/soloist/slx.pid).
 // 3. Watch: a PID file whose process is gone means a crash -> restart it, with
 //    backoff. No PID file means it was stopped on purpose (quit file): leave it.
-// Touch /data/sr/quit to stop the watchdog (the payloads keep running).
-// Log: /data/sr/launch.log
+// Touch /data/radio305/launcher/quit to stop the watchdog (the payloads keep running).
+// Log: /data/radio305/launcher/launch.log
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -27,7 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DIR "/data/sr"
+#define DIR "/data/radio305/launcher"
 #ifndef SR_VERSION
 #define SR_VERSION "unknown"
 #endif
@@ -136,6 +136,44 @@ static void write_if_missing(const char* path, const unsigned char* data, size_t
   else L("cannot write %s: %s", path, strerror(errno));
 }
 
+/* After the data-dir migration: the moved config.txt may still point at the old
+ * music folder by its old path. Rewrite that one exact line in place. */
+static int rewrite_radio_dir(void) {
+  static const char* const path = "/data/radio305/config.txt";
+  static const char old_line[] = "radio_dir=/data/spotify-radio/music";
+  static const char new_line[] = "radio_dir=/data/radio305/music";
+  FILE* f = fopen(path, "rb");
+  if (!f) return 0;
+  char buf[8192];
+  const size_t n = fread(buf, 1, sizeof buf - 1, f);
+  const int read_err = ferror(f);
+  fclose(f);
+  if (read_err || n >= sizeof buf - 1) return 0;
+  buf[n] = '\0';
+  char out[8192];
+  size_t o = 0;
+  int changed = 0;
+  for (size_t i = 0; i < n;) {
+    if ((i == 0 || buf[i - 1] == '\n') && n - i >= sizeof old_line - 1 &&
+        memcmp(buf + i, old_line, sizeof old_line - 1) == 0 &&
+        (i + sizeof old_line - 1 == n || buf[i + sizeof old_line - 1] == '\n' ||
+         buf[i + sizeof old_line - 1] == '\r')) {
+      memcpy(out + o, new_line, sizeof new_line - 1);
+      o += sizeof new_line - 1;
+      i += sizeof old_line - 1;
+      changed = 1;
+    } else {
+      out[o++] = buf[i++];
+    }
+  }
+  if (!changed) return 0;
+  f = fopen(path, "wb");
+  if (!f) return 0;
+  const int ok = fwrite(out, 1, o, f) == o;
+  if (fclose(f) != 0) return 0;
+  return ok;
+}
+
 typedef struct {
   const char* name;
   const char* elf; /* developer-override path, if a file exists there */
@@ -171,20 +209,46 @@ static int start_comp(comp* c) {
 }
 
 int main(void) {
-  mkdir(DIR, 0777);
+  /* One-time migration, before anything else touches the data dir: move the old
+   * /data/spotify-radio tree to /data/radio305 when no payload from it is live.
+   * The outcome is logged once the log is open below. */
+  int mig_done = 0, mig_errno = 0, mig_live_pid = 0, mig_cfg = 0;
+  struct stat st;
+  if (stat("/data/radio305", &st) != 0 && stat("/data/spotify-radio", &st) == 0) {
+    const pid_t p = read_pid("/data/spotify-radio/pid");
+    if (alive(p)) {
+      mig_live_pid = (int)p;
+    } else if (rename("/data/spotify-radio", "/data/radio305") == 0) {
+      mig_done = 1;
+      mig_cfg = rewrite_radio_dir();
+    } else {
+      mig_errno = errno;
+    }
+  }
+  mkdir("/data/radio305", 0777);
+  mkdir(DIR, 0777); /* /data/radio305/launcher */
   struct stat ls;
   if (stat(DIR "/launch.log", &ls) == 0 && ls.st_size > 256 * 1024) rename(DIR "/launch.log", DIR "/launch.log.1");
   g_log = fopen(DIR "/launch.log", "a"); /* keep history: restarts are what we want to see (one old copy) */
   unlink(DIR "/quit");
   L("sr-launch %s", SR_VERSION);
   L("sr-launch start (pid %d)", getpid());
+  if (mig_done) L("migrated /data/spotify-radio to /data/radio305");
+  if (mig_errno) L("migration of /data/spotify-radio to /data/radio305 failed (%d): %s; continuing with a fresh /data/radio305", mig_errno, strerror(mig_errno));
+  if (mig_live_pid) {
+    /* An older version still runs: starting ours too would put two radios on one station. */
+    L("an older version still runs (pid %d, /data/spotify-radio): stop it first (create /data/spotify-radio/quit), then send this again", mig_live_pid);
+    notify("Radio 305: stop the older version first (create /data/spotify-radio/quit), then send this again");
+    if (g_log) fclose(g_log);
+    return 1;
+  }
+  if (mig_cfg) L("rewrote radio_dir=/data/radio305/music in /data/radio305/config.txt");
 
-  mkdir("/data/spotify-radio", 0777);
-  mkdir("/data/spotify-radio/music", 0777);
+  mkdir("/data/radio305/music", 0777);
   mkdir("/data/soloist", 0777);
   mkdir("/data/soloist/data", 0777);
   mkdir("/data/soloist/cache", 0777);
-  write_if_missing("/data/spotify-radio/config.txt", sr_blob_config_start,
+  write_if_missing("/data/radio305/config.txt", sr_blob_config_start,
                    (size_t)(sr_blob_config_end - sr_blob_config_start));
   write_if_missing("/data/soloist/slx.conf", sr_blob_slxconf_start,
                    (size_t)(sr_blob_slxconf_end - sr_blob_slxconf_start));
@@ -194,14 +258,14 @@ int main(void) {
 #endif
 
   comp comps[2] = {
-      {"spotify-radio", DIR "/payloads/spotify-radio.elf", "/data/spotify-radio/pid",
+      {"radio305-core", DIR "/payloads/radio305-core.elf", "/data/radio305/pid",
        sr_blob_radio_start, (size_t)(sr_blob_radio_end - sr_blob_radio_start), 0, 0, 0, 0, 1},
       {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid",
        sr_blob_slx_start, (size_t)(sr_blob_slx_end - sr_blob_slx_start), 0, 0, 0, 0, 1},
   };
   if (access("/data/soloist/soloist", F_OK) != 0) {
     L("missing /data/soloist/soloist (your own Spotify client binary): not starting slx");
-    notify("Spotify Radio: copy Soloist to /data/soloist/soloist");
+    notify("Radio 305: copy Soloist to /data/soloist/soloist");
     comps[1].want = 0;
   }
   /* One-shot: the user's Soloist API key in /data/soloist/api-key.txt. slx sees the file, runs
@@ -215,10 +279,10 @@ int main(void) {
       for (int i = 0; i < 600 && alive(read_pid(comps[1].pidfile)); ++i) usleep(100000);
       if (access("/data/soloist/api-key.txt", F_OK) == 0) {
         L("api-key.txt is still there: slx didn't take it (see /data/soloist/slx.log); kept for the next try");
-        notify("Spotify Radio: the Soloist API key wasn't taken (see /data/soloist/slx.log)");
+        notify("Radio 305: the Soloist API key wasn't taken (see /data/soloist/slx.log)");
       } else {
         L("key handed to Soloist (its answer is in /data/soloist/slx.log)");
-        notify("Spotify Radio: Soloist API key saved (api-key.txt removed)");
+        notify("Radio 305: Soloist API key saved (api-key.txt removed)");
       }
       comps[1].running = 0;
       comps[1].failures = 0;

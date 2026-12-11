@@ -1,6 +1,6 @@
 #pragma once
 // The inputs of our station: Spotify first, then your music. radio_dir (default
-// /data/spotify-radio/music; /data/vi-patch/radio is still scanned if present) and /mnt/usb0..7/radio: the songs
+// /data/radio305/music; /data/vi-patch/radio is still scanned if present) and /mnt/usb0..7/radio: the songs
 // right in it are one input (local_name, "Local"), every subfolder is one more; copies of a
 // folder on the console and on USB merge. A folder's station.txt is its shown name, its
 // cover.png / cover.jpg its picture; radio.txt sets shuffle= and tags=.
@@ -28,7 +28,7 @@ class MusicLibrary {
  public:
   static constexpr size_t kMaxFolders = 16;
 
-  // radioDir: /data/spotify-radio/music. extraRoots: legacy and USB radio dirs. spotifyName: folder 0.
+  // radioDir: /data/radio305/music. extraRoots: legacy and USB radio dirs. spotifyName: folder 0.
   // spotifyCover: cover for folder 0 when radio/<spotifyName>/ has none (last album art).
   // The name of the songs right in radio/ (default "Local"); call before scan.
   void setRootName(std::string n) { if (!n.empty()) rootName_ = std::move(n); }

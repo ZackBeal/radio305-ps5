@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Spotify Soloist (on this PC) -> spotify-radio.elf source=net (on the PS5).
+"""Spotify Soloist (on this PC) -> radio305-core.elf source=net (on the PS5).
 
   1. Makes a PipeWire/Pulse null sink "soloist_ps5" for Soloist to play into
-     (start Soloist with: soloist -n "PS5 Radio" --audio-device soloist_ps5 --ws 127.0.0.1:9090;
-     store the API key once with: soloist setup-api-key < ~/.config/spotify-radio/soloist.key).
+     (start Soloist with: soloist -n "Radio 305" --audio-device soloist_ps5 --ws 127.0.0.1:9090;
+     store the API key once with: soloist setup-api-key < <your key file>).
   2. Captures that sink's monitor as s16le 48 kHz stereo (parec) and streams it to
      the payload on <ps5>:9204 (framing: see src/source/net_source.hpp).
   3. Follows Soloist's WebSocket API for title/artist/album/cover and play state,

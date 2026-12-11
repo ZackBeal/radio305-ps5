@@ -6,7 +6,7 @@ __pycache__/
 # local paths (SDK, VM) and anything from the console
 .env.local
 .env.*
-.spotify-radio/
+.radio305/
 logs/
 # generated from a game's eboot on a PC; never commit the game or its derived files
 eboot.bin

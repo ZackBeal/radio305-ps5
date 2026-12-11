@@ -67,7 +67,7 @@ struct Shared {
       mbedtls_entropy_init(&entropy);
       mbedtls_entropy_add_source(&entropy, osEntropy, nullptr, 32, MBEDTLS_ENTROPY_SOURCE_STRONG);
       mbedtls_ctr_drbg_init(&drbg);
-      static const unsigned char pers[] = "spotify-radio";
+      static const unsigned char pers[] = "radio305";
       if (const int rc = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, pers, sizeof pers - 1))
         return why = err("random generator", rc), false;
       mbedtls_x509_crt_init(&ca);

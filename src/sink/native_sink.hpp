@@ -92,7 +92,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   static constexpr const char* kHintInputOnly = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Both: Input";  // nothing to skip
   // Preview file: line 1 replaces the hint with several inputs, line 2 (optional) with one;
   // picked up within a second, shown at once in an open wheel (live label).
-  static constexpr const char* kHintFile = "/data/spotify-radio/wheel-hint.txt";
+  static constexpr const char* kHintFile = "/data/radio305/wheel-hint.txt";
   // Rebuild the open wheel's label when our text changes (WheelRefresh): Off, Watch (log only), On.
   void setLiveLabel(WheelRefresh::Mode m) { liveLabel_ = m; }
   // Album art on our station's wheel icon (StationIcon); off = the station's own icon.

@@ -1,4 +1,4 @@
-# /data/spotify-radio/config.txt — read by spotify-radio.elf at start (elfldr passes no argv).
+# /data/radio305/config.txt — read by radio305-core.elf at start (elfldr passes no argv).
 # key=value, # starts a comment. Every key is described in src/config.hpp.
 
 # ---- what plays ----
@@ -7,9 +7,10 @@ source=net
 net_port=9204
 # Soloist's local API: song, album art, skip / previous
 soloist_ws=127.0.0.1:9090
-# your music after Spotify: /data/spotify-radio/music (and USB:/radio; a legacy
-# /data/vi-patch/radio is still scanned if present); L2+R2 on the wheel switches
+# Local inputs after Spotify: the music folder below and radio/ on USB drives.
+# L2+R2 on the radio wheel switches inputs.
 music=1
+radio_dir=/data/radio305/music
 local_name=Local
 
 # ---- where it plays: our own mixer and station in the game ----
@@ -30,8 +31,8 @@ live_label=1
 song_line=0
 
 # ---- album art ----
-# DNS server for album art: empty or auto = the console's own (its network settings), or your router's address
-dns=
+# DNS for album art: empty or auto uses the console's DNS settings; an address overrides them.
+dns=auto
 # HTTPS certificates (Soloist's own bundle)
 ca_bundle=/data/soloist/ca-bundle.pem
 # covers for local songs with none of their own: looked up online by artist + title

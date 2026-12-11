@@ -1,4 +1,4 @@
-// spotify-radio.elf: Spotify (Soloist) and your music on a GTA VI radio station.
+// radio305-core.elf: Spotify (Soloist) and your music on a GTA VI radio station.
 //
 // Settings: <kDataDir>/config.txt (every key is documented in config.hpp); on host also
 // --key value. The defaults are the usual setup: source=net (Soloist's audio through slx's fake
@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
     ~PidFile() { std::remove(path.c_str()); }  // every normal exit, including errors
   } pidFile;
   sr::Config cfg = sr::Config::load(argc, argv);
-  sr::logf("spotify-radio " SR_VERSION " starting: source=%s sink=%s", cfg.source.c_str(), cfg.sink.c_str());
+  sr::logf("radio305 " SR_VERSION " starting: source=%s sink=%s", cfg.source.c_str(), cfg.sink.c_str());
 #ifdef SR_PS5
   if (cfg.dns.empty() || cfg.dns == "auto") {  // the console's own DNS server
     char ip[16];
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
     wav = std::make_unique<sr::WavSource>(cfg.wav);
     std::string err;
     if (!wav->open(err)) {
-      sr::notify("Spotify Radio: wav: " + err);
+      sr::notify("Radio 305: wav: " + err);
       return 1;
     }
     inRate = wav->info().rate;
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
     }
     gameKernel = sr::makePs5GameKernel(*gameMem);
     if (!gameKernel) {
-      sr::notify("Spotify Radio: no kernel access (load kstuff first)");
+      sr::notify("Radio 305: no kernel access (load kstuff first)");
       return 1;
     }
     // The console's own table first (another game version, or a newer export), then the
@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
   sr::PcmPipeline pipe(inRate, sink->format());
   if (!sink->start(pipe)) {
     if (!native || !native->sigsRefused())  // that one has said why already
-      sr::notify("Spotify Radio: sink '" + std::string(sink->name()) + "' failed to start");
+      sr::notify("Radio 305: sink '" + std::string(sink->name()) + "' failed to start");
     return 1;
   }
   std::thread quitWatcher(runQuitWatcher);
@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
   if (cfg.source == "tone") {
     sr::ToneSource tone;
     target = &tone;
-    for (auto* m : meta) m->onNowPlaying({"440 Hz test tone", "spotify-radio", "", "", "tone", 0});
+    for (auto* m : meta) m->onNowPlaying({"440 Hz test tone", "radio305", "", "", "tone", 0});
     tone.run(pipe, g_running);
   } else if (cfg.source == "wav") {
     target = wav.get();
@@ -266,7 +266,7 @@ int main(int argc, char** argv) {
       std::vector<uint8_t> lastCover;
       if (sr::readFile(coverPath, last) && last.size() == sr::kIconBytes) lastCover.assign(last.begin(), last.end());
       std::vector<std::string> extraRoots;
-      // Legacy default (pre /data/spotify-radio/music): keep existing songs working.
+      // Legacy default (pre /data/radio305/music): keep existing songs working.
       const std::string legacyDir = "/data/vi-patch/radio";
       if (legacyDir != cfg.radioDir && access(legacyDir.c_str(), F_OK) == 0) extraRoots.push_back(legacyDir);
       for (int u = 0; u < 8; ++u) extraRoots.push_back("/mnt/usb" + std::to_string(u) + "/radio");
@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
           covers = std::make_unique<sr::OnlineCovers>(
               [dns = cfg.dns, ca = cfg.caBundle](const std::string& u, int* status) {
                 sr::net::HttpOptions o;
-                o.caFile = ca, o.redirects = 5, o.status = status, o.userAgent = "spotify-radio/1.0 ( PS5 homebrew radio )";  // MusicBrainz throttles bare user agents
+                o.caFile = ca, o.redirects = 5, o.status = status, o.userAgent = "radio305/0.2 ( PS5 homebrew radio )";  // MusicBrainz throttles bare user agents
                 return sr::net::httpGet(dns, u, o);
               },
               std::string(sr::kDataDir) + "/cover-cache",

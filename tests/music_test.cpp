@@ -305,7 +305,7 @@ static void testSpotifyStates(const std::string& r) {
   d.folderPicture = [&](const std::vector<uint8_t>& p) { ++(p == idlePicture() ? idlePics : otherPics); };
   d.setSkippable = [&](bool on) { skippable = on; };
   StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
-  sw.setConnectHint("In Spotify, play on \"PS5 Radio\"");
+  sw.setConnectHint("In Spotify, play on \"Radio 305\"");
   std::atomic<bool> muted{false};
   RecSpotify sp;
   sw.setSpotify(&sp, &muted);
@@ -318,7 +318,7 @@ static void testSpotifyStates(const std::string& r) {
   m.onLink(SourceLink::SignedOut);
   CHECK(out.last().title == "Not signed in");
   m.onLink(SourceLink::Ready);
-  CHECK(out.last().title == "Nothing playing" && out.last().artist == "In Spotify, play on \"PS5 Radio\"");
+  CHECK(out.last().title == "Nothing playing" && out.last().artist == "In Spotify, play on \"Radio 305\"");
   const size_t sent = out.np.size();
   m.onLink(SourceLink::Ready);
   m.onPlaybackState(false);

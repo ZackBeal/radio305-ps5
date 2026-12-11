@@ -4,6 +4,13 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+Renamed to **Radio 305**: a custom radio for GTA VI with Spotify as one input next to your own music.
+
+### Changed
+- Renamed to **Radio 305**: the single payload is now `radio305.elf` and the radio payload `radio305-core.elf` (formerly `ps5-spotify-radio.elf` / `spotify-radio.elf`); data now lives in `/data/radio305` (launcher files in `/data/radio305/launcher/`, the radio log is `radio305.log`), replacing `/data/spotify-radio` and `/data/sr`. On first start the launcher automatically migrates an existing `/data/spotify-radio` tree to `/data/radio305` (when no payload from it is running) and rewrites a migrated `radio_dir=/data/spotify-radio/music` line to the new path.
+
 ## [0.1.0] - 2026-12-11
 
 First release (private). Tested on one console (firmware 4.03) with GTA VI PPSA38500 01.002.001.

@@ -4,7 +4,7 @@
 // helpers) goes through ONE pipe + overlapped socket pair per process, with no lock: each call
 // first points the pipe at a kernel address, then reads or writes through it. Two threads
 // interleaving that sends one thread's data to the other's address: corrupted kernel memory.
-// (2026-12-09: spotify-radio's two sink threads raced; game reads failed at random and the
+// (2026-12-09: radio305's two sink threads raced; game reads failed at random and the
 // console's shell and storage locked up.) Every kernel_* call in this process takes this lock.
 #include <cstdint>
 #include <mutex>

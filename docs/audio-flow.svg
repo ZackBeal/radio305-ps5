@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="560" height="354" viewBox="0 0 560 354" role="img" aria-labelledby="title description">
   <title id="title">From Spotify to the GTA VI radio</title>
-  <desc id="description">The phone uses Spotify Connect to control Soloist on the PS5. Soloist sends PCM over TCP to spotify-radio.elf, and its local WebSocket carries metadata and playback controls. Local music folders are an optional source. The payload puts its own mixer into the game and plays on a hidden station it unlocks (Thrillbilly Mud Club Radio).</desc>
+  <desc id="description">The phone uses Spotify Connect to control Soloist on the PS5. Soloist sends PCM over TCP to radio305-core.elf, and its local WebSocket carries metadata and playback controls. Local music folders are an optional source. The payload puts its own mixer into the game and plays on a hidden station it unlocks (Thrillbilly Mud Club Radio).</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
       <path d="M0 0L8 4L0 8Z" fill="#77b9ae"/>
@@ -31,7 +31,7 @@
       <g font-size="17">
         <text x="52" y="78">Spotify app</text>
         <text x="52" y="149">Spotify Soloist</text>
-        <text x="52" y="241">spotify-radio.elf</text>
+        <text x="52" y="241">radio305-core.elf</text>
         <text x="335" y="241">Local music folders</text>
         <text x="52" y="321">GTA VI radio mixer</text>
       </g>

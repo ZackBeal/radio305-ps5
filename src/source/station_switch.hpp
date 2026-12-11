@@ -52,7 +52,7 @@ class StationSwitch final : public Controllable {
     lookup_ = std::move(f);
   }
 
-  // Line 3 of "Nothing playing": how to start Spotify here (e.g. In Spotify, play on "PS5 Radio").
+  // Line 3 of "Nothing playing": how to start Spotify here (e.g. In Spotify, play on "Radio 305").
   void setConnectHint(std::string h) { connectHint_ = std::move(h); }
   // Spotify's controls (SoloistLink or the bridge) and whether its audio is let through.
   void setSpotify(Controllable* c, std::atomic<bool>* netMuted);

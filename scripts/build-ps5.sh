@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cross-build spotify-radio.elf with the pinned ps5-payload-sdk (v0.50, see docs/BUILDING.md).
-# Output: dist/spotify-radio.elf + dist/spotify-radio.elf.sha256
+# Cross-build radio305-core.elf with the pinned ps5-payload-sdk (v0.50, see docs/BUILDING.md).
+# Output: dist/radio305-core.elf + dist/radio305-core.elf.sha256
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Local paths (SDK, VM) can go in .env.local at the repo root (git-ignored).
@@ -16,5 +16,5 @@ BUILD="${BUILD:-build-ps5}"
   -DCMAKE_VERBOSE_MAKEFILE=OFF "$@" >/dev/null
 cmake --build "$BUILD"
 mkdir -p dist
-cp "$BUILD/spotify-radio.elf" dist/
-(cd dist && sha256sum spotify-radio.elf > spotify-radio.elf.sha256 && cat spotify-radio.elf.sha256)
+cp "$BUILD/radio305-core.elf" dist/
+(cd dist && sha256sum radio305-core.elf > radio305-core.elf.sha256 && cat radio305-core.elf.sha256)

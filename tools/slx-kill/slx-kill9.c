@@ -1,6 +1,6 @@
 // One-off: stop a running slx.elf that predates its quit-file support. Matches only
 // "payload.elf" processes with >= 10 threads and > 120 MB of address space (the
-// Soloist loader; spotify-radio.elf has a handful of threads), never itself.
+// Soloist loader; radio305-core.elf has a handful of threads), never itself.
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +25,7 @@ int main(void) {
   for (int i = 0; i < n; ++i) {
     const struct kinfo_proc* k = K(i);
     if (strcmp(k->ki_comm, "payload.elf") || k->ki_pid == getpid()) continue;
-    const int match = k->ki_size > (200u << 20); /* the loader maps ~370 MB; spotify-radio.elf ~17 MB */
+    const int match = k->ki_size > (200u << 20); /* the loader maps ~370 MB; radio305-core.elf ~17 MB */
     if (log) fprintf(log, "pid %d %s threads %d size %zu MB%s\n", k->ki_pid, k->ki_comm, k->ki_numthreads,
                      (size_t)(k->ki_size >> 20), match ? "  -> SIGTERM" : "");
     if (match) {

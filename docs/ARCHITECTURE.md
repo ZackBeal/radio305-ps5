@@ -8,9 +8,9 @@ How the pieces fit. For the evidence behind every game-side fact (addresses, str
 
 | Process (payload) | Source | Job |
 |---|---|---|
-| `ps5-spotify-radio.elf` | `tools/sr-launch/` | The single payload users send: it embeds the other two (a file in `/data/sr/payloads/` overrides the embedded copy) and sends them to elfldr (port 9021) in order, then watches their PID files: a PID file whose process is gone means a crash and the part is restarted with backoff; no PID file means it was stopped on purpose (quit file) and is left alone. |
+| `radio305.elf` | `tools/sr-launch/` | The single payload users send: it embeds the other two (a file in `/data/radio305/launcher/payloads/` overrides the embedded copy) and sends them to elfldr (port 9021) in order, then watches their PID files: a PID file whose process is gone means a crash and the part is restarted with backoff; no PID file means it was stopped on purpose (quit file) and is left alone. |
 | `slx.elf` | `port/slx/` | Loads the unmodified x86-64 Linux **Soloist** binary into a PS5 process: maps and relocates it, gives each thread a glibc-layout TCB, and runs its libc imports through shims that translate the Linux ABI to the PS5's FreeBSD-based one. `dlopen("libpulse.so.0")` returns the built-in fake libpulse. Soloist's code is never modified. |
-| `spotify-radio.elf` | `src/` | Everything else: audio pipeline, inputs, and the game side. |
+| `radio305-core.elf` | `src/` | Everything else: audio pipeline, inputs, and the game side. |
 
 All of them take their settings from files, because elfldr passes no arguments.
 
@@ -54,7 +54,7 @@ The takeover **replaces** the hidden station everywhere in the game, including i
 
 - `src/art/`: cover decoding and scaling, BC7 encoding, the "no artwork" and idle pictures, online cover lookup (Deezer / MusicBrainz) with a cache.
 - `src/config.*`: configuration (see [CONFIGURATION.md](CONFIGURATION.md)).
-- `src/platform/`: logging (capped log files), notifications and file helpers; the data directory is `/data/spotify-radio` on the console and `./.spotify-radio` on the host.
+- `src/platform/`: logging (capped log files), notifications and file helpers; the data directory is `/data/radio305` on the console and `./.radio305` on the host.
 - `tools/radio-probe/`: a read-only probe used for the reverse engineering.
 - `scripts/`: besides the build scripts, `soloist-bridge.py` (a PC-side stand-in for the fake libpulse, for testing the payload with Soloist on a PC), `mdns-advertise.py` and `vm.sh` (a FreeBSD test VM used while porting Soloist).
 

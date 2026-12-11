@@ -1,7 +1,7 @@
 #pragma once
 // Settings. elfldr can't pass argv, so on the console they come from <kDataDir>/config.txt
 // (key=value, # comments; unknown keys are logged and ignored). On host, --key value overrides.
-// Values out of range are clamped. examples/spotify-radio.config.txt is a commented starting point.
+// Values out of range are clamped. examples/radio305.config.txt is a commented starting point.
 //
 // What plays
 //   source=net                Spotify over TCP (Soloist via slx's fake libpulse, or a PC bridge);
@@ -9,19 +9,19 @@
 //   net_port=9204             where source=net listens (slx.conf's audio output points here)
 //   soloist_ws=127.0.0.1:9090 Soloist's WebSocket API: song, album art, skip/previous/pause
 //   music=1                   your music folders (radio_dir, /mnt/usb0..7/radio) as more inputs after Spotify
-//   radio_dir=/data/spotify-radio/music   its subfolders = inputs; the songs right in it = local_name
+//   radio_dir=/data/radio305/music   its subfolders = inputs; the songs right in it = local_name
 //                             (/data/vi-patch/radio, if present, is still scanned as an extra root)
 //   spotify_folder=Spotify    Spotify's input name (a radio_dir/<name>/ folder can hold its station.txt)
 //   local_name=Local          the input made of the songs right in radio_dir
-//   wav=/data/spotify-radio/test.wav  title=...  artist=...   (source=wav)
-//   cover=/data/spotify-radio/cover.jpg   wheel picture for tone/wav
+//   wav=/data/radio305/test.wav  title=...  artist=...   (source=wav)
+//   cover=/data/radio305/cover.jpg   wheel picture for tone/wav
 //
 // Where it plays
 //   sink=native               our own mixer and station in the game; tcp = raw s16le 48 kHz
 //                             stereo on :9203 instead (debugging without the game)
 //   radio_station=thrillbilly the hidden station we take over: thrillbilly (Thrillbilly Mud Club
 //                             Radio), vault (The Vault Radio, unproven) or a station name hash in hex
-//   sigs=/data/sr/gta6-sigs.txt  the game's addresses (host: sigscan EBOOT export)
+//   sigs=/data/radio305/gta6-sigs.txt  the game's addresses (host: sigscan EBOOT export)
 //
 // Sound
 //   volume=100                0..100, the station's own level
@@ -31,7 +31,7 @@
 //
 // The wheel
 //   wheel_hint=1              the "[L2] [R2] Skip   Both: Input" line under the song
-//                             (/data/spotify-radio/wheel-hint.txt overrides its text live)
+//                             (/data/radio305/wheel-hint.txt overrides its text live)
 //   wheel_icon=1              album art (or the input's picture) on the station's wheel icon
 //   live_label=1              the open wheel shows a new song at once; watch = log only; 0 = off
 //   song_line=0               1 = use the game's song line when the station has a title text
@@ -43,7 +43,7 @@
 //   ca_bundle=/data/soloist/ca-bundle.pem   CA certificates (PEM) for HTTPS (Soloist's own bundle)
 //   online_covers=0           1 = a local song with no cover of its own (and none in its folder) gets
 //                             one looked up by artist + title (sends both there; HTTPS; needs dns=);
-//                             cached in /data/spotify-radio/cover-cache
+//                             cached in /data/radio305/cover-cache
 //   cover_source=deezer       deezer (the most played version) or musicbrainz (towards the original album)
 #include <cstdint>
 #include <string>
@@ -53,7 +53,7 @@ namespace sr {
 struct Config {
   std::string source = "net";
   std::string sink = "native";
-  std::string wav = "/data/spotify-radio/test.wav";
+  std::string wav = "/data/radio305/test.wav";
   std::string title = "Test track";
   std::string artist;
   std::string cover;  // optional JPEG/PNG for the wheel icon (tone/wav sources)
@@ -62,7 +62,7 @@ struct Config {
   int netPort = 9204;  // source=net listen port
   std::string soloistWs = "127.0.0.1:9090";  // Soloist's --ws API (empty = none, e.g. a PC bridge)
   bool music = true;
-  std::string sigs = "/data/sr/gta6-sigs.txt";  // sigscan export of the game's addresses
+  std::string sigs = "/data/radio305/gta6-sigs.txt";  // sigscan export of the game's addresses
   bool wheelHint = true;
   bool wheelIcon = true;                // wheel_icon=0: the station keeps its own icon
   bool onlineCovers = false;            // online_covers=1: look up covers for local songs without one
@@ -71,7 +71,7 @@ struct Config {
   int liveLabel = 2;                    // live_label=1 (2 = on, the default) | watch (1: log only) | 0
   bool songLine = false;                // song_line=0|1; fall back to the name text during gaps
   uint32_t radioStation = 0xFD094486u;  // the hidden station taken over (Thrillbilly)
-  std::string radioDir = "/data/spotify-radio/music";
+  std::string radioDir = "/data/radio305/music";
   std::string spotifyFolder = "Spotify";
   std::string localName = "Local";
   float musicBoostDb = 0.0f;

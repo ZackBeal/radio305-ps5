@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(spotify_radio CXX C)
+project(radio305 CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,7 +36,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/game/sigs/${S
 configure_file(src/game/sigs/builtin_sigs.cpp.in ${CMAKE_BINARY_DIR}/generated/builtin_sigs.cpp @ONLY)
 set(SR_BUILTIN_SIGS_SRC ${CMAKE_BINARY_DIR}/generated/builtin_sigs.cpp)
 
-add_executable(spotify-radio
+add_executable(radio305-core
   ${SR_BUILTIN_SIGS_SRC}
   src/main.cpp
   src/config.cpp
@@ -71,10 +71,10 @@ add_executable(spotify-radio
   src/game/wheel_refresh.cpp
   src/game/station_icon.cpp
 )
-target_include_directories(spotify-radio PRIVATE src)
-target_compile_definitions(spotify-radio PRIVATE SR_VERSION="${SR_VERSION}")
+target_include_directories(radio305-core PRIVATE src)
+target_compile_definitions(radio305-core PRIVATE SR_VERSION="${SR_VERSION}")
 find_package(Threads REQUIRED)
-target_link_libraries(spotify-radio PRIVATE Threads::Threads)
+target_link_libraries(radio305-core PRIVATE Threads::Threads)
 
 if(SR_PS5)
   # Read-only check of the GTA VI signature table against the running game (docs/history/native-radio-plan.md)
@@ -85,10 +85,10 @@ if(SR_PS5)
   set_target_properties(radio-probe PROPERTIES SUFFIX ".elf")
   target_link_libraries(radio-probe PRIVATE kernel)
 
-  target_compile_definitions(spotify-radio PRIVATE SR_PS5=1)
-  set_target_properties(spotify-radio PROPERTIES SUFFIX ".elf")
+  target_compile_definitions(radio305-core PRIVATE SR_PS5=1)
+  set_target_properties(radio305-core PROPERTIES SUFFIX ".elf")
   # libkernel provides sceKernelSendNotificationRequest
-  target_link_libraries(spotify-radio PRIVATE kernel SceNetCtl)
+  target_link_libraries(radio305-core PRIVATE kernel SceNetCtl)
 endif()
 
 if(SR_WITH_TLS)
@@ -105,8 +105,8 @@ if(SR_WITH_TLS)
   set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
   set(GEN_FILES OFF CACHE BOOL "" FORCE)
   add_subdirectory(third_party/mbedtls mbedtls EXCLUDE_FROM_ALL)
-  target_compile_definitions(spotify-radio PRIVATE SR_WITH_TLS=1)
-  target_link_libraries(spotify-radio PRIVATE mbedtls mbedx509 mbedcrypto)
+  target_compile_definitions(radio305-core PRIVATE SR_WITH_TLS=1)
+  target_link_libraries(radio305-core PRIVATE mbedtls mbedx509 mbedcrypto)
 endif()
 
 

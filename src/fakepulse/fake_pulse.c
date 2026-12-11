@@ -7,7 +7,7 @@
  * (Soloist) is not modified. Env:
  *   SR_PULSE_OUT=unix:/path  send PCM to a local stream socket (the bridge listens;
  *                        reconnects on its own, never blocks or signals the client)
- *   SR_PULSE_OUT=tcp:HOST:PORT  send framed PCM to spotify-radio.elf's net source
+ *   SR_PULSE_OUT=tcp:HOST:PORT  send framed PCM to radio305-core.elf's net source
  *                        ([u8 1][u32 len][pcm], see src/source/net_source.hpp)
  *   SR_PULSE_OUT=/path   or write it to a file (testing)
  *   SR_PULSE_LOG=1       log every call to stderr (to learn what a client uses)

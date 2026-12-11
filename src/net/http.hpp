@@ -19,7 +19,7 @@ uint32_t dnsA(const std::string& server, const std::string& name);
 
 struct HttpOptions {
   std::string caFile;                      // set: https:// over TLS, checked against it; empty: https:// fetched as http://
-  std::string userAgent = "spotify-radio";
+  std::string userAgent = "radio305";
   int redirects = 0;                       // 3xx followed at most this many times
   int* status = nullptr;                   // out: the last HTTP status (0 = no answer)
 };

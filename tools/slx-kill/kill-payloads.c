@@ -1,4 +1,4 @@
-// kill-payloads.elf: SIGKILL every process named KILL_NAME (default "payload.elf": our payloads: spotify-radio,
+// kill-payloads.elf: SIGKILL every process named KILL_NAME (default "payload.elf": our payloads: radio305,
 // slx, sr-launch, radio-probe) except itself. Build with -DKILL_NAME=\"vi-patch.elf\" for kill-vipatch.elf. No file access and no notifications, so it still
 // works while the console's storage or shell is stuck. Result: a klog line only.
 #include <signal.h>
