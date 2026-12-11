@@ -118,7 +118,7 @@ Both ranges are free today (the name buffers end at +0x30800; the takeover state
 - With `song_line=1`, the first song appeared in the game's own line ("song line active" 6 s after start, the name text reduced to "Spotify" + hint).
 - **After that the line never changed.** Not with the wheel open on skips (each skip published new strings and queued a label refresh), not after closing and reopening the wheel, not after scrolling away and back. It kept showing the first song.
 - **Conclusion:** the game copies the song strings when it first resolves a title/artist hash pair, and doesn't read them again while that pair stays the same. Swapping the text behind unchanged hashes (the core of v1) can't refresh it.
-  - miami-ytradio confirms this indirectly: it forces a re-read by making the hashes change, alternating the marker ID (see `docs/research/miami-ytradio.md`).
+  - So changing the hashes (for example alternating the marker ID) should force a re-read; not tested here.
 - **Pointer check:** the two slots held the expected Spotify and Local strings after consecutive publishes. This suggests the stale display was in the UI cache, although the publish sequence was not independently confirmed.
 - **Rollback:**
   - the clean stop restored both originals and cleared the journal (checked with `peek`);
