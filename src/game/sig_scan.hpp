@@ -11,6 +11,7 @@
 // On the PS5 the game's code is execute-only, so the code segment can't be read back
 // from a payload; it is scanned in the decrypted executable on the PC (ImageView
 // from an ELF file) and the results are checked live against readable data.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -53,6 +54,9 @@ class ImageView {
   bool read(uint64_t va, void* dst, size_t n) const;
   bool write(uint64_t va, const void* src, size_t n);
   size_t relocationsApplied() const { return relocs_; }
+  // ELF files only: whether an R_X86_64_RELATIVE relocation writes the 8 bytes at va (a pointer
+  // the loader rebases, e.g. a vtable slot), as opposed to a plain number.
+  bool relocated(uint64_t va) const { return std::binary_search(relocSites_.begin(), relocSites_.end(), va); }
   // ELF files only: end of the last writable PT_LOAD (va + memsz: the bss end), and the PLT
   // imports (symbol name, on the PS5 a NID such as "vSMAm3cxYTY#B#C" -> its GOT entry).
   uint64_t writableEnd() const { return rwEnd_; }
@@ -61,6 +65,7 @@ class ImageView {
  private:
   std::vector<Segment> segs_;
   size_t relocs_ = 0;
+  std::vector<uint64_t> relocSites_;  // sorted
   uint64_t rwEnd_ = 0;
   std::map<std::string, uint64_t> imports_;
 };

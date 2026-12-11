@@ -49,8 +49,19 @@ class NativeSink final : public PcmSink, public MetadataSink {
   static constexpr uint32_t kHighWater = 48000 * 3 / 10;
   static constexpr uint64_t kModuleBase = 0x400000;  // the eboot's load address
 
+  // Signature tables in order of preference (e.g. the console's gta6-sigs.txt, then the built-in
+  // one). The first whose live checks match the running game is used; one without checks (an
+  // older export) only if none matches. None usable: the sink never installs.
+  struct SigTable {
+    std::string origin;  // for the log
+    SigValues values;
+  };
+  NativeSink(GameMemory& mem, GameKernel& kern, std::vector<SigTable> tables)
+      : mem_(mem), mapper_(mem, kern), tables_(std::move(tables)) {}
   NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
-      : mem_(mem), mapper_(mem, kern), sigs_(std::move(sigs)) {}
+      : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
+  const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
+  bool sigsRefused() const { return sigsRefused_; }  // no table fits the running game (already notified)
   ~NativeSink() override { stop(); }
 
   const char* name() const override { return "native"; }
@@ -153,7 +164,11 @@ class NativeSink final : public PcmSink, public MetadataSink {
 
   GameMemory& mem_;
   BlockMapper mapper_;
-  SigValues sigs_;
+  std::vector<SigTable> tables_;
+  SigValues sigs_;           // the chosen table
+  std::string sigsOrigin_;   // its origin; empty until chosen
+  bool sigsRefused_ = false; // no table fits this game: never install
+  bool chooseSigs();
   Addrs a_;
   bool resolved_ = false;
   int target_ = -1;  // the sound id our mixer serves (MixerState.target)

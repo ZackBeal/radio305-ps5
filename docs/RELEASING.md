@@ -4,7 +4,7 @@
 
 | Workflow | When | What |
 |---|---|---|
-| [`ci.yml`](../.github/workflows/ci.yml) | pull requests, pushes to branches other than `main`, manual | host build and all 20 test suites on Ubuntu (PulseAudio headers from apt; mbedTLS through `scripts/fetch-mbedtls.sh`, SHA-256 checked) |
+| [`ci.yml`](../.github/workflows/ci.yml) | pull requests, pushes to branches other than `main`, manual | host build and all 19 test suites on Ubuntu (PulseAudio headers from apt; mbedTLS through `scripts/fetch-mbedtls.sh`, SHA-256 checked) |
 | [`build-release.yml`](../.github/workflows/build-release.yml) | pushes to `main`, `v*` tags, manual | the same host tests, then the PS5 payloads built with the PS5 payload SDK v0.50 (the zip's SHA-256 is checked), `SHA256SUMS`, uploaded as the `ps5-payloads` artifact; on a `v*` tag, also published as a GitHub Release |
 
 Actions are pinned by commit SHA. Both workflows only read the repository, except the release job, which needs `contents: write` to create the release.
@@ -18,7 +18,9 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-After the tests and builds pass, the release gets `spotify-radio.elf`, `slx.elf`, `slx-sup.elf`, `sr-launch.elf` and `SHA256SUMS`. Users verify downloads with `sha256sum -c SHA256SUMS`. Soloist is supplied separately and is never part of a release.
+After the tests and builds pass, the release gets `ps5-spotify-radio.elf` (the one payload users send), the separate `spotify-radio.elf` and `slx.elf`, and `SHA256SUMS`. Users verify downloads with `sha256sum -c SHA256SUMS`. Soloist is supplied separately and is never part of a release.
+
+`ps5-spotify-radio.elf` is the one payload most users send: it embeds `spotify-radio.elf`, `slx.elf`, the example configs and (when fetched) the CA bundle, creates the folders and default configs on first run, and falls back to a developer override under `/data/sr/payloads/` when those files are present. The workflow builds it with `tools/sr-launch/build-ps5.sh` after the other two payloads.
 
 Before tagging, move the "Unreleased" entries in [CHANGELOG.md](../CHANGELOG.md) under the new version.
 

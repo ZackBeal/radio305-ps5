@@ -50,23 +50,20 @@ Soloist's documentation links to Spotify's [Terms and Conditions of Use](https:/
 
 ## Install and quick start
 
-Copy these to the console over FTP:
+You send **one** payload, `ps5-spotify-radio.elf`. It carries the radio payload, the Soloist loader (`slx.elf`), the default configs and a CA bundle. On its first run it creates `/data/sr`, `/data/spotify-radio` (with `music/`) and `/data/soloist`, and writes the default `config.txt` and `slx.conf`. Files that already exist are never overwritten, so edit them afterwards as you like. The game addresses for GTA VI 01.002.001 are built in, and checked against the running game before use; another game version needs a `gta6-sigs.txt` (see [Building](docs/BUILDING.md#game-signatures)).
+
+Copy over FTP before the first run:
 
 | Put | At |
 |---|---|
-| Soloist binary (named `soloist`), `ca-bundle.pem` | `/data/soloist/` |
-| [`examples/slx.conf`](examples/slx.conf) (edit the DNS server) | `/data/soloist/slx.conf` |
-| [`examples/spotify-radio.config.txt`](examples/spotify-radio.config.txt) (edit `dns=`) | `/data/spotify-radio/config.txt` |
-| `gta6-sigs.txt` (from `sigscan <eboot> export`, see [Building](docs/BUILDING.md#game-signatures)) | `/data/sr/gta6-sigs.txt` |
-| `spotify-radio.elf`, `slx.elf` | `/data/sr/payloads/` |
-| `sr-launch.elf` | anywhere; `/data/sr/sr-launch.elf` is a handy place |
-| your music (optional) | `/data/vi-patch/radio/` (the default `radio_dir`; change it with `radio_dir=`), and/or `radio/` on a USB drive |
+| your own Soloist binary, named `soloist` (never shipped with this project) | `/data/soloist/soloist` |
+| your music (optional) | `/data/spotify-radio/music/` (the default `radio_dir`; a `/data/vi-patch/radio/` from older setups is still scanned), and/or `radio/` on a USB drive |
 
 Then:
 
 1. Load homebrew on the console, start GTA VI.
-2. Do Soloist's one-time setup (API key, pairing) once; see Spotify's Soloist documentation linked above.
-3. Send `sr-launch.elf` to elfldr (`cat sr-launch.elf > /dev/tcp/<console-ip>/9021`). The radio payload waits for the game's radio and installs itself, so there is no order to keep between the game and the payloads.
+2. Once: put your [Soloist API key](https://developer.spotify.com/documentation/soloist/concepts/authentication) in a text file and upload it as `/data/soloist/api-key.txt`. At the next launch Soloist saves it in its data folder (`soloist setup-api-key`), the file is deleted, and a notification confirms it. Pairing needs no extra step: the first time you pick the console in the Spotify app, Soloist logs in and remembers it.
+3. Send `ps5-spotify-radio.elf` to elfldr (`cat ps5-spotify-radio.elf > /dev/tcp/<console-ip>/9021`). The radio payload waits for the game's radio and installs itself, so there is no order to keep between the game and the payloads. Without `/data/soloist/soloist` the radio still runs (your music only) and a notification says where Soloist goes.
 4. In the Spotify app on your phone, pick the console's Connect device (named by `-n` in `slx.conf`, `PS5 Radio` in the example) and play something.
 5. In the game, open the radio wheel: the station is the last entry.
 
@@ -78,7 +75,7 @@ Then:
 | `/data/soloist/quit` | Soloist's loader |
 | `/data/sr/quit` | the watchdog only (the payloads keep running) |
 
-After a console reboot, load homebrew again and resend `sr-launch.elf`.
+After a console reboot, load homebrew again and resend `ps5-spotify-radio.elf`.
 
 ## In the game
 
@@ -106,7 +103,7 @@ The station is **Thrillbilly Mud Club Radio**, a station the game hides: the pay
 | `boost_db` / `music_boost_db` | `6` / `0` | make-up gain for Spotify / your files, with a peak limiter (-24..18) |
 | `volume` | `100` | the station's level (0..100) |
 | `music` | `1` | your music folders as more inputs |
-| `radio_dir` | `/data/vi-patch/radio` | where your music is |
+| `radio_dir` | `/data/spotify-radio/music` | where your music is |
 | `online_covers` / `cover_source` | `0` / `deezer` | look up covers for local songs without one (`deezer` or `musicbrainz`) |
 
 Every key, its default and range: [docs/CONFIGURATION.md](docs/CONFIGURATION.md), which also covers `slx.conf`, network access and the optional wheel-hint file.
@@ -121,7 +118,7 @@ Logs (read them over FTP): `/data/spotify-radio/spotify-radio.log` (the radio; t
 | Station there, no sound | `slx.log`: is Soloist paired and playing (`now playing` in the radio log)? Is the phone connected to the console's Connect device? `native: off air` just means the station isn't tuned right now. |
 | The phone hangs on "connecting" to the console, or the console stopped being the active device | Force-stop the Spotify app on the phone and pick the console again. (Seen live: the app's own connection state got stuck; restarting Soloist alone didn't help.) |
 | The phone doesn't see the console | Soloist runs (`slx.log`), and the phone is on the same network. |
-| No album art | Is `dns=` set? `http:` / `soloist: cover …` lines name the failing host: allow it ([network access](docs/CONFIGURATION.md#network-access)). |
+| No album art | The radio log's `dns:` line names the DNS server in use (set `dns=` if it found none). `http:` / `soloist: cover …` lines name the failing host: allow it ([network access](docs/CONFIGURATION.md#network-access)). |
 | L2/R2 do nothing | The wheel must be open on our station (`radio wheel open on our station` in the log). |
 | Crackles or gaps | The radio log's `5 s:` summary counts underruns; `kernel rw: … via the pipe fallback` should stay 0. |
 | The game shows Thrillbilly's own name/icon after a crash | Start the radio again in the same game session: it finds its saved state in the game and puts everything right; a game restart resets it anyway. |
@@ -139,7 +136,7 @@ Full instructions (SDK setup, `sr-launch.elf`, game signatures, reproducible bui
 
 ## Testing
 
-20 host test suites run with `ctest` (audio pipeline, the in-game mixer executed on the host, station takeover, the song-line emulation, wheel text, icon, covers, HTTP, music folders, the fake libpulse, …). Two of them, the fake-libpulse tests, need the PulseAudio headers and are skipped without them. There are no automated tests against a real console or the game; those are done by hand.
+19 host test suites run with `ctest` (audio pipeline, the in-game mixer executed on the host, station takeover, the song-line emulation, wheel text, icon, covers, HTTP, music folders, the fake libpulse, …). Two of them, the fake-libpulse tests, need the PulseAudio headers and are skipped without them. There are no automated tests against a real console or the game; those are done by hand.
 
 ## Project layout
 

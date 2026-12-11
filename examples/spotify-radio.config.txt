@@ -7,7 +7,8 @@ source=net
 net_port=9204
 # Soloist's local API: song, album art, skip / previous
 soloist_ws=127.0.0.1:9090
-# your music after Spotify: /data/vi-patch/radio (and USB:/radio); L2+R2 on the wheel switches
+# your music after Spotify: /data/spotify-radio/music (and USB:/radio; a legacy
+# /data/vi-patch/radio is still scanned if present); L2+R2 on the wheel switches
 music=1
 local_name=Local
 
@@ -27,12 +28,10 @@ wheel_icon=1
 live_label=1
 # Experimental: put the title and artist in the game's song line when available.
 song_line=0
-# 1 = a PS5 notification for each new song
-song_notify=0
 
 # ---- album art ----
-# your router (the payload has no resolver of its own); without it there is no album art
-dns=192.0.2.1
+# DNS server for album art: empty or auto = the console's own (its network settings), or your router's address
+dns=
 # HTTPS certificates (Soloist's own bundle)
 ca_bundle=/data/soloist/ca-bundle.pem
 # covers for local songs with none of their own: looked up online by artist + title

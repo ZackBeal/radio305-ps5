@@ -24,7 +24,7 @@ The authoritative list is [`src/config.hpp`](../src/config.hpp) / [`src/config.c
 | `net_port` | `9204` | TCP port the `net` source listens on on the console. Range 1..65535. The `SR_PULSE_OUT` line in `slx.conf` must point at the same port. |
 | `soloist_ws` | `127.0.0.1:9090` | Soloist's local WebSocket API (song, cover, skip, pause). Must match `--ws` in `slx.conf`. Empty = none. |
 | `music` | `1` | `1`: your music folders are more inputs after Spotify. `0`: Spotify only. |
-| `radio_dir` | `/data/vi-patch/radio` | Folder with your music: the songs right in it are one input, every subfolder is another. USB drives are scanned too, at `/mnt/usb0` to `/mnt/usb7` + `/radio`. |
+| `radio_dir` | `/data/spotify-radio/music` | Folder with your music: the songs right in it are one input, every subfolder is another. `/data/vi-patch/radio` is still scanned if present. USB drives are scanned too, at `/mnt/usb0` to `/mnt/usb7` + `/radio`. |
 | `spotify_folder` | `Spotify` | Spotify's input name. A `radio_dir/<name>/` folder with a `station.txt` can give it a different name on the wheel. |
 | `local_name` | `Local` | Name of the input made of the songs right in `radio_dir`. |
 | `wav`, `title`, `artist`, `cover` | `/data/spotify-radio/test.wav`, `Test track`, (empty), (empty) | For `source=wav` / `tone` only: the file, the song line, and a JPEG/PNG for the wheel icon. |
@@ -35,7 +35,7 @@ The authoritative list is [`src/config.hpp`](../src/config.hpp) / [`src/config.c
 |---|---|---|
 | `sink` | `native` | `native`: our own mixer and station inside the game. `tcp`: raw s16le 48 kHz stereo served on port 9203 instead (debugging without the game). Anything else: error and exit. |
 | `radio_station` | `thrillbilly` | The hidden station the payload takes over: `thrillbilly` (Thrillbilly Mud Club Radio), `vault` (The Vault Radio, **unproven**), or a station-name hash in hex. An invalid value is logged and falls back to `thrillbilly`. |
-| `sigs` | `/data/sr/gta6-sigs.txt` | The game's addresses, exported on a PC with `sigscan` ([BUILDING](BUILDING.md#game-signatures)). |
+| `sigs` | `/data/sr/gta6-sigs.txt` | Optional: the game's addresses for another game version, exported on a PC with `sigscan` ([BUILDING](BUILDING.md#game-signatures)). The table for 01.002.001 is built in. Every table is checked against the running game first; one that doesn't match is never used. |
 
 ### Sound
 
@@ -53,15 +53,14 @@ The authoritative list is [`src/config.hpp`](../src/config.hpp) / [`src/config.c
 | `wheel_icon` | `1` | Album art (or the input's picture) on the station's wheel icon. `0`: the station keeps its own icon. |
 | `live_label` | `1` | The open wheel shows a new song at once. `watch`: log only, don't refresh. `0`: off. |
 | `song_line` | `0` | Experimental, **leave at 0**: `1` puts the song in the game's own song line, but the game only reads it once, so it keeps showing the first song (see `docs/design/song-line.md`; a v2 is being designed). |
-| `song_notify` | `0` | `1` = a PS5 notification ("♫ title — artist") for each new song, once it has played 2 s (quick skips and input switches announce only where you land). Status lines aren't announced. |
 
 ### Album art and network
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dns` | (empty) | DNS server for cover downloads, normally your router. The payload has no resolver of its own: empty means no album art from the network. |
+| `dns` | (empty) | DNS server for cover downloads. Empty or `auto`: the console's own DNS server from its network settings; or an address, e.g. your router. |
 | `ca_bundle` | `/data/soloist/ca-bundle.pem` | CA certificates (PEM) for HTTPS. Without a readable bundle, Spotify's covers fall back to plain HTTP. |
-| `online_covers` | `0` | `1`: a local song with no cover of its own (and none in its folder) gets one looked up by artist and title (both are sent to the chosen service; HTTPS; needs `dns=`). Only the exact value `1` turns it on. Cached in `/data/spotify-radio/cover-cache`, misses included. |
+| `online_covers` | `0` | `1`: a local song with no cover of its own (and none in its folder) gets one looked up by artist and title (both are sent to the chosen service; HTTPS; needs a DNS server, see `dns`). Only the exact value `1` turns it on. Cached in `/data/spotify-radio/cover-cache`, misses included. |
 | `cover_source` | `deezer` | `deezer` (the most-played version) or `musicbrainz` (ranked towards the original release). Anything else means `deezer`. |
 
 ## Soloist: `slx.conf`
@@ -81,7 +80,7 @@ Environment variables used by the loader and its built-in fake libpulse:
 
 | Variable | Meaning |
 |---|---|
-| `SLX_DNS` | DNS server for Soloist's own lookups (the console has no `/etc/resolv.conf` for payloads): set it to your router. |
+| `SLX_DNS` | DNS server for Soloist's own lookups (the console has no `/etc/resolv.conf` for payloads). Unset or `auto`: the console's own DNS server from its network settings; or an address, e.g. your router. |
 | `SR_PULSE_OUT` | Where Soloist's audio goes. `tcp:127.0.0.1:9204` for the radio payload's `net_port`. |
 | `SR_PULSE_VOLUME` | `fixed`: ignore the Spotify app's volume slider (the station always gets full-scale audio). `cubic` (default): follow it. |
 | `SR_PULSE_LOG` | `1`: log every libpulse call (debugging). |

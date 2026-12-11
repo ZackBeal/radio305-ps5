@@ -13,7 +13,7 @@ cmake --build build-host -j
 (cd build-host && ctest --output-on-failure)
 ```
 
-- **20 test suites.** The two `fakepulse_*` suites are skipped (CMake prints "PulseAudio headers not found") when the headers are missing; the other 18 always run.
+- **19 test suites.** The two `fakepulse_*` suites are skipped (CMake prints "PulseAudio headers not found") when the headers are missing; the other 17 always run.
 - `-DSR_WITH_TLS=OFF` builds without mbedTLS (no HTTPS, so no album art over the network) and skips the fetch step.
 - The host build also produces the `sigscan` tool (`build-host/sigscan`).
 - `build*/` and `dist/` are git-ignored. Keep build trees out of `/tmp` if it is small on your machine; `-B` can point anywhere.
@@ -36,10 +36,19 @@ echo 'PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk' > .env.local
 
 ```sh
 scripts/fetch-mbedtls.sh
+scripts/fetch-ca-bundle.sh  # pinned Mozilla CA bundle -> third_party/ca-bundle/cacert.pem (optional, see below)
 scripts/build-ps5.sh        # -> dist/spotify-radio.elf (+ .sha256)
 port/slx/build-ps5.sh       # -> dist/soloist-ps5/slx.elf and slx-sup.elf
-"$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -o dist/soloist-ps5/sr-launch.elf tools/sr-launch/launch.c -lkernel
+tools/sr-launch/build-ps5.sh  # -> dist/ps5-spotify-radio.elf (+ .sha256), the single payload users send
 ```
+
+### The single-payload launcher (`ps5-spotify-radio.elf`)
+
+`tools/sr-launch/build-ps5.sh` builds the launcher from `tools/sr-launch/launch.c` plus `tools/sr-launch/blobs.S`, which embeds (`incbin`) `dist/spotify-radio.elf`, `dist/soloist-ps5/slx.elf`, `examples/spotify-radio.config.txt` and `examples/slx.conf` — so build those two payloads first; the script stops with a clear error if either is missing. The version logged at start (`sr-launch <version>`) comes from `git describe --tags --always --dirty`, passed as `-DSR_VERSION` (fallback `"unknown"`). Set `PS5_PAYLOAD_SDK` in the environment first, as for the other PS5 builds.
+
+If `third_party/ca-bundle/cacert.pem` exists it is embedded too and written to `/data/soloist/ca-bundle.pem` on first run; without it the launcher builds with an empty CA blob and writes no bundle (`scripts/fetch-ca-bundle.sh` fetches the pinned bundle; it needs its `DATE`/`SHA256` placeholders filled in first).
+
+At start the launcher creates `/data/sr`, `/data/spotify-radio(/music)` and `/data/soloist(/data,/cache)`, writes the example `config.txt`/`slx.conf` (and the CA bundle) only if missing — never overwriting user files — and sends the embedded payloads to elfldr, unless `/data/sr/payloads/<name>.elf` exists, which then overrides the embedded copy. If `/data/soloist/soloist` is missing it logs that, shows a notification, and runs the radio without slx.
 
 `port/slx/build-ps5.sh` copies the PulseAudio headers from `/usr/include/pulse`, so it needs them installed. `radio-probe.elf` (the read-only reverse-engineering probe) is another target of the PS5 CMake build: `cmake --build build-ps5 --target radio-probe`.
 
@@ -53,14 +62,14 @@ The build is set up so the binaries contain no absolute source paths (`-ffile-pr
 
 ## Game signatures
 
-The game's code is execute-only on the console, so the payload cannot scan it. Instead the addresses are resolved on a PC against **your own decrypted copy of the game's eboot** and exported to a text file the payload reads:
+The game's code is execute-only on the console, so the payload cannot scan it. Instead the addresses are resolved on a PC against a decrypted copy of the game's eboot. The table for **01.002.001** is committed (`src/game/sigs/`, addresses and live checks only, no game code) and compiled into the payload. For another game version, export your own and put it on the console; it is preferred over the built-in one when its checks match:
 
 ```sh
 build-host/sigscan /path/to/eboot.bin resolve              # checks every signature matches exactly once
 build-host/sigscan /path/to/eboot.bin export > gta6-sigs.txt
 ```
 
-Copy `gta6-sigs.txt` to `/data/sr/gta6-sigs.txt` on the console (the `sigs=` setting). `export` fails if any signature does not resolve, which is how a game update shows up. Signatures live in `src/game/gta6_signatures.hpp`, and each must match exactly once. How they were derived: [gta6-radio-re.md](gta6-radio-re.md). `sigscan` has more modes for research (`find`, `xref`, `calls`, `q`, `rank`); the comment at the top of `tools/sigscan/sigscan.cpp` lists all modes (the usage line it prints is shorter).
+Copy `gta6-sigs.txt` to `/data/sr/gta6-sigs.txt` on the console (the `sigs=` setting). The export ends with `check.<address>=<value>` lines: pointers in the game's vtables, which the payload reads in the running game before it trusts the table (at least 3 of 4 must match), so a table never drives writes into another game version. After changing signatures, regenerate the built-in table with the same command into `src/game/sigs/PPSA38500-01.002.001.txt`. `export` fails if any signature does not resolve, which is how a game update shows up. Signatures live in `src/game/gta6_signatures.hpp`, and each must match exactly once. How they were derived: [gta6-radio-re.md](gta6-radio-re.md). `sigscan` has more modes for research (`find`, `xref`, `calls`, `q`, `rank`); the comment at the top of `tools/sigscan/sigscan.cpp` lists all modes (the usage line it prints is shorter).
 
 ## Release builds
 

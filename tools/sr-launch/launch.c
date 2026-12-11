@@ -1,7 +1,9 @@
 // sr-launch.elf: start the Spotify-radio stack in order and keep it running.
 //
-//   /data/sr/payloads/spotify-radio.elf  the radio payload
-//   /data/sr/payloads/slx.elf            the Soloist loader (port/slx)
+// The two payloads are embedded (blobs.S: dist/spotify-radio.elf and
+// dist/soloist-ps5/slx.elf), so this one file is all a user sends. A file at
+//   /data/sr/payloads/spotify-radio.elf  or  /data/sr/payloads/slx.elf
+// overrides the embedded copy (developer override, logged at each send).
 //
 // 1. spotify-radio.elf, unless its PID file names a live process; wait for the file.
 // 2. slx.elf, the same way (/data/soloist/slx.pid).
@@ -26,6 +28,29 @@
 #include <unistd.h>
 
 #define DIR "/data/sr"
+#ifndef SR_VERSION
+#define SR_VERSION "unknown"
+#endif
+/* Embedded blobs (tools/sr-launch/blobs.S). */
+extern const unsigned char sr_blob_radio_start[], sr_blob_radio_end[];
+extern const unsigned char sr_blob_slx_start[], sr_blob_slx_end[];
+extern const unsigned char sr_blob_config_start[], sr_blob_config_end[];
+extern const unsigned char sr_blob_slxconf_start[], sr_blob_slxconf_end[];
+extern const unsigned char sr_blob_ca_start[], sr_blob_ca_end[];
+
+typedef struct {
+  char unused[45];
+  char message[3075];
+} notify_request_t;
+int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
+
+static void notify(const char* msg) {
+  notify_request_t req;
+  memset(&req, 0, sizeof req);
+  snprintf(req.message, sizeof req.message, "%s", msg);
+  sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
 static FILE* g_log;
 static void L(const char* fmt, ...) {
   va_list ap;
@@ -64,15 +89,7 @@ static int alive(pid_t pid) {
   return pid > 0 && kill(pid, 0) == 0 && proc_comm(pid, comm, sizeof comm) && strcmp(comm, "eboot.bin");
 }
 
-static int send_elf(const char* path) {
-  FILE* f = fopen(path, "rb");
-  if (!f) { L("missing %s", path); return -1; }
-  fseek(f, 0, SEEK_END);
-  const long n = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  char* data = malloc((size_t)n);
-  if (!data || fread(data, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(data); return -1; }
-  fclose(f);
+static int send_buf(const char* label, const unsigned char* data, size_t n) {
   int s = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in a;
   memset(&a, 0, sizeof a);
@@ -81,24 +98,50 @@ static int send_elf(const char* path) {
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   int rc = -1;
   if (s >= 0 && connect(s, (struct sockaddr*)&a, sizeof a) == 0) {
-    long off = 0;
+    size_t off = 0;
     while (off < n) {
-      const ssize_t w = write(s, data + off, (size_t)(n - off));
+      const ssize_t w = write(s, data + off, n - off);
       if (w <= 0) break;
-      off += w;
+      off += (size_t)w;
     }
     rc = off == n ? 0 : -1;
   }
   if (s >= 0) close(s);
-  free(data);
-  L("sent %s (%ld bytes): %s", path, n, rc ? "FAILED" : "ok");
+  L("sent %s (%zu bytes): %s", label, n, rc ? "FAILED" : "ok");
   return rc;
+}
+
+static int send_file(const char* path) {
+  FILE* f = fopen(path, "rb");
+  if (!f) { L("missing %s", path); return -1; }
+  fseek(f, 0, SEEK_END);
+  const long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  char* data = malloc(n > 0 ? (size_t)n : 1);
+  if (!data || (n > 0 && fread(data, 1, (size_t)n, f) != (size_t)n)) { fclose(f); free(data); return -1; }
+  fclose(f);
+  const int rc = send_buf(path, (const unsigned char*)data, n > 0 ? (size_t)n : 0);
+  free(data);
+  return rc;
+}
+
+/* Write the embedded default only when the target does not exist yet. */
+static void write_if_missing(const char* path, const unsigned char* data, size_t n) {
+  if (access(path, F_OK) == 0) return;
+  FILE* f = fopen(path, "wb");
+  if (!f) { L("cannot write %s: %s", path, strerror(errno)); return; }
+  const int ok = n == 0 || fwrite(data, 1, n, f) == n;
+  if (fclose(f) != 0) { L("cannot write %s: %s", path, strerror(errno)); return; }
+  if (ok) L("wrote %s (%zu bytes)", path, n);
+  else L("cannot write %s: %s", path, strerror(errno));
 }
 
 typedef struct {
   const char* name;
-  const char* elf;
+  const char* elf; /* developer-override path, if a file exists there */
   const char* pidfile;
+  const unsigned char* blob;
+  size_t blob_len;
   int failures;
   time_t next_try, started;
   int running; /* seen alive since our last (re)start */
@@ -107,7 +150,12 @@ typedef struct {
 
 static int start_comp(comp* c) {
   unlink(c->pidfile);
-  if (send_elf(c->elf)) return -1;
+  if (access(c->elf, F_OK) == 0) {
+    L("using override %s", c->elf);
+    if (send_file(c->elf)) return -1;
+  } else if (send_buf(c->name, c->blob, c->blob_len)) {
+    return -1;
+  }
   for (int i = 0; i < 100; ++i) { /* up to 10 s for the PID file */
     usleep(100000);
     const pid_t p = read_pid(c->pidfile);
@@ -128,14 +176,58 @@ int main(void) {
   if (stat(DIR "/launch.log", &ls) == 0 && ls.st_size > 256 * 1024) rename(DIR "/launch.log", DIR "/launch.log.1");
   g_log = fopen(DIR "/launch.log", "a"); /* keep history: restarts are what we want to see (one old copy) */
   unlink(DIR "/quit");
+  L("sr-launch %s", SR_VERSION);
   L("sr-launch start (pid %d)", getpid());
 
+  mkdir("/data/spotify-radio", 0777);
+  mkdir("/data/spotify-radio/music", 0777);
+  mkdir("/data/soloist", 0777);
+  mkdir("/data/soloist/data", 0777);
+  mkdir("/data/soloist/cache", 0777);
+  write_if_missing("/data/spotify-radio/config.txt", sr_blob_config_start,
+                   (size_t)(sr_blob_config_end - sr_blob_config_start));
+  write_if_missing("/data/soloist/slx.conf", sr_blob_slxconf_start,
+                   (size_t)(sr_blob_slxconf_end - sr_blob_slxconf_start));
+#ifdef SR_HAS_CA
+  write_if_missing("/data/soloist/ca-bundle.pem", sr_blob_ca_start,
+                   (size_t)(sr_blob_ca_end - sr_blob_ca_start));
+#endif
+
   comp comps[2] = {
-      {"spotify-radio", DIR "/payloads/spotify-radio.elf", "/data/spotify-radio/pid", 0, 0, 0, 0, 1},
-      {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid", 0, 0, 0, 0, 1},
+      {"spotify-radio", DIR "/payloads/spotify-radio.elf", "/data/spotify-radio/pid",
+       sr_blob_radio_start, (size_t)(sr_blob_radio_end - sr_blob_radio_start), 0, 0, 0, 0, 1},
+      {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid",
+       sr_blob_slx_start, (size_t)(sr_blob_slx_end - sr_blob_slx_start), 0, 0, 0, 0, 1},
   };
+  if (access("/data/soloist/soloist", F_OK) != 0) {
+    L("missing /data/soloist/soloist (your own Spotify client binary): not starting slx");
+    notify("Spotify Radio: copy Soloist to /data/soloist/soloist");
+    comps[1].want = 0;
+  }
+  /* One-shot: the user's Soloist API key in /data/soloist/api-key.txt. slx sees the file, runs
+   * `soloist setup-api-key` with it (removing it) and exits; then slx starts normally below. */
+  if (comps[1].want && access("/data/soloist/api-key.txt", F_OK) == 0) {
+    if (alive(read_pid(comps[1].pidfile))) {
+      L("api-key.txt found, but slx is already running: stop it (/data/soloist/quit), then send this again");
+    } else {
+      L("api-key.txt found: Soloist stores the key once");
+      start_comp(&comps[1]); /* may exit before its PID file is seen: fine */
+      for (int i = 0; i < 600 && alive(read_pid(comps[1].pidfile)); ++i) usleep(100000);
+      if (access("/data/soloist/api-key.txt", F_OK) == 0) {
+        L("api-key.txt is still there: slx didn't take it (see /data/soloist/slx.log); kept for the next try");
+        notify("Spotify Radio: the Soloist API key wasn't taken (see /data/soloist/slx.log)");
+      } else {
+        L("key handed to Soloist (its answer is in /data/soloist/slx.log)");
+        notify("Spotify Radio: Soloist API key saved (api-key.txt removed)");
+      }
+      comps[1].running = 0;
+      comps[1].failures = 0;
+      sleep(1);
+    }
+  }
   /* 1 + 2: start what isn't running */
   for (int i = 0; i < 2; ++i) {
+    if (!comps[i].want) continue;
     const pid_t p = read_pid(comps[i].pidfile);
     if (alive(p)) {
       L("%s already running (pid %d)", comps[i].name, p);

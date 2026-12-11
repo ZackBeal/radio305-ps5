@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 
 #include "../art/bc7.hpp"
@@ -48,8 +49,51 @@ double steadyNow() {
 
 void NativeSink::sleepS(double s) { mapper_.sleep(s); }
 
+// Picks the signature table for the running game: the first whose live checks match. Tables
+// without checks (an older sigscan export) are a last resort; a table whose checks don't match
+// is for another game version and is never used.
+bool NativeSink::chooseSigs() {
+  if (!sigsOrigin_.empty()) return true;
+  if (sigsRefused_) return false;
+  const SigTable* unchecked = nullptr;
+  std::string others;
+  for (const auto& t : tables_) {
+    const auto v = t.values.verify(mem_, kModuleBase);
+    using K = SigValues::Verdict::Kind;
+    if (v.kind == K::Unreadable) return false;  // the game isn't readable yet: decide later
+    if (v.kind == K::Match) {
+      if (!others.empty()) logf("native: signatures:%s", others.c_str());
+      logf("native: signatures: %s (%d of %d live checks match)", t.origin.c_str(), v.matched, v.total);
+      sigs_ = t.values;
+      sigsOrigin_ = t.origin;
+      return true;
+    }
+    if (v.kind == K::NoChecks) {
+      if (!unchecked && t.values.size()) unchecked = &t;
+      continue;
+    }
+    char b[160];
+    std::snprintf(b, sizeof b, " %s is for another game version (%d of %d live checks match);", t.origin.c_str(),
+                  v.matched, v.total);
+    others += b;
+  }
+  if (!others.empty()) logf("native: signatures:%s", others.c_str());
+  if (unchecked) {
+    logf("native: signatures: %s has no live checks (an older sigscan export): using it unchecked", unchecked->origin.c_str());
+    sigs_ = unchecked->values;
+    sigsOrigin_ = unchecked->origin;
+    return true;
+  }
+  logf("native: no signature table fits this game version: not installing (built for %s; a gta6-sigs.txt from "
+       "sigscan export adds another version)", builtinSigsName());
+  notify(std::string("Spotify Radio: this GTA VI version isn't supported (built for ") + builtinSigsName() + ")");
+  sigsRefused_ = true;
+  return false;
+}
+
 bool NativeSink::resolve() {
   if (resolved_) return true;
+  if (!chooseSigs()) return false;
   const struct {
     const char* n;
     uint64_t* v;
@@ -638,6 +682,8 @@ bool NativeSink::prepare(PcmPipeline& pipe) {
   pipe_ = &pipe;
   scratch_.resize(size_t(kHighWater) * 2);
   seenFlushGen_ = pipe.flushGeneration();
+  // The table is chosen against the running game; before it's readable, install() decides later.
+  if (!chooseSigs()) return !sigsRefused_;
   return resolve();
 }
 

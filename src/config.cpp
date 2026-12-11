@@ -37,7 +37,6 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "cover_source") coverSource = v == "musicbrainz" ? v : "deezer";
   else if (key == "live_label") liveLabel = v == "0" ? 0 : v == "watch" ? 1 : 2;
   else if (key == "song_line") songLine = v == "1";
-  else if (key == "song_notify") songNotify = v == "1";
   else if (key == "radio_station") {
     if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
     else if (v == "vault") radioStation = 0x914C61B6u;

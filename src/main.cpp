@@ -26,8 +26,10 @@
 #include "config.hpp"
 #include "game/game_memory.hpp"
 #include "platform/platform.hpp"
+#ifdef SR_PS5
+#include "platform/ps5_dns.h"
+#endif
 #include "sink/sinks.hpp"
-#include "sink/song_notifier.hpp"
 #include "game/game_kernel.hpp"
 #include "game/sig_values.hpp"
 #include "sink/native_sink.hpp"
@@ -37,6 +39,10 @@
 #include "source/soloist_link.hpp"
 #include "source/station_switch.hpp"
 #include "source/test_sources.hpp"
+
+#ifndef SR_VERSION
+#define SR_VERSION "unknown"
+#endif
 
 namespace {
 
@@ -104,8 +110,20 @@ int main(int argc, char** argv) {
     }
     ~PidFile() { std::remove(path.c_str()); }  // every normal exit, including errors
   } pidFile;
-  const sr::Config cfg = sr::Config::load(argc, argv);
-  sr::logf("spotify-radio starting: source=%s sink=%s", cfg.source.c_str(), cfg.sink.c_str());
+  sr::Config cfg = sr::Config::load(argc, argv);
+  sr::logf("spotify-radio " SR_VERSION " starting: source=%s sink=%s", cfg.source.c_str(), cfg.sink.c_str());
+#ifdef SR_PS5
+  if (cfg.dns.empty() || cfg.dns == "auto") {  // the console's own DNS server
+    char ip[16];
+    if (sr_console_dns(ip)) {
+      cfg.dns = ip;
+      sr::logf("dns: %s (from the console's network settings)", ip);
+    } else {
+      cfg.dns.clear();
+      sr::logf("dns: none in the console's network settings: set dns= in config.txt for album art");
+    }
+  }
+#endif
 
   // ---- source (decides the pipeline's input rate) ----
   uint32_t inRate = 44100;  // the tone
@@ -145,12 +163,24 @@ int main(int argc, char** argv) {
       return 1;
     }
     gameKernel = sr::makePs5GameKernel(*gameMem);
-    sr::SigValues sigs;
-    if (!gameKernel || !sigs.load(cfg.sigs)) {
-      sr::notify("Spotify Radio: needs " + cfg.sigs + " (sigscan export)");
+    if (!gameKernel) {
+      sr::notify("Spotify Radio: no kernel access (load kstuff first)");
       return 1;
     }
-    auto ns = std::make_unique<sr::NativeSink>(*gameMem, *gameKernel, std::move(sigs));
+    // The console's own table first (another game version, or a newer export), then the
+    // built-in one; the sink uses the first whose live checks match the running game.
+    std::vector<sr::NativeSink::SigTable> tables;
+    {
+      sr::SigValues file;
+      if (!cfg.sigs.empty() && file.load(cfg.sigs)) {
+        sr::logf("signatures: %s: %zu values, %zu live checks", cfg.sigs.c_str(), file.size(), file.checks());
+        tables.push_back({cfg.sigs, std::move(file)});
+      }
+      sr::SigValues builtin;
+      if (builtin.parse(sr::builtinSigsText()))
+        tables.push_back({std::string("built-in ") + sr::builtinSigsName(), std::move(builtin)});
+    }
+    auto ns = std::make_unique<sr::NativeSink>(*gameMem, *gameKernel, std::move(tables));
     native = ns.get();
     sink = std::move(ns);
     native->setVolume(cfg.volume);
@@ -184,7 +214,8 @@ int main(int argc, char** argv) {
 
   sr::PcmPipeline pipe(inRate, sink->format());
   if (!sink->start(pipe)) {
-    sr::notify("Spotify Radio: sink '" + std::string(sink->name()) + "' failed to start");
+    if (!native || !native->sigsRefused())  // that one has said why already
+      sr::notify("Spotify Radio: sink '" + std::string(sink->name()) + "' failed to start");
     return 1;
   }
   std::thread quitWatcher(runQuitWatcher);
@@ -196,11 +227,6 @@ int main(int argc, char** argv) {
   std::vector<sr::MetadataSink*> meta;
   if (native) meta.push_back(native);
   else meta.push_back(&toast);
-  std::unique_ptr<sr::SongNotifier> songNotifier;  // song_notify=1: a PS5 notification per new song
-  if (native && cfg.songNotify) {
-    songNotifier = std::make_unique<sr::SongNotifier>([](const std::string& t) { sr::notify(t); });
-    meta.push_back(songNotifier.get());
-  }
 
   if (!cfg.cover.empty()) {
     std::string bytes, err;
@@ -239,12 +265,15 @@ int main(int argc, char** argv) {
       std::string last;
       std::vector<uint8_t> lastCover;
       if (sr::readFile(coverPath, last) && last.size() == sr::kIconBytes) lastCover.assign(last.begin(), last.end());
-      std::vector<std::string> usb;
-      for (int u = 0; u < 8; ++u) usb.push_back("/mnt/usb" + std::to_string(u) + "/radio");
+      std::vector<std::string> extraRoots;
+      // Legacy default (pre /data/spotify-radio/music): keep existing songs working.
+      const std::string legacyDir = "/data/vi-patch/radio";
+      if (legacyDir != cfg.radioDir && access(legacyDir.c_str(), F_OK) == 0) extraRoots.push_back(legacyDir);
+      for (int u = 0; u < 8; ++u) extraRoots.push_back("/mnt/usb" + std::to_string(u) + "/radio");
       lib = std::make_unique<sr::MusicLibrary>();
       lib->setRootName(cfg.localName);
-      if (!cfg.music) usb.clear();
-      lib->scan(cfg.music ? cfg.radioDir : std::string(), usb, cfg.spotifyFolder, lastCover);
+      if (!cfg.music) extraRoots.clear();
+      lib->scan(cfg.music ? cfg.radioDir : std::string(), extraRoots, cfg.spotifyFolder, lastCover);
       int playable = 0;
       for (size_t k = 0; k < lib->folders().size(); ++k) {
         const auto& f = lib->folders()[k];

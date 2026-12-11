@@ -9,7 +9,8 @@
 //   net_port=9204             where source=net listens (slx.conf's audio output points here)
 //   soloist_ws=127.0.0.1:9090 Soloist's WebSocket API: song, album art, skip/previous/pause
 //   music=1                   your music folders (radio_dir, /mnt/usb0..7/radio) as more inputs after Spotify
-//   radio_dir=/data/vi-patch/radio   its subfolders = inputs; the songs right in it = local_name
+//   radio_dir=/data/spotify-radio/music   its subfolders = inputs; the songs right in it = local_name
+//                             (/data/vi-patch/radio, if present, is still scanned as an extra root)
 //   spotify_folder=Spotify    Spotify's input name (a radio_dir/<name>/ folder can hold its station.txt)
 //   local_name=Local          the input made of the songs right in radio_dir
 //   wav=/data/spotify-radio/test.wav  title=...  artist=...   (source=wav)
@@ -35,11 +36,10 @@
 //   live_label=1              the open wheel shows a new song at once; watch = log only; 0 = off
 //   song_line=0               1 = use the game's song line when the station has a title text
 //                             (experimental: v1 shows only the first song; leave it at 0)
-//   song_notify=0             1 = a PS5 notification for each new song (once it has played 2 s)
 //
 // Album art and network
-//   dns=192.0.2.1             DNS server for cover downloads (your router; the payload has no
-//                             resolver of its own). Empty = no album art from the network
+//   dns=192.0.2.1             DNS server for cover downloads (the payload has no resolver of its
+//                             own). Empty or auto = the console's own, from its network settings
 //   ca_bundle=/data/soloist/ca-bundle.pem   CA certificates (PEM) for HTTPS (Soloist's own bundle)
 //   online_covers=0           1 = a local song with no cover of its own (and none in its folder) gets
 //                             one looked up by artist + title (sends both there; HTTPS; needs dns=);
@@ -70,9 +70,8 @@ struct Config {
   std::string coverSource = "deezer";   // cover_source=deezer|musicbrainz
   int liveLabel = 2;                    // live_label=1 (2 = on, the default) | watch (1: log only) | 0
   bool songLine = false;                // song_line=0|1; fall back to the name text during gaps
-  bool songNotify = false;              // song_notify=0|1: PS5 notification per new song
   uint32_t radioStation = 0xFD094486u;  // the hidden station taken over (Thrillbilly)
-  std::string radioDir = "/data/vi-patch/radio";
+  std::string radioDir = "/data/spotify-radio/music";
   std::string spotifyFolder = "Spotify";
   std::string localName = "Local";
   float musicBoostDb = 0.0f;

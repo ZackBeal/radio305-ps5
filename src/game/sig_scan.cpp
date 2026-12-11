@@ -152,8 +152,9 @@ bool ImageView::fromElfFile(const std::string& path, ImageView& out, std::string
       std::memcpy(&off, &table[o], 8);
       std::memcpy(&info, &table[o + 8], 8);
       std::memcpy(&add, &table[o + 16], 8);
-      if ((info & 0xffffffff) == 8 && out.write(off, &add, 8)) ++out.relocs_;
+      if ((info & 0xffffffff) == 8 && out.write(off, &add, 8)) ++out.relocs_, out.relocSites_.push_back(off);
     }
+    std::sort(out.relocSites_.begin(), out.relocSites_.end());
   }
   return true;
 }

@@ -5,6 +5,14 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 ## [Unreleased]
 
 ### Added
+- **Single-payload install**: `ps5-spotify-radio.elf` embeds the radio payload, `slx.elf`, the example configs and (when fetched) the Mozilla CA bundle; on first run it creates the data folders and default configs, uses a developer override from `/data/sr/payloads/` when present, and runs the radio without slx (with a notification) until the user copies their own Soloist binary to `/data/soloist/soloist`.
+- **Built-in game signatures** for GTA VI 01.002.001, with a live version check: `sigscan export` adds vtable fingerprints (`check.` lines) that the payload verifies in the running game before using any table; a table for another version is never used. `gta6-sigs.txt` on the console is now optional.
+- **Automatic DNS**: the radio and slx take the console's DNS server from its network settings when `dns=` / `SLX_DNS` are empty or `auto`.
+- **API-key setup without a PC**: upload `/data/soloist/api-key.txt`; the launcher has Soloist save it once (`setup-api-key`) and the file is removed.
+- A version string (`git describe`) in the first log line of every payload.
+
+### Changed (release prep)
+- The default music folder is `/data/spotify-radio/music`; `/data/vi-patch/radio` is still scanned when present.
 - **Spotify on GTA VI's Custom radio, fully on the PS5** (2026-12-08): Soloist, Spotify's unmodified Linux client, runs through `slx` (a Linux-ELF loader with a built-in fake libpulse); `spotify-radio.elf` feeds its audio into the game; `sr-launch.elf` starts and watches both.
 - GitHub Actions workflow that runs the host tests and builds the PS5 payloads, publishing a release with `SHA256SUMS` on `v*` tags (2026-12-08).
 - **Native audio path** (2026-12-09): our own mixer in the game's radio wave player, installed without stopping the game (no ptrace), through a block the game's own audio thread maps. A signature scanner (`sigscan`) resolves game addresses from the eboot on a PC.

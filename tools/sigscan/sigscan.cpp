@@ -173,6 +173,25 @@ int main(int argc, char** argv) {
       if (n == 1) std::printf("import.%s=%#llx\n", im.name, (unsigned long long)got);
       else std::fprintf(stderr, "unresolved: import.%s (%d PLT entries)\n", im.name, n), ++bad;
     }
+    // Live fingerprint of this game build: rebased pointers in the vtables we know, as
+    // check.<va>=<module-relative value>. The payload reads them in the running game before it
+    // trusts the table, so a table never drives writes into another game version.
+    // (Slot 0 of the wave player vtable is skipped: mods hook it, ours included.)
+    int checks = 0;
+    for (const auto& [name, r] : res) {
+      const std::string suffix = "_vtable";
+      if (!r.ok() || name.size() < suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix))
+        continue;
+      int taken = 0;
+      for (int slot = name == "wave_player_vtable" ? 1 : 0; slot < 16 && taken < 4; ++slot) {
+        const uint64_t va = r.va + uint64_t(slot) * 8;
+        uint64_t v = 0;
+        if (!img.relocated(va) || !img.read(va, &v, 8) || !v) continue;
+        std::printf("check.%#llx=%#llx\n", (unsigned long long)va, (unsigned long long)v);
+        ++taken, ++checks;
+      }
+    }
+    if (checks < 8) std::fprintf(stderr, "only %d live checks (want 8+)\n", checks), ++bad;
     return bad ? 1 : 0;
   } else if (cmd == "resolve") {
     int bad = 0;

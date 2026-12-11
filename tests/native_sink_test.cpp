@@ -527,6 +527,105 @@ int main() {
     CHECK(g9.bootRuns == 0);
   }
 
+  // Signature tables: live checks decide which one drives the game.
+  const std::string good = "check.0x100=0x5000\ncheck.0x108=0x6000\ncheck.0x110=0x7000\ncheck.0x118=0x8000\n";
+  const std::string wrong = "check.0x100=0x9000\ncheck.0x108=0x6000\ncheck.0x110=0xa000\ncheck.0x118=0xb000\n";
+  auto fingerprint = [](FakeGame& g, bool hooked) {
+    g.put<uint64_t>(B + 0x100, hooked ? 0x7777000ull : B + 0x5000);  // a mod hooked one slot
+    g.put<uint64_t>(B + 0x108, B + 0x6000);
+    g.put<uint64_t>(B + 0x110, B + 0x7000);
+    g.put<uint64_t>(B + 0x118, B + 0x8000);
+  };
+  {  // parse: check lines are checks, not values; CRLF files work
+    SigValues v;
+    CHECK(v.parse("a=0x10\r\ncheck.0x100=0x5000\r\ncheck.bad=1\n"));
+    uint64_t x = 0;
+    CHECK(v.size() == 1 && v.checks() == 1 && v.get("a", x) && x == 0x10 && !v.get("check.0x100", x));
+  }
+  {  // the first matching table wins; a table for another version is skipped
+    FakeKernel k21;
+    FakeGame g21(k21);
+    setupGame(g21, k21);
+    fingerprint(g21, false);
+    std::vector<NativeSink::SigTable> t;
+    t.push_back({"wrong", sigs(wrong)});
+    t.push_back({"unchecked", sigs()});
+    t.push_back({"good", sigs(good)});
+    NativeSink s21(g21, k21, std::move(t));
+    fakeTime(s21);
+    PcmPipeline p21(48000, {48000, 2});
+    CHECK(s21.prepare(p21));
+    s21.step(2100);
+    CHECK(s21.installed());
+    CHECK(s21.sigsOrigin() == "good");
+  }
+  {  // 3 of 4 checks match (one slot hooked by a mod): still this version
+    FakeKernel k22;
+    FakeGame g22(k22);
+    setupGame(g22, k22);
+    fingerprint(g22, true);
+    NativeSink s22(g22, k22, sigs(good));
+    fakeTime(s22);
+    PcmPipeline p22(48000, {48000, 2});
+    CHECK(s22.prepare(p22));
+    s22.step(2200);
+    CHECK(s22.installed());
+  }
+  {  // only a table for another version: never installs, writes nothing
+    FakeKernel k23;
+    FakeGame g23(k23);
+    setupGame(g23, k23);
+    fingerprint(g23, false);
+    NativeSink s23(g23, k23, sigs(wrong));
+    fakeTime(s23);
+    PcmPipeline p23(48000, {48000, 2});
+    CHECK(!s23.prepare(p23));  // refused up front
+    s23.step(2300);
+    s23.step(2400);
+    CHECK(!s23.installed());
+    CHECK(s23.sigsOrigin().empty());
+    CHECK(g23.writes == 0 && g23.bootRuns == 0);
+    CHECK(g23.get<uint64_t>(B + VT) == B + GEN);
+  }
+  {  // the game isn't readable at start (payload before the game): decided once it is
+    FakeKernel k25;
+    FakeGame g25(k25);
+    setupGame(g25, k25);
+    fingerprint(g25, false);
+    g25.pid_ = 0;
+    NativeSink s25(g25, k25, sigs(good));
+    fakeTime(s25);
+    PcmPipeline p25(48000, {48000, 2});
+    CHECK(s25.prepare(p25));
+    CHECK(s25.sigsOrigin().empty());
+    g25.pid_ = 100;
+    s25.step(2500);
+    CHECK(s25.installed());
+    CHECK(s25.sigsOrigin() == "test");
+  }
+  {  // without a matching table, an unchecked one (older export) is the fallback
+    FakeKernel k24;
+    FakeGame g24(k24);
+    setupGame(g24, k24);
+    fingerprint(g24, false);
+    std::vector<NativeSink::SigTable> t;
+    t.push_back({"wrong", sigs(wrong)});
+    t.push_back({"unchecked", sigs()});
+    NativeSink s24(g24, k24, std::move(t));
+    fakeTime(s24);
+    PcmPipeline p24(48000, {48000, 2});
+    CHECK(s24.prepare(p24));
+    s24.step(2400);
+    CHECK(s24.installed());
+    CHECK(s24.sigsOrigin() == "unchecked");
+  }
+  {  // the built-in table parses and carries enough live checks
+    SigValues v;
+    CHECK(v.parse(builtinSigsText()));
+    uint64_t x = 0;
+    CHECK(v.size() >= 60 && v.checks() >= 8 && v.get("wave_player_vtable", x) && x);
+  }
+
   if (g_fail) return std::fprintf(stderr, "%d check(s) failed\n", g_fail), 1;
   std::puts("native_sink: all checks passed");
   return 0;

@@ -7,6 +7,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Host build:  cmake -B build-host && cmake --build build-host
 # PS5 build:   ${PS5_PAYLOAD_SDK}/bin/prospero-cmake -B build-ps5 && cmake --build build-ps5
 #              (SDK v0.50; the toolchain sets PS5=TRUE, which turns on SR_PS5)
+# Version string for the startup log: git describe at configure time ("unknown" without git).
+execute_process(COMMAND git describe --tags --always --dirty
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  OUTPUT_VARIABLE SR_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
+  RESULT_VARIABLE _sr_git_result ERROR_QUIET)
+if(NOT _sr_git_result EQUAL 0 OR NOT SR_VERSION)
+  set(SR_VERSION "unknown")
+endif()
+
 option(SR_WITH_TLS "HTTPS for album art of local songs (needs third_party/mbedtls: scripts/fetch-mbedtls.sh)" ON)
 option(SR_PS5 "Target PS5" ${PS5})
 
@@ -18,7 +27,17 @@ if(SR_PS5)
   add_link_options(-Wl,--build-id=md5)
 endif()
 
+# The signature table of the game version this build supports, compiled in (src/game/sigs/;
+# a gta6-sigs.txt on the console still overrides it). Only addresses and live checks, no game code.
+set(SR_BUILTIN_SIGS_FILE PPSA38500-01.002.001.txt)
+set(SR_BUILTIN_SIGS_NAME "PPSA38500 01.002.001")
+file(READ ${CMAKE_SOURCE_DIR}/src/game/sigs/${SR_BUILTIN_SIGS_FILE} SR_BUILTIN_SIGS_TEXT)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/game/sigs/${SR_BUILTIN_SIGS_FILE})
+configure_file(src/game/sigs/builtin_sigs.cpp.in ${CMAKE_BINARY_DIR}/generated/builtin_sigs.cpp @ONLY)
+set(SR_BUILTIN_SIGS_SRC ${CMAKE_BINARY_DIR}/generated/builtin_sigs.cpp)
+
 add_executable(spotify-radio
+  ${SR_BUILTIN_SIGS_SRC}
   src/main.cpp
   src/config.cpp
   src/source/test_sources.cpp
@@ -38,7 +57,6 @@ add_executable(spotify-radio
   src/art/online_cover.cpp
   src/audio/pcm_pipeline.cpp
   src/sink/sinks.cpp
-  src/sink/song_notifier.cpp
   src/platform/platform.cpp
   src/game/ps5_game_memory.cpp
   src/sink/native_sink.cpp
@@ -54,6 +72,7 @@ add_executable(spotify-radio
   src/game/station_icon.cpp
 )
 target_include_directories(spotify-radio PRIVATE src)
+target_compile_definitions(spotify-radio PRIVATE SR_VERSION="${SR_VERSION}")
 find_package(Threads REQUIRED)
 target_link_libraries(spotify-radio PRIVATE Threads::Threads)
 
@@ -69,7 +88,7 @@ if(SR_PS5)
   target_compile_definitions(spotify-radio PRIVATE SR_PS5=1)
   set_target_properties(spotify-radio PROPERTIES SUFFIX ".elf")
   # libkernel provides sceKernelSendNotificationRequest
-  target_link_libraries(spotify-radio PRIVATE kernel)
+  target_link_libraries(spotify-radio PRIVATE kernel SceNetCtl)
 endif()
 
 if(SR_WITH_TLS)
@@ -98,7 +117,7 @@ target_include_directories(pipeline_test PRIVATE src)
 target_link_libraries(pipeline_test PRIVATE Threads::Threads)
 add_test(NAME pipeline COMMAND pipeline_test)
 
-add_executable(native_sink_test tests/native_sink_test.cpp src/sink/native_sink.cpp src/game/sig_values.cpp src/game/block_mapper.cpp
+add_executable(native_sink_test tests/native_sink_test.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
   src/game/track_info.cpp src/game/song_line.cpp
   src/game/station_icon.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
@@ -120,11 +139,6 @@ add_executable(song_line_test tests/song_line_test.cpp src/game/song_line.cpp sr
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/platform/platform.cpp)
 target_include_directories(song_line_test PRIVATE src)
 add_test(NAME song_line COMMAND song_line_test)
-
-add_executable(song_notifier_test tests/song_notifier_test.cpp src/sink/song_notifier.cpp)
-target_include_directories(song_notifier_test PRIVATE src)
-target_link_libraries(song_notifier_test PRIVATE Threads::Threads)
-add_test(NAME song_notifier COMMAND song_notifier_test)
 
 add_executable(wheel_refresh_test tests/wheel_refresh_test.cpp src/game/wheel_refresh.cpp src/platform/platform.cpp)
 target_include_directories(wheel_refresh_test PRIVATE src)
