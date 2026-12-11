@@ -4,6 +4,14 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-11
+
+### Changed
+- The default Spotify Connect device name is now `PS5 Radio (console)` (was `Radio 305`). Existing `slx.conf` files keep their name. The README's phone screenshot shows the new name.
+
+### Tested
+- On the console with the v1.0.0 release file: a fresh start, a resend while running ("watchdog already running", nothing started twice) and reloading after stopping only the radio.
+
 ## [1.0.0] - 2026-12-11
 
 First public release. Tested on one console (firmware 4.03) with GTA VI PPSA38500 01.002.001.

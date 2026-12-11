@@ -55,10 +55,10 @@ Needs your own **Spotify Premium** account, **Soloist for Linux x86-64** (tested
 1. Download the [Linux x86-64 Soloist archive](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates) and create your [Soloist API key](https://developer.spotify.com/documentation/soloist/concepts/authentication).
 2. Over FTP, upload the `soloist` executable to `/data/soloist/soloist` and your key, in a text file, to `/data/soloist/api-key.txt`.
 3. Stop Soloist if it is already running (see below), then load `radio305.elf` again. Soloist consumes the key file on startup; the notification confirms the handoff. Check `slx.log` if Spotify doesn't start.
-4. In the Spotify app on your phone (same network), pick **Radio 305** and play.
+4. In the Spotify app on your phone (same network), pick **PS5 Radio (console)** and play.
 
 <p align="center">
-  <img src="docs/images/phone-connect.png" alt="The Spotify app's Connect picker on a phone, playing on the Radio 305 device" width="420">
+  <img src="docs/images/phone-connect.png" alt="The Spotify app's Connect picker on a phone, playing on the PS5 Radio (console) device" width="420">
 </p>
 
 Keep the key and `/data/soloist/data` private.

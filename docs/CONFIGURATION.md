@@ -72,7 +72,7 @@ Location: `/data/soloist/slx.conf`, read by `slx.elf` at start. One entry per li
 | Entry | Meaning |
 |---|---|
 | `exe=PATH` | The Linux Soloist binary (`/data/soloist/soloist`). |
-| `arg=VALUE` | One argument for it; repeat the line for each. The example passes `-n` (the Connect device name, `Radio 305`), `--ws 127.0.0.1:9090`, `--data-dir` and `--cache-dir`. |
+| `arg=VALUE` | One argument for it; repeat the line for each. The example passes `-n` (the Connect device name, `PS5 Radio (console)`), `--ws 127.0.0.1:9090`, `--data-dir` and `--cache-dir`. |
 | `env=NAME=VALUE` | An environment variable (repeat). |
 | `log=PATH` | stdout and stderr go here (`/data/soloist/slx.log`). |
 | `stdin=PATH` | Optional: feed a file as standard input (for Soloist's one-time setup). |
