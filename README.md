@@ -16,6 +16,7 @@ Play music from console folders or USB, or stream Spotify through your own Soloi
 - **Built into the wheel.** The hidden Thrillbilly station shows the active input's name, live song text and album art on its wheel icon. L2/R2 skip tracks or switch inputs right on the wheel.
 - **Album art that finds itself.** Spotify's cover follows every track. Local songs use their embedded cover, then the folder's picture, then (opt-in) one fetched automatically from Deezer or MusicBrainz and cached, so even a bare folder of MP3s gets artwork on the wheel.
 - **Checked against the running game.** Radio 305 validates its built-in signature table live and requires live checks on custom tables by default. It never stops the game or attaches a debugger (`ptrace`).
+- **No code caves.** Nothing is written into padding in the game's code: Radio 305 maps its own memory block in the game and runs from there. It changes only one pointer in the radio's player table and an 8-byte jump at one function's entry, both undone on exit. The one-shot bootstrap that creates the block runs once from an unused data gap, which is wiped right after.
 - **Clean shutdown.** On normal exit it restores the station, artwork and mixer hook it owns. It steps aside if another mod hooks the same now-playing function. Coexistence with frame generation has been tested.
 
 <p align="center">
