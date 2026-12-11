@@ -198,17 +198,7 @@ target_link_libraries(cover_test PRIVATE Threads::Threads)
 add_test(NAME cover COMMAND cover_test ${CMAKE_SOURCE_DIR}/tests/assets/cover_src.jpg
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
-# slx's fake libpulse (needs only the PulseAudio headers, not the library)
-find_path(SR_PULSE_HEADERS pulse/stream.h)
-if(SR_PULSE_HEADERS)
-  foreach(_ft flush teardown)
-    add_executable(fakepulse_${_ft}_test tests/fakepulse/${_ft}_test.c src/fakepulse/fake_pulse.c)
-    target_link_libraries(fakepulse_${_ft}_test PRIVATE Threads::Threads m)
-    add_test(NAME fakepulse_${_ft} COMMAND fakepulse_${_ft}_test)
-  endforeach()
-else()
-  message(STATUS "PulseAudio headers not found: fake libpulse tests skipped")
-endif()
+# (slx and its fake libpulse tests live in the slx-ps5 submodule: port/slx, `make test` there)
 endif()
 
 # Warnings for our own code: every target of this directory (mbedTLS builds in its own directory,

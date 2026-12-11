@@ -12,7 +12,7 @@ for f in dist/radio305-core.elf dist/soloist-ps5/slx.elf; do
   if [ ! -f "$f" ]; then
     echo "error: $f is missing; build it first" >&2
     echo "  scripts/build-ps5.sh       # dist/radio305-core.elf" >&2
-    echo "  port/slx/build-ps5.sh      # dist/soloist-ps5/slx.elf" >&2
+    echo "  OUT=dist/soloist-ps5 port/slx/build-ps5.sh   # dist/soloist-ps5/slx.elf (git submodule update --init first)" >&2
     exit 1
   fi
 done

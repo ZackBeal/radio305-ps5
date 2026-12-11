@@ -9,7 +9,7 @@ How the pieces fit. For the evidence behind every game-side fact (addresses, str
 | Process (payload) | Source | Job |
 |---|---|---|
 | `radio305.elf` | `tools/sr-launch/` | The single payload users send: it embeds the other two (a file in `/data/radio305/launcher/payloads/` overrides the embedded copy) and sends them to elfldr (port 9021) in order, then watches their PID files: a PID file whose process is gone means a crash and the part is restarted with backoff; no PID file means it was stopped on purpose (quit file) and is left alone. |
-| `slx.elf` | `port/slx/` | Loads the unmodified x86-64 Linux **Soloist** binary into a PS5 process: maps and relocates it, gives each thread a glibc-layout TCB, and runs its libc imports through shims that translate the Linux ABI to the PS5's FreeBSD-based one. `dlopen("libpulse.so.0")` returns the built-in fake libpulse. Soloist's code is never modified. |
+| `slx.elf` | `port/slx/` ([slx-ps5](https://github.com/ZackBeal/slx-ps5) submodule) | Loads the unmodified x86-64 Linux **Soloist** binary into a PS5 process: maps and relocates it, gives each thread a glibc-layout TCB, and runs its libc imports through shims that translate the Linux ABI to the PS5's FreeBSD-based one. `dlopen("libpulse.so.0")` returns the built-in fake libpulse. Soloist's code is never modified. |
 | `radio305-core.elf` | `src/` | Everything else: audio pipeline, inputs, and the game side. |
 
 All of them take their settings from files, because elfldr passes no arguments.
@@ -17,7 +17,7 @@ All of them take their settings from files, because elfldr passes no arguments.
 ## Audio path
 
 1. **Soloist** (Spotify's client) decodes the stream and plays into what it believes is PulseAudio.
-2. **Fake libpulse** (`src/fakepulse/`, linked into `slx.elf`) accepts that, converts to 48 kHz signed 16-bit stereo, paces it in real time like a sound card, and sends it as framed PCM over TCP to `127.0.0.1:9204` (protocol: header comment of `src/source/net_source.hpp`). `pa_stream_flush` is forwarded as a FLUSH frame, so a skip drops the old song's queued audio.
+2. **Fake libpulse** (`port/slx/fakepulse/`, linked into `slx.elf`) accepts that, converts to 48 kHz signed 16-bit stereo, paces it in real time like a sound card, and sends it as framed PCM over TCP to `127.0.0.1:9204` (protocol: header comment of `src/source/net_source.hpp`). `pa_stream_flush` is forwarded as a FLUSH frame, so a skip drops the old song's queued audio.
 3. **`NetSource`** (`src/source/net_source.cpp`) receives those frames into the **`PcmPipeline`** (`src/audio/`): a single-producer/single-consumer ring with a flush gate. Producers are serialised; the consumer stays lock-free.
 4. **`NativeSink`** (`src/sink/native_sink.cpp`) keeps a ring *inside the game* fed from the pipeline (never more than about 0.3 s ahead) on its own thread, applying the make-up gain with a peak limiter (`src/audio/leveler.hpp`) on the way. Nothing on that thread may stall, or the ring underruns.
 5. The game's radio **wave player** calls our **mixer** (`src/game/mixer/mixer.c`, about 1.5 KB of freestanding code). For players of the target station it writes each 256-frame mixer tick from the ring into the player's channel buffers; the game's own mixer then does 3D placement, ducking and pause. The mixer fades out and in at every gap to avoid clicks.

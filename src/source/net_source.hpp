@@ -1,6 +1,6 @@
 #pragma once
 // source=net: Spotify's audio over TCP. On the console it comes from Soloist through slx's
-// built-in fake libpulse (src/fakepulse); for tests it can come from a PC bridge
+// built-in fake libpulse (slx-ps5: port/slx/fakepulse); for tests it can come from a PC bridge
 // (scripts/soloist-bridge.py).
 //
 // Protocol on TCP :9204, one client at a time (the sender reconnects after a drop):

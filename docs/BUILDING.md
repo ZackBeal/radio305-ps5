@@ -4,7 +4,7 @@ Two kinds of build: **host** (tests and the `sigscan` tool, on your PC) and **PS
 
 ## Host build and tests
 
-Needs: CMake 3.20+, a C++17 compiler (GCC or Clang), `curl`, `tar` with bzip2 support, and, for two of the test suites, the PulseAudio headers (Debian/Ubuntu: `libpulse-dev`; only the headers are used, not the library).
+Needs: CMake 3.20+, a C++17 compiler (GCC or Clang), `curl`, `tar` with bzip2 support, and git submodules (`git clone --recursive`, or `git submodule update --init` in an existing clone).
 
 ```sh
 scripts/fetch-mbedtls.sh                       # once: pinned mbedTLS into third_party/mbedtls
@@ -13,7 +13,7 @@ cmake --build build-host -j
 (cd build-host && ctest --output-on-failure)
 ```
 
-- **19 test suites.** The two `fakepulse_*` suites are skipped (CMake prints "PulseAudio headers not found") when the headers are missing; the other 17 always run.
+- **17 test suites.** The Soloist loader's own tests (fake libpulse) run in its repository, [slx-ps5](https://github.com/ZackBeal/slx-ps5) (`port/slx`, `make test`).
 - `-DSR_WITH_TLS=OFF` builds without mbedTLS (no HTTPS, so no album art over the network) and skips the fetch step.
 - The host build also produces the `sigscan` tool (`build-host/sigscan`).
 - `build*/` and `dist/` are git-ignored. Keep build trees out of `/tmp` if it is small on your machine; `-B` can point anywhere.
@@ -38,7 +38,7 @@ echo 'PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk' > .env.local
 scripts/fetch-mbedtls.sh
 scripts/fetch-ca-bundle.sh  # pinned Mozilla CA bundle -> third_party/ca-bundle/cacert.pem (optional, see below)
 scripts/build-ps5.sh        # -> dist/radio305-core.elf (+ .sha256)
-port/slx/build-ps5.sh       # -> dist/soloist-ps5/slx.elf and slx-sup.elf
+OUT=dist/soloist-ps5 port/slx/build-ps5.sh   # -> dist/soloist-ps5/slx.elf (the slx-ps5 submodule)
 tools/sr-launch/build-ps5.sh  # -> dist/radio305.elf (+ .sha256), the single payload users send
 ```
 
@@ -50,7 +50,7 @@ If `third_party/ca-bundle/cacert.pem` exists it is embedded too and written to `
 
 At start the launcher creates `/data/radio305/launcher`, `/data/radio305(/music)` and `/data/soloist(/data,/cache)`, writes the example `config.txt`/`slx.conf` (and the CA bundle) only if missing — never overwriting user files — and sends the embedded payloads to elfldr, unless `/data/radio305/launcher/payloads/<name>.elf` exists, which then overrides the embedded copy. If `/data/soloist/soloist` is missing it logs that, shows a notification, and runs the radio without slx.
 
-`port/slx/build-ps5.sh` copies the PulseAudio headers from `/usr/include/pulse`, so it needs them installed. `radio-probe.elf` (the read-only reverse-engineering probe) is another target of the PS5 CMake build: `cmake --build build-ps5 --target radio-probe`.
+`port/slx/build-ps5.sh` (from the [slx-ps5](https://github.com/ZackBeal/slx-ps5) submodule) copies the PulseAudio headers from `/usr/include/pulse`, so it needs them installed. `radio-probe.elf` (the read-only reverse-engineering probe) is another target of the PS5 CMake build: `cmake --build build-ps5 --target radio-probe`.
 
 ### The in-game pieces are prebuilt
 

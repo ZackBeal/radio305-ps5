@@ -1,0 +1,3 @@
+[submodule "port/slx"]
+	path = port/slx
+	url = https://github.com/ZackBeal/slx-ps5.git

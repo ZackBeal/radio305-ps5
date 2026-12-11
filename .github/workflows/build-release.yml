@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          submodules: true
 
       - name: Fetch pinned mbedTLS 3.6.8 (HTTPS for album art; SHA-256 checked)
         run: scripts/fetch-mbedtls.sh
@@ -50,7 +51,7 @@ jobs:
           LLVM_CONFIG: /usr/bin/llvm-config-18
         run: |
           scripts/build-ps5.sh
-          port/slx/build-ps5.sh
+          OUT="$PWD/dist/soloist-ps5" port/slx/build-ps5.sh
           tools/sr-launch/build-ps5.sh
           mkdir -p release
           cp dist/radio305.elf dist/radio305-core.elf dist/soloist-ps5/slx.elf release/

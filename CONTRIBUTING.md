@@ -9,7 +9,7 @@ scripts/fetch-mbedtls.sh
 cmake -S . -B build-host && cmake --build build-host -j && (cd build-host && ctest --output-on-failure)
 ```
 
-All 19 suites must pass (the two fake-libpulse ones need the PulseAudio headers, e.g. `libpulse-dev`). The PS5 build and the setup are in [docs/BUILDING.md](docs/BUILDING.md). CI runs the host build and tests on every pull request.
+All 17 suites must pass. The Soloist loader and its fake libpulse live in the [slx-ps5](https://github.com/ZackBeal/slx-ps5) submodule (`port/slx`, `make test` there). The PS5 build and the setup are in [docs/BUILDING.md](docs/BUILDING.md). CI runs the host build and tests on every pull request.
 
 ## Style
 

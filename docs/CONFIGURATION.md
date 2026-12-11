@@ -2,7 +2,7 @@
 
 Three things are configured on the console:
 
-1. [`/data/radio305/config.txt`](#radio305elf-configtxt): the radio payload.
+1. [`/data/radio305/config.txt`](#radio305-coreelf-configtxt): the radio payload.
 2. [`/data/soloist/slx.conf`](#soloist-slxconf): how the loader starts Soloist.
 3. A few optional files that change behaviour while running ([see below](#optional-files)).
 
@@ -93,7 +93,7 @@ Environment variables used by the loader and its built-in fake libpulse:
 | `<folder>/station.txt` | The wheel name of a music folder. |
 | `<folder>/cover.png` or `cover.jpg` | The picture of a music folder. |
 | `<radio_dir>/radio.txt` | `shuffle=0` and/or `tags=0` turn those off (both on by default). |
-| `/data/radio305/quit`, `/data/soloist/quit`, `/data/radio305/launcher/quit` | Stop a part (see the [README](../README.md#install-and-quick-start)). |
+| `/data/radio305/quit`, `/data/soloist/quit`, `/data/radio305/launcher/quit` | Stop a part (see the [README](../README.md#stop-restart-update)). |
 
 State the payload keeps itself: `/data/radio305/last-channel.txt` (the last input) and `/data/radio305/cover-cache/`.
 
@@ -101,12 +101,31 @@ State the payload keeps itself: `/data/radio305/last-channel.txt` (the last inpu
 
 If the console's internet access is blocked except for what it needs (recommended, so it can't reach Sony's update servers), allow:
 
-| For | Hosts | Port |
-|---|---|---|
-| Spotify (Soloist: login, audio, album art) | `spotify.com`, `spotifycdn.com`, `spotifycdn.net`, `scdn.co`, `audio-ak-spotify-com.akamaized.net`, `audio4-ak-spotify-com.akamaized.net`, `heads4-ak-spotify-com.akamaized.net` | any (not narrowed down yet) |
-| Covers for local songs without one (`online_covers=1`), `cover_source=deezer` (default) | `api.deezer.com`, `cdn-images.dzcdn.net` | 443 |
-| ... or `cover_source=musicbrainz` | `musicbrainz.org`, `coverartarchive.org`, `archive.org` | 443 (the Cover Art Archive also redirects through 80) |
+| Used by | When | Hosts | Port |
+|---|---|---|---|
+| DNS lookups (radio and Soloist) | When a host below is needed | The console's DNS server (`dns=auto`, `SLX_DNS=auto`), or the address you set | UDP 53 |
+| Spotify (Soloist) | Login, playback and Connect | `spotify.com`, `spotifycdn.com`, `spotifycdn.net`, `scdn.co`, `audio-ak-spotify-com.akamaized.net`, `audio4-ak-spotify-com.akamaized.net`, `heads4-ak-spotify-com.akamaized.net` | any (not narrowed down yet; mostly 443) |
+| Spotify cover images (radio) | Spotify artwork on the wheel icon | The image URL Soloist reports, normally Spotify's image CDN under `scdn.co` | 443 |
+| Deezer cover lookup (radio) | `online_covers=1`, `cover_source=deezer` (default source), and no embedded or folder cover | `api.deezer.com` (artist/title search), `cdn-images.dzcdn.net` (image) | 443 |
+| MusicBrainz cover lookup (radio) | Same as above, with `cover_source=musicbrainz` | `musicbrainz.org`, `coverartarchive.org`, `archive.org` | 443 (the Cover Art Archive also redirects through 80) |
 
-Album art is fetched over HTTPS and checked against `ca_bundle`. With `online_covers=1`, the artist and title of each local song without a cover of its own are sent to the chosen service's search once. Deezer ranks by popularity (for a classic that can be a greatest-hits album); MusicBrainz plus the Cover Art Archive are ranked towards the original release.
+HTTPS artwork downloads are checked against `ca_bundle`. With `online_covers=1`, the artist and title of each local song without an embedded or folder cover are sent to the chosen service's search once; results and misses are cached in `/data/radio305/cover-cache`. Deezer only supplies artwork, with no account or music playback. It ranks by popularity (for a classic that can be a greatest-hits album); MusicBrainz plus the Cover Art Archive are ranked towards the original release. With `online_covers=0` (default), local songs make no requests.
+
+Connect discovery, FTP and elfldr (port 9021) use the local network. Audio (9204) and Soloist's API (9090) use `127.0.0.1` only. Internet connections are outbound only; there are no telemetry or update checks.
 
 Domain-based firewall rules (UniFi and similar) only see names the gateway itself resolves: if the console uses its own DNS server, let that server forward to the gateway.
+
+## Troubleshooting
+
+See the [README](../README.md#troubleshooting) for log locations and initial checks.
+
+| Symptom | Look for / try |
+|---|---|
+| The station isn't on the wheel | For `no signature table fits this game version`, check your game version and [game signatures](BUILDING.md#game-signatures). For `signature value '…' missing`, remove the outdated `gta6-sigs.txt` to try the built-in table. Another mod already managing the station can prevent it from loading. |
+| Station there, no sound | `native: off air` means the station isn't tuned. For local music, check the folder and file formats. For Spotify, look for `now playing` in the radio log. |
+| No album art | The radio log's `dns:` line names the DNS server in use; set `dns=` to your router's address if it found none. `http:` / `soloist: cover …` lines name the failing host; see [network access](#network-access). |
+| L2/R2 do nothing | The wheel must be open on the station (`radio wheel open on our station` in the log). |
+| Crackles or gaps | Check the radio log's `5 s:` summary for underruns. |
+| The game shows Thrillbilly's own name/icon after a crash | Start the radio again in the same game session to recover its saved state. Restarting the game also resets it. |
+
+To reset Soloist's saved setup, stop its loader, delete `/data/soloist/data`, upload `/data/soloist/api-key.txt` again and resend the payload. To rename the Connect device, change `-n` in `slx.conf`.
