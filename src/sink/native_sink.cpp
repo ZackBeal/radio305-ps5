@@ -234,10 +234,14 @@ bool NativeSink::install(double now) {
   spec.gotError = kModuleBase + a_.gotErr;
   const uint64_t block = mapper_.map(spec);
   if (!block) {
-    logf("native: no block in the game: %s%s", mapper_.why(), mapper_.retryable() ? " (retrying)" : "");
+    const std::string why = mapper_.why() ? mapper_.why() : "?";
+    if (lastMapWhy_ != why)  // each reason once, until it changes
+      logf("native: no block in the game: %s%s", why.c_str(), mapper_.retryable() ? " (retrying)" : "");
+    lastMapWhy_ = why;
     nextTry_ = now + (mapper_.retryable() ? 10 : 300);
     return false;
   }
+  lastMapWhy_.clear();
   if (mapper_.reused()) logf("native: reusing our block at %#llx", (unsigned long long)block);
   {  // our mark (also on a block from before the tag)
     uint64_t tag[2] = {0, block};
@@ -277,6 +281,7 @@ bool NativeSink::install(double now) {
       block_ = block, old_ = chain, pid_ = mem_.pid(), target_ = target;
       w_ = rpos, lastRpos_ = rpos, lastRposT_ = now, offAir_ = false, gainDirty_ = false;
       lastCalls_ = c1, lastTick_ = 0, behind_ = true, nextCheck_ = 0;
+      statTicks_ = statHits_ = statUnder_ = statSil_ = statSw_ = 0;
       seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
       logf("native: our mixer is still called by %#llx (it chained to us): staying behind it, station sound id %d",
            (unsigned long long)old, target);
@@ -313,6 +318,7 @@ bool NativeSink::install(double now) {
   block_ = block, old_ = old, pid_ = mem_.pid(), target_ = target;
   w_ = 0, lastRpos_ = 0, lastRposT_ = now, offAir_ = false, gainDirty_ = false;
   lastCalls_ = 0, lastTick_ = 0, behind_ = false, nextCheck_ = 0;
+  statTicks_ = statHits_ = statUnder_ = statSil_ = statSw_ = 0;  // a new block counts from 0
   seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
   logf("native: mixer installed at %#llx (station sound id %d, chained to %#llx%s)", (unsigned long long)block, target,
        (unsigned long long)old, isGen ? ": GenerateFrame" : ": another mod's hook");

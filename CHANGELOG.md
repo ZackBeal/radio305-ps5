@@ -8,8 +8,12 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 - **Single-payload install**: `ps5-spotify-radio.elf` embeds the radio payload, `slx.elf`, the example configs and (when fetched) the Mozilla CA bundle; on first run it creates the data folders and default configs, uses a developer override from `/data/sr/payloads/` when present, and runs the radio without slx (with a notification) until the user copies their own Soloist binary to `/data/soloist/soloist`.
 - **Built-in game signatures** for GTA VI 01.002.001, with a live version check: `sigscan export` adds vtable fingerprints (`check.` lines) that the payload verifies in the running game before using any table; a table for another version is never used. `gta6-sigs.txt` on the console is now optional.
 - **Automatic DNS**: the radio and slx take the console's DNS server from its network settings when `dns=` / `SLX_DNS` are empty or `auto`.
-- **API-key setup without a PC**: upload `/data/soloist/api-key.txt`; the launcher has Soloist save it once (`setup-api-key`) and the file is removed.
+- **API-key setup without a PC**: upload `/data/soloist/api-key.txt`; the launcher has Soloist save it once (`setup-api-key`) and the file is removed (not live-tested yet).
+- Note: Soloist builds expire (2.0.0.10 reports "client expires in 86 days"); users need a current download from Spotify.
 - A version string (`git describe`) in the first log line of every payload.
+
+### Fixed (release prep)
+- After a game restart the station came back only after 5 minutes: the kernel briefly refuses the bootstrap window early in a game start; it is retried after 10 s now. The first stats line after a reinstall no longer shows wrapped counters.
 
 ### Changed (release prep)
 - The default music folder is `/data/spotify-radio/music`; `/data/vi-patch/radio` is still scanned when present.

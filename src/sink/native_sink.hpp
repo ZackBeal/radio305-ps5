@@ -235,6 +235,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   double lvSum_ = 0, lvAvg_ = -999, lvMin_ = 999, lvMax_ = -999, lvNextLog_ = 0;
   size_t lvN_ = 0;
   uint32_t lvJumps_ = 0;
+  std::string lastMapWhy_;  // the block mapper's last refusal (logged once)
   uint32_t statTicks_ = 0, statHits_ = 0, statUnder_ = 0, statSil_ = 0, statSw_ = 0;
   double lastRposT_ = 0, drainT_ = 0, nextTry_ = 0, nextCheck_ = 0;
   uint64_t seenFlushGen_ = 0;

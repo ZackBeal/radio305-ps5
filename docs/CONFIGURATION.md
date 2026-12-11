@@ -10,7 +10,7 @@ elfldr passes no command-line arguments to payloads, which is why settings come 
 
 ## `spotify-radio.elf`: `config.txt`
 
-Location: `/data/spotify-radio/config.txt`. Read once at start; to apply changes, stop the payload (create `/data/spotify-radio/quit`), then send `sr-launch.elf` again; it starts whichever parts aren't running.
+Location: `/data/spotify-radio/config.txt`. Read once at start; to apply changes, stop the payload (create `/data/spotify-radio/quit`), then send `ps5-spotify-radio.elf` again; it starts whichever parts aren't running.
 
 Format: one `key=value` per line. Blank lines and lines starting with `#` are ignored; whitespace around key and value is trimmed. An unknown key is logged (`config: unknown key '…' (ignored)`) and skipped. Numeric values out of range are replaced and logged. Booleans: see each key (most treat anything but `0` as on).
 
@@ -35,7 +35,7 @@ The authoritative list is [`src/config.hpp`](../src/config.hpp) / [`src/config.c
 |---|---|---|
 | `sink` | `native` | `native`: our own mixer and station inside the game. `tcp`: raw s16le 48 kHz stereo served on port 9203 instead (debugging without the game). Anything else: error and exit. |
 | `radio_station` | `thrillbilly` | The hidden station the payload takes over: `thrillbilly` (Thrillbilly Mud Club Radio), `vault` (The Vault Radio, **unproven**), or a station-name hash in hex. An invalid value is logged and falls back to `thrillbilly`. |
-| `sigs` | `/data/sr/gta6-sigs.txt` | Optional: the game's addresses for another game version, exported on a PC with `sigscan` ([BUILDING](BUILDING.md#game-signatures)). The table for 01.002.001 is built in. Every table is checked against the running game first; one that doesn't match is never used. |
+| `sigs` | `/data/sr/gta6-sigs.txt` | Optional: the game's addresses for another game version, exported on a PC with `sigscan` ([BUILDING](BUILDING.md#game-signatures)). The table for 01.002.001 is built in. A table with live checks is used only if at least three quarters match; an older export without checks is a last resort. |
 
 ### Sound
 

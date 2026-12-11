@@ -513,6 +513,12 @@ int main() {
     CHECK(!s8.installed());
     CHECK(g8.bootRuns == 0);
     CHECK(g8.get<uint64_t>(B + VT) == B + GEN);
+    // transient (right after a game start): granted later, installed on the short retry
+    k8.refuse = false;
+    s8.step(805);
+    CHECK(!s8.installed());  // not before the retry time
+    s8.step(811);
+    CHECK(s8.installed());
   }
   {  // no station 0xFD094486 in the list: not installed, nothing touched
     FakeKernel k9;

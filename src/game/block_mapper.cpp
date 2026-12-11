@@ -85,7 +85,9 @@ uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
   if (p0 < 0) return fail("bootstrap gap protection unreadable", false);
   if (!kern_.setProtection(s.gap, sizeof kBoot, 7) || kern_.protection(s.gap, sizeof kBoot) != 7) {
     kern_.setProtection(s.gap, sizeof kBoot, p0);
-    return fail("no RWX for the bootstrap gap", false);
+    // Seen right after a game start (live 2026-12-10: refused 24 s after the game appeared,
+    // granted 5 min later): transient, so retry soon.
+    return fail("no RWX for the bootstrap gap", true);
   }
   uint8_t img[sizeof kBoot];
   std::memcpy(img, kBoot, sizeof img);

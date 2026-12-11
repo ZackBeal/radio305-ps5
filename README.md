@@ -25,9 +25,9 @@ Three payloads run on the console:
 |---|---|
 | **Soloist** + `slx.elf` ([`port/slx`](port/slx)) | Spotify's official Linux client, unmodified, loaded by our own Linux-binary loader. A built-in fake libpulse hands its audio to the radio payload over local TCP (48 kHz, 16-bit stereo). |
 | **`spotify-radio.elf`** ([`src`](src)) | Takes the audio and Soloist's local WebSocket API (song, cover, skip), plays your music folders, and does the game side: a small mixer placed in the game's radio wave player, the station's unlock, name and song text, the wheel icon and the wheel input. |
-| **`sr-launch.elf`** ([`tools/sr-launch`](tools/sr-launch)) | Starts the other two in order, then watches them and restarts a crashed one. |
+| **`ps5-spotify-radio.elf`** ([`tools/sr-launch`](tools/sr-launch)) | The one payload users send. It embeds the other two and starts them in order, then watches them and restarts a crashed one. |
 
-Game addresses come from signatures resolved on a PC (the game's code is execute-only on the console), so the project is tied to the game version the signature file was made for. The game is never stopped or debugged while it runs. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); every reverse-engineering finding: [docs/gta6-radio-re.md](docs/gta6-radio-re.md).
+Game addresses come from signatures resolved on a PC (the game's code is execute-only on the console). The table for GTA VI 01.002.001 is built in and checked against the running game before use, so the project is tied to that game version unless you supply your own `gta6-sigs.txt`. The game is never stopped or debugged while it runs. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); every reverse-engineering finding: [docs/gta6-radio-re.md](docs/gta6-radio-re.md).
 
 ## Requirements
 
@@ -40,7 +40,7 @@ Game addresses come from signatures resolved on a PC (the game's code is execute
 
 - Obtain your own **Linux x86-64 Soloist binary** from [Spotify's official downloads page](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates). Spotify prohibits redistribution of its Soloist archives and binaries; neither is included in this repository or its build artifacts.
 - Use your own **Spotify Premium account** and generate your own [Soloist API key](https://developer.spotify.com/documentation/soloist/concepts/authentication). Pair Soloist using your Spotify app. Keep your API key and saved pairing data private; do not commit or share them.
-- Supply a **TLS CA bundle** for Soloist (`ca-bundle.pem` beside the executable). The radio payload uses the same bundle for HTTPS album art.
+- A **TLS CA bundle** for Soloist is embedded in `ps5-spotify-radio.elf` when the build fetched it (see [Building](docs/BUILDING.md)) and written to `/data/soloist/ca-bundle.pem` on first run. The radio payload uses the same bundle for HTTPS album art.
 
 ### Spotify support and terms
 
@@ -62,7 +62,7 @@ Copy over FTP before the first run:
 Then:
 
 1. Load homebrew on the console, start GTA VI.
-2. Once: put your [Soloist API key](https://developer.spotify.com/documentation/soloist/concepts/authentication) in a text file and upload it as `/data/soloist/api-key.txt`. At the next launch Soloist saves it in its data folder (`soloist setup-api-key`), the file is deleted, and a notification confirms it. Pairing needs no extra step: the first time you pick the console in the Spotify app, Soloist logs in and remembers it.
+2. Once: upload your Soloist API key as `/data/soloist/api-key.txt` (see [Setting up Soloist](#setting-up-soloist)).
 3. Send `ps5-spotify-radio.elf` to elfldr (`cat ps5-spotify-radio.elf > /dev/tcp/<console-ip>/9021`). The radio payload waits for the game's radio and installs itself, so there is no order to keep between the game and the payloads. Without `/data/soloist/soloist` the radio still runs (your music only) and a notification says where Soloist goes.
 4. In the Spotify app on your phone, pick the console's Connect device (named by `-n` in `slx.conf`, `PS5 Radio` in the example) and play something.
 5. In the game, open the radio wheel: the station is the last entry.
@@ -76,6 +76,32 @@ Then:
 | `/data/sr/quit` | the watchdog only (the payloads keep running) |
 
 After a console reboot, load homebrew again and resend `ps5-spotify-radio.elf`.
+
+## Setting up Soloist
+
+Soloist is Spotify's official Linux client. This project runs it unmodified on the console, loaded by `slx`.
+
+- You need a **Spotify Premium** account.
+- Download the Linux x86-64 Soloist from [Spotify's downloads page](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates). Upload the `soloist` executable from that archive to `/data/soloist/soloist` over FTP. Never share or redistribute it.
+- Generate your own Soloist API key in [Spotify for Developers](https://developer.spotify.com/documentation/soloist/concepts/authentication). Save it in a text file and upload it as `/data/soloist/api-key.txt`. At the next launch of `ps5-spotify-radio.elf`, Soloist saves the key in its data folder (`/data/soloist/data`, via `soloist setup-api-key`), the file is deleted, and a PS5 notification confirms it. If it wasn't taken, the file is kept and the notification points to `/data/soloist/slx.log`.
+- Pairing needs no extra step. In the Spotify app on your phone (same network as the console), pick the device named in `slx.conf` (`-n`, `PS5 Radio` by default). Soloist logs in through Spotify Connect and remembers the session in `/data/soloist/data`.
+- To start over or sign out: create `/data/soloist/quit` to stop it, delete `/data/soloist/data`, then send `ps5-spotify-radio.elf` again. Deleting the folder also removes the saved key, so upload `api-key.txt` again.
+- Soloist builds expire. `slx.log` shows `client expires in N days` at start. When it runs out, download a current Soloist and replace `/data/soloist/soloist`.
+- Keep the API key and `/data/soloist/data` private. Don't post them in bug reports.
+
+## Network access
+
+| Direction | What |
+|---|---|
+| Internet, required | Spotify only: Soloist's login and audio, and the radio payload fetching Spotify's cover images. Host list: [docs/CONFIGURATION.md](docs/CONFIGURATION.md#network-access). |
+| Internet, optional | Online covers for local songs without artwork (`online_covers=1`): Deezer by default, or MusicBrainz plus the Cover Art Archive. See the same list. |
+| Local network only | The phone finds the console as a Spotify Connect device on the same network. FTP and the payload loader (port 9021) are LAN. The radio payload and Soloist talk on `127.0.0.1` (audio on 9204, Soloist's API on 9090). |
+
+Nothing else of this project goes to the internet: no telemetry and no update checks. (The game's own online traffic is up to your firewall, as without this project.)
+
+DNS: the payloads have no resolver config of their own. Both take the console's own DNS server from its network settings automatically (`dns=` empty or `auto` in `config.txt`, `SLX_DNS=auto` in `slx.conf`). Set an address there to override it, e.g. your router.
+
+Recommended: block the console's internet except for these hosts, so it can't reach Sony's update servers. Domain-based firewall rules only see names the gateway resolves; see [docs/CONFIGURATION.md](docs/CONFIGURATION.md#network-access).
 
 ## In the game
 
@@ -99,7 +125,7 @@ The station is **Thrillbilly Mud Club Radio**, a station the game hides: the pay
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dns` | (empty) | your router's address: needed for album art over the network (the payload has no resolver of its own) |
+| `dns` | (empty) | DNS server for album art: empty or `auto` = the console's own DNS server from its network settings; or an address to override it, e.g. your router |
 | `boost_db` / `music_boost_db` | `6` / `0` | make-up gain for Spotify / your files, with a peak limiter (-24..18) |
 | `volume` | `100` | the station's level (0..100) |
 | `music` | `1` | your music folders as more inputs |
@@ -114,11 +140,11 @@ Logs (read them over FTP): `/data/spotify-radio/spotify-radio.log` (the radio; t
 
 | Symptom | Look for / try |
 |---|---|
-| The station isn't on the wheel | `native: not installed yet: …` says what it waits for (usually the game's radio, which loads with the first drive). `signature value '…' missing`: `gta6-sigs.txt` is for another game version. `station takeover: …` stood aside: another mod already manages that station. |
+| The station isn't on the wheel | `native: not installed yet: …` says what it waits for (usually the game's radio, which loads with the first drive). `no signature table fits this game version`: your GTA VI isn't 01.002.001 (a `gta6-sigs.txt` exported for it adds support). `signature value '…' missing`: an outdated `gta6-sigs.txt`; delete it to use the built-in table. `station takeover: …` stood aside: another mod already manages that station. |
 | Station there, no sound | `slx.log`: is Soloist paired and playing (`now playing` in the radio log)? Is the phone connected to the console's Connect device? `native: off air` just means the station isn't tuned right now. |
 | The phone hangs on "connecting" to the console, or the console stopped being the active device | Force-stop the Spotify app on the phone and pick the console again. (Seen live: the app's own connection state got stuck; restarting Soloist alone didn't help.) |
 | The phone doesn't see the console | Soloist runs (`slx.log`), and the phone is on the same network. |
-| No album art | The radio log's `dns:` line names the DNS server in use (set `dns=` if it found none). `http:` / `soloist: cover …` lines name the failing host: allow it ([network access](docs/CONFIGURATION.md#network-access)). |
+| No album art | The radio log's `dns:` line names the DNS server in use (set `dns=` to your router's address if it found none). `http:` / `soloist: cover …` lines name the failing host: allow it ([network access](docs/CONFIGURATION.md#network-access)). |
 | L2/R2 do nothing | The wheel must be open on our station (`radio wheel open on our station` in the log). |
 | Crackles or gaps | The radio log's `5 s:` summary counts underruns; `kernel rw: … via the pipe fallback` should stay 0. |
 | The game shows Thrillbilly's own name/icon after a crash | Start the radio again in the same game session: it finds its saved state in the game and puts everything right; a game restart resets it anyway. |
@@ -130,9 +156,10 @@ scripts/fetch-mbedtls.sh                  # pinned mbedTLS 3.6.8, SHA-256 checke
 cmake -S . -B build-host && cmake --build build-host && (cd build-host && ctest)
 scripts/build-ps5.sh                      # dist/spotify-radio.elf  (needs the PS5 payload SDK)
 port/slx/build-ps5.sh                     # dist/soloist-ps5/slx.elf
+tools/sr-launch/build-ps5.sh              # dist/ps5-spotify-radio.elf (embeds the two above)
 ```
 
-Full instructions (SDK setup, `sr-launch.elf`, game signatures, reproducible builds): [docs/BUILDING.md](docs/BUILDING.md).
+Full instructions (SDK setup, `ps5-spotify-radio.elf`, game signatures, reproducible builds): [docs/BUILDING.md](docs/BUILDING.md).
 
 ## Testing
 

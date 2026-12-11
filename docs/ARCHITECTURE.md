@@ -8,7 +8,7 @@ How the pieces fit. For the evidence behind every game-side fact (addresses, str
 
 | Process (payload) | Source | Job |
 |---|---|---|
-| `sr-launch.elf` | `tools/sr-launch/` | Sends the other two to elfldr (port 9021) in order, then watches their PID files: a PID file whose process is gone means a crash and the part is restarted with backoff; no PID file means it was stopped on purpose (quit file) and is left alone. |
+| `ps5-spotify-radio.elf` | `tools/sr-launch/` | The single payload users send: it embeds the other two (a file in `/data/sr/payloads/` overrides the embedded copy) and sends them to elfldr (port 9021) in order, then watches their PID files: a PID file whose process is gone means a crash and the part is restarted with backoff; no PID file means it was stopped on purpose (quit file) and is left alone. |
 | `slx.elf` | `port/slx/` | Loads the unmodified x86-64 Linux **Soloist** binary into a PS5 process: maps and relocates it, gives each thread a glibc-layout TCB, and runs its libc imports through shims that translate the Linux ABI to the PS5's FreeBSD-based one. `dlopen("libpulse.so.0")` returns the built-in fake libpulse. Soloist's code is never modified. |
 | `spotify-radio.elf` | `src/` | Everything else: audio pipeline, inputs, and the game side. |
 
@@ -32,7 +32,7 @@ Music folders take the same route: a `FilePlayer` decodes local files (MP3, FLAC
 
 Constraints that shape everything here:
 
-- The game's **code is execute-only** on the console, so a payload cannot scan it. Addresses are resolved on a PC from the decrypted eboot (`tools/sigscan`, `src/game/gta6_signatures.hpp`, `src/game/sig_scan.*`) and exported to `gta6-sigs.txt`. Each signature must match exactly once. The payload checks the exported values live against readable game data (vtables, pointers) before trusting them, and refuses to install on a mismatch, naming the signature.
+- The game's **code is execute-only** on the console, so a payload cannot scan it. Addresses are resolved on a PC from the decrypted eboot (`tools/sigscan`, `src/game/gta6_signatures.hpp`, `src/game/sig_scan.*`). The table for 01.002.001 is compiled in (`src/game/sigs/`); a `sigscan export` to `gta6-sigs.txt` on the console is tried first, for another game version. Each signature must match exactly once. The payload checks a table's values live against readable game data (vtables, pointers) before trusting it, and refuses to install on a mismatch, naming the signature.
 - The game is **never stopped** (a ptrace stop breaks it). `GameKernel` only does kernel-side work such as protection changes and symbol lookup; game memory is read and written with `mdbg` copies.
 - The SDK's kernel read/write is **not thread-safe**. Every `kernel_*` call takes one process-wide lock (`src/game/kernel_lock.hpp`).
 
