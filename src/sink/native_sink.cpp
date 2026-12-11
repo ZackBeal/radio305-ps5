@@ -52,8 +52,7 @@ double steadyNow() {
 void NativeSink::sleepS(double s) { mapper_.sleep(s); }
 
 // Picks the signature table for the running game: the first whose live checks match. Tables
-// without checks (an older sigscan export) are a last resort; a table whose checks don't match
-// is for another game version and is never used.
+// without checks require an explicit opt-in. A table whose checks fail is never used.
 bool NativeSink::chooseSigs() {
   if (!sigsOrigin_.empty()) return true;
   if (sigsRefused_) return false;
@@ -71,7 +70,8 @@ bool NativeSink::chooseSigs() {
       return true;
     }
     if (v.kind == K::NoChecks) {
-      if (!unchecked && t.values.size()) unchecked = &t;
+      if (allowUnchecked_ && !unchecked && t.values.size()) unchecked = &t;
+      if (!allowUnchecked_) logf("native: signatures: %s skipped (no live checks)", t.origin.c_str());
       continue;
     }
     char b[160];
@@ -81,7 +81,7 @@ bool NativeSink::chooseSigs() {
   }
   if (!others.empty()) logf("native: signatures:%s", others.c_str());
   if (unchecked) {
-    logf("native: signatures: %s has no live checks (an older sigscan export): using it unchecked", unchecked->origin.c_str());
+    logf("native: signatures: %s has no live checks: using it because sigs_unchecked=1", unchecked->origin.c_str());
     sigs_ = unchecked->values;
     sigsOrigin_ = unchecked->origin;
     return true;

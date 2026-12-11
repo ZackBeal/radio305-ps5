@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "audio/pcm_pipeline.hpp"
+#include "config.hpp"
 #include "game/boot/boot_bin.h"
 #include "game/game_kernel.hpp"
 #include "game/game_memory.hpp"
@@ -112,6 +113,7 @@ static void setupGame(FakeGame& g, FakeKernel& k) {
   k.prot.clear();
   for (int i = 0; i < NativeSink::kGapChoices; ++i) k.prot[B + NativeSink::gapFor(BSS_END, i)] = 3;  // the bss's last page
   g.put<uint64_t>(B + VT, B + GEN);
+  g.put<uint64_t>(B + 0x200, B + GEN);  // stable fingerprint separate from the hooked slot
   g.put<uint64_t>(B + GOT_MPROT, MPROT);
   g.put<uint64_t>(B + GOT_ERR, ERR);
   const uint64_t eng = 0x1100000000ull;
@@ -136,9 +138,9 @@ static const char kSigs[] =
     "radio_mgr.list=0x40\nstation.asset=0x368\nimage.bss_end=0xe7c54e8\n"
     "import.sceKernelMprotect=0xa3ea9a8\nimport.__error=0xa3ea5f0\n# comment\nbad line\n";
 
-static SigValues sigs(const std::string& extra = {}) {
+static SigValues sigs(const std::string& extra = {}, bool addFixtureCheck = true) {
   SigValues s;
-  CHECK(s.parse(std::string(kSigs) + extra));
+  CHECK(s.parse(std::string(kSigs) + extra + (addFixtureCheck ? "check.0x200=0x6049f0\n" : "")));
   return s;
 }
 
@@ -149,6 +151,18 @@ static void fakeTime(NativeSink& s) {
 }
 
 int main() {
+  Config config;
+  CHECK(config.netBind == "127.0.0.1" && !config.sigsUnchecked);
+  CHECK(config.set("net_bind", "0.0.0.0") && config.set("sigs_unchecked", "1"));
+  config.clamp();
+  CHECK(config.netBind == "0.0.0.0" && config.sigsUnchecked);
+  CHECK(config.set("net_bind", "192.0.2.10") && config.set("sigs_unchecked", "yes"));
+  config.clamp();
+  CHECK(config.netBind == "192.0.2.10" && !config.sigsUnchecked);
+  CHECK(config.set("net_bind", "not-an-address"));
+  config.clamp();
+  CHECK(config.netBind == "127.0.0.1");
+
   // the placement rule reproduces the live-tested addresses
   CHECK(NativeSink::gapFor(BSS_END) == 0xE7C5D00);
   CHECK(NativeSink::gapFor(BSS_END, 0) == 0xE7C5D00 && NativeSink::gapFor(BSS_END, 1) == 0xE7C5B00 &&
@@ -526,6 +540,7 @@ int main() {
     FakeKernel k9;
     FakeGame g9(k9);
     g9.put<uint64_t>(B + VT, B + GEN);
+    g9.put<uint64_t>(B + 0x200, B + GEN);
     NativeSink s9(g9, k9, sigs());
     fakeTime(s9);
     PcmPipeline p9(48000, {48000, 2});
@@ -556,10 +571,10 @@ int main() {
     setupGame(g21, k21);
     fingerprint(g21, false);
     std::vector<NativeSink::SigTable> t;
-    t.push_back({"wrong", sigs(wrong)});
-    t.push_back({"unchecked", sigs()});
-    t.push_back({"good", sigs(good)});
-    NativeSink s21(g21, k21, std::move(t));
+    t.push_back({"wrong", sigs(wrong, false)});
+    t.push_back({"unchecked", sigs("", false)});
+    t.push_back({"good", sigs(good, false)});
+    NativeSink s21(g21, k21, std::move(t), true);
     fakeTime(s21);
     PcmPipeline p21(48000, {48000, 2});
     CHECK(s21.prepare(p21));
@@ -572,7 +587,7 @@ int main() {
     FakeGame g22(k22);
     setupGame(g22, k22);
     fingerprint(g22, true);
-    NativeSink s22(g22, k22, sigs(good));
+    NativeSink s22(g22, k22, sigs(good, false));
     fakeTime(s22);
     PcmPipeline p22(48000, {48000, 2});
     CHECK(s22.prepare(p22));
@@ -584,7 +599,7 @@ int main() {
     FakeGame g23(k23);
     setupGame(g23, k23);
     fingerprint(g23, false);
-    NativeSink s23(g23, k23, sigs(wrong));
+    NativeSink s23(g23, k23, sigs(wrong, false));
     fakeTime(s23);
     PcmPipeline p23(48000, {48000, 2});
     CHECK(!s23.prepare(p23));  // refused up front
@@ -601,7 +616,7 @@ int main() {
     setupGame(g25, k25);
     fingerprint(g25, false);
     g25.pid_ = 0;
-    NativeSink s25(g25, k25, sigs(good));
+    NativeSink s25(g25, k25, sigs(good, false));
     fakeTime(s25);
     PcmPipeline p25(48000, {48000, 2});
     CHECK(s25.prepare(p25));
@@ -611,17 +626,24 @@ int main() {
     CHECK(s25.installed());
     CHECK(s25.sigsOrigin() == "test");
   }
-  {  // without a matching table, an unchecked one (older export) is the fallback
+  {  // a legacy export is refused unless explicitly allowed
     FakeKernel k24;
     FakeGame g24(k24);
     setupGame(g24, k24);
     fingerprint(g24, false);
     std::vector<NativeSink::SigTable> t;
-    t.push_back({"wrong", sigs(wrong)});
-    t.push_back({"unchecked", sigs()});
-    NativeSink s24(g24, k24, std::move(t));
-    fakeTime(s24);
+    t.push_back({"wrong", sigs(wrong, false)});
+    t.push_back({"unchecked", sigs("", false)});
     PcmPipeline p24(48000, {48000, 2});
+    {
+      NativeSink refused(g24, k24, t);
+      fakeTime(refused);
+      CHECK(!refused.prepare(p24));
+      CHECK(refused.sigsRefused() && refused.sigsOrigin().empty());
+      CHECK(g24.writes == 0 && g24.bootRuns == 0);
+    }
+    NativeSink s24(g24, k24, std::move(t), true);
+    fakeTime(s24);
     CHECK(s24.prepare(p24));
     s24.step(2400);
     CHECK(s24.installed());

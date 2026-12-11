@@ -4,6 +4,17 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Changed
+- Moved the Soloist loader to the `slx-ps5` submodule, pinned to v0.1.1. Its fake-libpulse tests now run in that repository; Radio 305 has 17 host suites.
+- Added per-file GPL-3.0-or-later notices to original source files.
+- Updated installation documentation, branding and playback screenshots.
+- Audio TCP listeners bind to loopback by default. Use `net_bind` for the optional PC bridge or remote debug output.
+- Legacy game signature tables without checks require `sigs_unchecked=1`.
+- Releases include `NOTICES.txt` with license and pinned source information.
+
+### Fixed
+- The launcher leaves a failed legacy migration retryable, runs a single watchdog across resends, and distinguishes API-key file handoff from successful setup.
+
 ## [0.2.0] - 2026-12-11
 
 Renamed to **Radio 305**: a custom radio for GTA VI with Spotify as one input next to your own music.
@@ -17,7 +28,7 @@ First release (private). Tested on one console (firmware 4.03) with GTA VI PPSA3
 
 ### Added
 - **Single-payload install**: `ps5-spotify-radio.elf` embeds the radio payload, `slx.elf`, the example configs and (when fetched) the Mozilla CA bundle; on first run it creates the data folders and default configs, uses a developer override from `/data/sr/payloads/` when present, and runs the radio without slx (with a notification) until the user copies their own Soloist binary to `/data/soloist/soloist`.
-- **Built-in game signatures** for GTA VI 01.002.001, with a live version check: `sigscan export` adds vtable fingerprints (`check.` lines) that the payload verifies in the running game before using any table; a table for another version is never used. `gta6-sigs.txt` on the console is now optional.
+- **Built-in game signatures** for GTA VI 01.002.001, with live vtable fingerprint checks (`check.` lines from `sigscan export`). `gta6-sigs.txt` on the console is now optional. Old exports without checks are a last resort.
 - **Automatic DNS**: the radio and slx take the console's DNS server from its network settings when `dns=` / `SLX_DNS` are empty or `auto`.
 - **API-key setup without a PC**: upload `/data/soloist/api-key.txt`; the launcher has Soloist save it once (`setup-api-key`) and the file is removed (not live-tested yet).
 - Note: Soloist builds expire (2.0.0.10 reports "client expires in 86 days"); users need a current download from Spotify.

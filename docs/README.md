@@ -14,7 +14,7 @@
 
 ## Designs
 
-- [design/song-line.md](design/song-line.md): our song in the wheel's own song line (draft, being built).
+- [design/song-line.md](design/song-line.md): experimental song-line design and its live-test results. The feature is off by default.
 
 ## History
 

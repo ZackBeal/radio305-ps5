@@ -53,13 +53,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
 
   // Signature tables in order of preference (e.g. the console's gta6-sigs.txt, then the built-in
   // one). The first whose live checks match the running game is used; one without checks (an
-  // older export) only if none matches. None usable: the sink never installs.
+  // older export) is allowed only by explicit opt-in if none matches.
   struct SigTable {
     std::string origin;  // for the log
     SigValues values;
   };
-  NativeSink(GameMemory& mem, GameKernel& kern, std::vector<SigTable> tables)
-      : mem_(mem), mapper_(mem, kern), tables_(std::move(tables)) {}
+  NativeSink(GameMemory& mem, GameKernel& kern, std::vector<SigTable> tables, bool allowUnchecked = false)
+      : mem_(mem), mapper_(mem, kern), tables_(std::move(tables)), allowUnchecked_(allowUnchecked) {}
   NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
       : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
   const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
@@ -167,6 +167,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   GameMemory& mem_;
   BlockMapper mapper_;
   std::vector<SigTable> tables_;
+  bool allowUnchecked_;
   SigValues sigs_;           // the chosen table
   std::string sigsOrigin_;   // its origin; empty until chosen
   bool sigsRefused_ = false; // no table fits this game: never install

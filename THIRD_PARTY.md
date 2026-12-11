@@ -24,9 +24,9 @@ Release binaries therefore contain Mbed TLS and parts of the SDK; whoever distri
 
 ## Not included, never redistributed
 
-- **Spotify Soloist** is Spotify's proprietary client. It is not bundled, patched or redistributed; you obtain it from Spotify yourself ([README](README.md#what-you-supply-for-spotify-playback)).
+- **Spotify Soloist** is Spotify's proprietary client. It is not bundled, patched or redistributed; you obtain it from Spotify yourself ([README](README.md#add-spotify-optional)).
 - **GTA VI** code and assets are not included. Only derived facts (addresses, signatures) are, in [docs/gta6-radio-re.md](docs/gta6-radio-re.md) and `src/game/gta6_signatures.hpp`.
 
 ## Credits for ideas, not code
 
-**VI-Patch** by ZiZc3 and contributors was used for leads on where to look in the game. No VI-Patch code is used here. The one overlap is that the vendored decoder files (dr_libs, stb) were copied from VI-Patch's pinned source tree; they are the unmodified upstream public-domain files (see PROVENANCE.md), not VI-Patch's own code.
+**VI-Patch** by ZiZc3 and contributors was used for leads on where to look in the game. No VI-Patch code is used here. The one overlap is that the vendored decoder files (dr_libs, stb) were copied from VI-Patch's pinned source tree; they are the unmodified upstream public-domain files (see [PROVENANCE.md](src/third_party/PROVENANCE.md)), not VI-Patch's own code.

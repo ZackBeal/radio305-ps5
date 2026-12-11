@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 ZackBeal */
 /* Flat image: the hook at +0, everything else after it, all below +0x1000. */
 SECTIONS {
   . = 0;

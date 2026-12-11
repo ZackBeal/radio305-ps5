@@ -8,6 +8,8 @@
      store the API key once with: soloist setup-api-key < <your key file>).
   2. Captures that sink's monitor as s16le 48 kHz stereo (parec) and streams it to
      the payload on <ps5>:9204 (framing: see src/source/net_source.hpp).
+     Set net_bind to the console's LAN IPv4 address (or 0.0.0.0 for all interfaces)
+     in /data/radio305/config.txt before starting the radio payload.
   3. Follows Soloist's WebSocket API for title/artist/album/cover and play state,
      fetches the cover here (the console needs no internet), and turns the
      payload's "next/prev/pause/resume" (the wheel controls) into Soloist commands.

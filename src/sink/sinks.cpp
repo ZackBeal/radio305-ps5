@@ -24,18 +24,18 @@ bool TcpDebugSink::start(PcmPipeline& pipe) {
   setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(port_);
-  if (bind(listenFd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+  if (inet_pton(AF_INET, bindAddress_.c_str(), &addr.sin_addr) != 1 ||
+      bind(listenFd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
       listen(listenFd_, 1) < 0) {
-    logf("tcp-debug: bind/listen on %u failed", port_);
+    logf("tcp-debug: bind/listen on %s:%u failed", bindAddress_.c_str(), port_);
     close(listenFd_);
     listenFd_ = -1;
     return false;
   }
   running_ = true;
   thread_ = std::thread(&TcpDebugSink::run, this, &pipe);
-  logf("tcp-debug: listening on :%u", port_);
+  logf("tcp-debug: listening on %s:%u", bindAddress_.c_str(), port_);
   return true;
 }
 

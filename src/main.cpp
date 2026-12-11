@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
       if (builtin.parse(sr::builtinSigsText()))
         tables.push_back({std::string("built-in ") + sr::builtinSigsName(), std::move(builtin)});
     }
-    auto ns = std::make_unique<sr::NativeSink>(*gameMem, *gameKernel, std::move(tables));
+    auto ns = std::make_unique<sr::NativeSink>(*gameMem, *gameKernel, std::move(tables), cfg.sigsUnchecked);
     native = ns.get();
     sink = std::move(ns);
     native->setVolume(cfg.volume);
@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
     });
     sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x", cfg.volume, cfg.boostDb, cfg.radioStation);
   } else if (cfg.sink == "tcp") {
-    sink = std::make_unique<sr::TcpDebugSink>();
+    sink = std::make_unique<sr::TcpDebugSink>(9203, cfg.netBind);
   } else {
     sr::logf("unknown sink '%s' (native or tcp)", cfg.sink.c_str());
     return 1;
@@ -301,7 +301,7 @@ int main(int argc, char** argv) {
       spotifyMeta = {&sw->spotifyMeta()};
       filesThread = std::thread([&] { files->run(pipe, g_running); });
     }
-    sr::NetSource net(uint16_t(cfg.netPort), spotifyMeta);
+    sr::NetSource net(uint16_t(cfg.netPort), spotifyMeta, cfg.netBind);
     std::unique_ptr<sr::SoloistLink> link;
     sr::Controllable* spotify = &net;
     if (!cfg.soloistWs.empty()) {

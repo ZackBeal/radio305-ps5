@@ -19,6 +19,8 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "../audio/pcm_pipeline.hpp"
@@ -32,7 +34,8 @@ class NetSource final : public Controllable {
   static constexpr uint32_t kRate = 48000;
   static constexpr uint32_t kMaxFrame = 8u << 20;  // covers are < 8 MB
 
-  NetSource(uint16_t port, std::vector<MetadataSink*> meta) : port_(port), meta_(std::move(meta)) {}
+  NetSource(uint16_t port, std::vector<MetadataSink*> meta, std::string bindAddress = "127.0.0.1")
+      : port_(port), bindAddress_(std::move(bindAddress)), meta_(std::move(meta)) {}
   // Blocks until `running` goes false.
   void run(PcmPipeline& pipe, const std::atomic<bool>& running);
 
@@ -50,6 +53,7 @@ class NetSource final : public Controllable {
   void send(const char* line);
 
   uint16_t port_;
+  std::string bindAddress_;
   std::vector<MetadataSink*> meta_;
   std::mutex fdMx_;
   int clientFd_ = -1;  // guarded by fdMx_

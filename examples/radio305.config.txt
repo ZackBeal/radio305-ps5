@@ -1,10 +1,11 @@
 # /data/radio305/config.txt — read by radio305-core.elf at start (elfldr passes no argv).
-# key=value, # starts a comment. Every key is described in src/config.hpp.
+# key=value; lines beginning with # are comments. Every key is described in src/config.hpp.
 
 # ---- what plays ----
 # Soloist's audio arrives here through slx's built-in libpulse (see examples/slx.conf)
 source=net
 net_port=9204
+net_bind=127.0.0.1
 # Soloist's local API: song, album art, skip / previous
 soloist_ws=127.0.0.1:9090
 # Local inputs after Spotify: the music folder below and radio/ on USB drives.
@@ -16,6 +17,7 @@ local_name=Local
 # ---- where it plays: our own mixer and station in the game ----
 sink=native
 radio_station=thrillbilly
+sigs_unchecked=0
 
 # ---- sound ----
 volume=100

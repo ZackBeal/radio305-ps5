@@ -2,6 +2,8 @@
 // Copyright (C) 2026 ZackBeal
 #include "config.hpp"
 
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <cstdlib>
 #include <sstream>
 
@@ -28,10 +30,12 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "volume") volume = std::atoi(v.c_str());
   else if (key == "boost_db") boostDb = float(std::atof(v.c_str()));
   else if (key == "net_port") netPort = std::atoi(v.c_str());
+  else if (key == "net_bind") netBind = v;
   else if (key == "soloist_ws") soloistWs = v;
   else if (key == "dns") dns = v;
   else if (key == "music") music = v != "0";
   else if (key == "sigs") sigs = v;
+  else if (key == "sigs_unchecked") sigsUnchecked = v == "1";
   else if (key == "wheel_hint") wheelHint = v != "0";
   else if (key == "wheel_icon") wheelIcon = v != "0";
   else if (key == "online_covers") onlineCovers = v == "1";
@@ -99,6 +103,11 @@ void Config::clamp() {
   fit(boostDb, -24.0f, 18.0f, "boost_db");
   fit(musicBoostDb, -24.0f, 18.0f, "music_boost_db");
   fit(netPort, 1, 65535, "net_port");
+  in_addr addr{};
+  if (inet_pton(AF_INET, netBind.c_str(), &addr) != 1) {
+    logf("config: net_bind='%s' is not an IPv4 address: using 127.0.0.1", netBind.c_str());
+    netBind = "127.0.0.1";
+  }
 }
 
 }  // namespace sr

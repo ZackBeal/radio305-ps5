@@ -1,27 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="640" height="468" viewBox="0 0 640 468" role="img" aria-labelledby="title description">
-  <title id="title">From Spotify and local music to the GTA VI radio</title>
-  <desc id="description">On PS5, radio305.elf launches and monitors slx.elf and radio305-core.elf. The phone controls Soloist through Spotify Connect. Soloist sends PCM over TCP and uses a local WebSocket for metadata and playback controls. Music folders on the console or USB also feed the core. L2 and R2 together switch inputs. The core uses its own mixer inside the game to play on the hidden Thrillbilly Mud Club Radio station it unlocks.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="468" viewBox="0 0 800 468" role="img" aria-labelledby="title description">
+  <title id="title">From Spotify, local music and more to the GTA VI radio</title>
+  <desc id="description">On PS5, radio305.elf launches and monitors slx.elf and radio305-core.elf. The phone controls Soloist through Spotify Connect. Soloist sends PCM over TCP and uses a local WebSocket for metadata and playback controls. Music folders on the console or USB also feed the core, and more inputs such as YouTube and internet radio are planned. L2 and R2 together switch inputs. The core uses its own mixer inside the game to play on the hidden Thrillbilly Mud Club Radio station it unlocks.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
       <path d="M0 0L8 4L0 8Z" fill="#8af8eb"/>
     </marker>
+    <marker id="arrow-dim" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#9b8bb0"/>
+    </marker>
   </defs>
 
-  <rect width="640" height="468" rx="18" fill="#151221"/>
-  <rect x="16" y="104" width="608" height="348" rx="12" fill="#1e192e" stroke="#675577"/>
+  <rect width="800" height="468" rx="18" fill="#151221"/>
+  <rect x="16" y="104" width="768" height="348" rx="12" fill="#1e192e" stroke="#675577"/>
   <g fill="#29223b" stroke="#675577">
     <rect x="32" y="52" width="232" height="36" rx="8"/>
     <rect x="32" y="168" width="232" height="65" rx="8"/>
-    <rect x="376" y="168" width="232" height="65" rx="8"/>
-    <rect x="176" y="308" width="288" height="59" rx="8" fill="#163635" stroke="#75c8bf"/>
-    <rect x="176" y="391" width="288" height="49" rx="8"/>
+    <rect x="284" y="168" width="232" height="65" rx="8"/>
+    <rect x="256" y="308" width="288" height="59" rx="8" fill="#163635" stroke="#75c8bf"/>
+    <rect x="256" y="391" width="288" height="49" rx="8"/>
   </g>
+  <rect x="536" y="168" width="232" height="65" rx="8" fill="none" stroke="#9b8bb0" stroke-dasharray="6 4"/>
   <g fill="none" stroke="#8af8eb" stroke-width="2" marker-end="url(#arrow)">
     <path d="M148 88V168"/>
-    <path d="M148 233V289H254V308"/>
-    <path d="M492 233V279H386V308"/>
-    <path d="M320 367V391"/>
+    <path d="M148 233V289H320V308"/>
+    <path d="M420 233V308"/>
+    <path d="M400 367V391"/>
   </g>
+  <path d="M652 233V289H500V308" fill="none" stroke="#9b8bb0" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrow-dim)"/>
 
   <g font-family="system-ui, sans-serif">
     <g fill="#f7f2ff" font-weight="700">
@@ -29,23 +34,25 @@
       <g font-size="17">
         <text x="48" y="76">Spotify app (phone)</text>
         <text x="48" y="194">Spotify Soloist (optional)</text>
-        <text x="392" y="194">Local music</text>
-        <text x="320" y="332" text-anchor="middle">radio305-core.elf</text>
-        <text x="320" y="411" text-anchor="middle">GTA VI radio mixer</text>
+        <text x="300" y="194">Local music</text>
+        <text x="400" y="332" text-anchor="middle">radio305-core.elf</text>
+        <text x="400" y="411" text-anchor="middle">GTA VI radio mixer</text>
       </g>
     </g>
+    <text x="552" y="194" font-size="17" font-weight="700" fill="#c9bcd9">More inputs (planned)</text>
     <g font-size="14" fill="#e1d5ef">
       <text x="162" y="100">Spotify Connect</text>
       <text x="48" y="216">Official client via slx.elf</text>
-      <text x="392" y="216">Console folders or USB</text>
+      <text x="300" y="216">Console folders or USB</text>
+      <text x="552" y="216" fill="#b8a9c9">YouTube, internet radio, …</text>
       <text x="162" y="252">PCM over TCP</text>
       <text x="162" y="272">Metadata + controls via WebSocket</text>
-      <text x="320" y="353" text-anchor="middle">Playback, track info and cover art</text>
-      <text x="332" y="383">Custom mixer on the hidden station</text>
-      <text x="320" y="430" text-anchor="middle">Thrillbilly Mud Club Radio</text>
+      <text x="400" y="353" text-anchor="middle">Playback, track info and cover art</text>
+      <text x="412" y="383">Custom mixer on the hidden station</text>
+      <text x="400" y="430" text-anchor="middle">Thrillbilly Mud Club Radio</text>
     </g>
     <text x="32" y="130" font-size="13" font-weight="700" fill="#f2a3d2">ON PS5</text>
-    <text x="608" y="130" text-anchor="end" font-size="14" font-weight="700" fill="#f7f2ff">radio305.elf launches and monitors both payloads</text>
-    <text x="608" y="299" text-anchor="end" font-size="14" fill="#e1d5ef">L2 + R2 switches inputs</text>
+    <text x="768" y="130" text-anchor="end" font-size="14" font-weight="700" fill="#f7f2ff">radio305.elf launches and monitors both payloads</text>
+    <text x="768" y="342" text-anchor="end" font-size="14" fill="#e1d5ef">L2 + R2 switches inputs</text>
   </g>
 </svg>

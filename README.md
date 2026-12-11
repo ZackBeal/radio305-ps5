@@ -15,7 +15,7 @@ Play music from console folders or USB, or stream Spotify through your own Soloi
 - **Native playback.** Everything runs on the console, with no PC needed for playback. Audio goes through GTA VI's radio mixer, keeping its spatial audio, ducking and pause behavior.
 - **Built into the wheel.** The hidden Thrillbilly station shows the active input's name, live song text and album art on its wheel icon. L2/R2 skip tracks or switch inputs right on the wheel.
 - **Album art that finds itself.** Spotify's cover follows every track. Local songs use their embedded cover, then the folder's picture, then (opt-in) one fetched automatically from Deezer or MusicBrainz and cached, so even a bare folder of MP3s gets artwork on the wheel.
-- **Checked against the running game.** Radio 305 uses a built-in table derived from game signatures. It validates the table live and refuses to install without a matching table. It never stops the game or attaches a debugger (`ptrace`).
+- **Checked against the running game.** Radio 305 validates its built-in signature table live and requires live checks on custom tables by default. It never stops the game or attaches a debugger (`ptrace`).
 - **Clean shutdown.** On normal exit it restores the station, artwork and mixer hook it owns. It steps aside if another mod hooks the same now-playing function. Coexistence with frame generation has been tested.
 
 <p align="center">
@@ -24,7 +24,7 @@ Play music from console folders or USB, or stream Spotify through your own Soloi
 
 ## Install
 
-**You need** a jailbroken PS5 with **kstuff** and **elfldr** listening on port 9021 (Payload Manager and the usual autoloaders start it), and GTA VI 01.002.001. Never let the console update its firmware. Local music needs nothing else.
+**You need** a PS5 running homebrew, with **kstuff** and **elfldr** listening on port 9021 (Payload Manager and the usual autoloaders start it), and GTA VI 01.002.001. Never let the console update its firmware. Local music needs nothing else.
 
 ### 1. Get `radio305.elf`
 
@@ -53,7 +53,7 @@ Needs your own **Spotify Premium** account, **Soloist for Linux x86-64** (tested
 
 1. Download the [Linux x86-64 Soloist archive](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates) and create your [Soloist API key](https://developer.spotify.com/documentation/soloist/concepts/authentication).
 2. Over FTP, upload the `soloist` executable to `/data/soloist/soloist` and your key, in a text file, to `/data/soloist/api-key.txt`.
-3. Load `radio305.elf` again; it starts whatever isn't running. Soloist saves the key, the file is removed and a notification confirms it.
+3. Stop Soloist if it is already running (see below), then load `radio305.elf` again. Soloist consumes the key file on startup; the notification confirms the handoff. Check `slx.log` if Spotify doesn't start.
 4. In the Spotify app on your phone (same network), pick **Radio 305** and play.
 
 <p align="center">
@@ -66,7 +66,7 @@ Keep the key and `/data/soloist/data` private.
 
 - After a console reboot, load `radio305.elf` again (or let Autoload do it).
 - To stop, upload an empty file named `quit`: `/data/radio305/quit` stops the radio and restores the station, `/data/soloist/quit` stops Soloist, `/data/radio305/launcher/quit` stops only the watchdog.
-- To update, stop the radio, then load the new `radio305.elf`. An old `/data/spotify-radio` folder is moved to `/data/radio305` automatically.
+- To update, stop the watchdog first, then stop the radio and Soloist. Wait for them to exit before loading the new `radio305.elf`. The launcher migrates an old `/data/spotify-radio` folder if `/data/radio305` does not yet exist and the old radio is stopped.
 
 ## Network access
 
@@ -85,6 +85,12 @@ The station is **Thrillbilly Mud Club Radio**, a station the game hides: the pay
 - Taps fire on release. A trigger already held when the wheel opens, or held longer than 1.5 s, never skips.
 - **Inputs:** Spotify, then the songs directly in `/data/radio305/music` (shown as “Local”), then one input per subfolder there and in `radio/` on USB. Local files can be MP3, FLAC, WAV or Ogg Vorbis. Leaving Spotify pauses it; coming back resumes it. The last input is remembered. See [optional files](docs/CONFIGURATION.md#optional-files) for folder names, covers, shuffle and tags.
 - **Album art:** Spotify's cover follows each track on the wheel icon. Local songs use their embedded cover, then their folder's picture, then (opt-in) one looked up online, then a plain "no artwork" picture.
+
+## How it works
+
+![Radio 305 audio flow: radio305.elf starts slx.elf and radio305-core.elf; Spotify via Soloist (optional), local music from console folders or USB, and planned inputs such as YouTube and internet radio feed the core, which plays through the GTA VI radio mixer on the hidden station.](docs/audio-flow.svg)
+
+`radio305.elf` carries the two other payloads and starts them: `slx.elf` runs Spotify's own Soloist client, unmodified, and `radio305-core.elf` plays every input through the game's radio. See [Architecture](docs/ARCHITECTURE.md) for the details.
 
 ## Configuration
 
@@ -110,8 +116,8 @@ See [Building and testing](docs/BUILDING.md) for commands, host tests and game s
 
 ## Future inputs
 
-The engine can accept other inputs, such as internet radio or self-hosted music servers.
-Other streaming services would need an official client or SDK that runs on the console and permits this use. Nothing is scheduled; see [Contributing](CONTRIBUTING.md).
+In progress: **YouTube** and **internet radio**, as more inputs next to Spotify and your music folders.
+The engine takes any source that delivers PCM audio, so self-hosted music servers could follow. See [Contributing](CONTRIBUTING.md).
 
 ## Status and limitations
 
@@ -133,4 +139,4 @@ Spotify Soloist is a separate product. It is not bundled and this license does n
 
 ## Disclaimer
 
-This is a personal, educational project. It is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Spotify or Sony. All trademarks belong to their respective owners. It contains no game assets and no Spotify software. You need your own copy of the game and, if you use Spotify, your own account. You are responsible for following the applicable terms.
+This is a personal, educational project. It is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Spotify or Sony. All trademarks belong to their respective owners. The payloads contain no game assets or Spotify software. You need your own copy of the game and, if you use Spotify, your own account. You are responsible for following the applicable terms.

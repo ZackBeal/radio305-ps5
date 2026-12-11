@@ -119,11 +119,11 @@ Both ranges are free today (the name buffers end at +0x30800; the takeover state
 - **After that the line never changed.** Not with the wheel open on skips (each skip published new strings and queued a label refresh), not after closing and reopening the wheel, not after scrolling away and back. It kept showing the first song.
 - **Conclusion:** the game copies the song strings when it first resolves a title/artist hash pair, and doesn't read them again while that pair stays the same. Swapping the text behind unchanged hashes (the core of v1) can't refresh it.
   - miami-ytradio confirms this indirectly: it forces a re-read by making the hashes change, alternating the marker ID (see `docs/research/miami-ytradio.md`).
-- **No bug after all (most likely):** the peek showed the text objects on slot 0 ("The Box" / Roddy Ricch) and "Dancing Queen" / ABBA in slot 1. Two consecutive publishes, the last one being the switch back from Local to Spotify, so the pointers were right. The run's log was lost to the restart (the log is truncated at each start), so this can't be confirmed; v2 logs one line per publish / hide.
+- **Pointer check:** the two slots held the expected Spotify and Local strings after consecutive publishes. This suggests the stale display was in the UI cache, although the publish sequence was not independently confirmed.
 - **Rollback:**
   - the clean stop restored both originals and cleared the journal (checked with `peek`);
   - the radio runs with `song_line=0` again (the old layout).
-- **Next:** v2 (below, question 2): our station's song-text natives return a hash pair that changes with every song of ours.
+- **Next:** investigate whether returning a different hash pair for each track can refresh the line.
 
 ## Stage 0 result (live, 2026-12-10 17:13–17:24)
 
@@ -134,16 +134,8 @@ Both ranges are free today (the name buffers end at +0x30800; the takeover state
   - the swap at a Thrillbilly song change (~every 4 min);
   - landing on our station (texts re-applied after the tune-away restore).
 
-  The live test decides whether they need the "keep the layout, only blank the line" tweak, or v2.
-- Raw log: `<ps5-work>/radio-probe.stage0-20261210.log` (local).
+## Display decisions and open questions
 
-## Questions for the user
-
-1. ~~Layout~~ **Decided (user):** while the song line is ours, the name text is only the input name + the hint ("Spotify" + `[L2] [R2] Skip   Both: Input`); the song isn't repeated.
-2. **Gaps:** during Thrillbilly's no-song stretches, fall back to the song in the name text (proposed), or accept an empty song line? **The user's call: decide after the stage-0 measurements.** If the gaps are noticeable, the alternative that removes them is a v2:
-   - hook the two song-text natives (0x6AD3D60 / 0x6AD67A0) for our station only, using the no-track hook's technique, so they always return one fixed title/artist pair whose texts are ours;
-   - no gaps, no tracking of Thrillbilly's songs;
-   - it needs static RE first: how the natives identify the station, and whether anything hides the line before they're called.
-
-   Rejected: rewriting the stream's marker table (game heap objects that are freed and reused at every song change).
-3. ~~Who builds stage 1~~ **Decided (user):** the gruntwork goes to the Codex agent: the stage-0 probe extension, `SongLine` + host tests, and the wiring behind `song_line=0`. The main agent reviews everything and runs the live tests with the user. Until questions 1 and 2 are answered, Codex builds the proposed answers (name = input + hint while the song line is ours; fall back to the song in the name text during gaps); both are small to change.
+- When the native line shows the song, the station label shows only the input name and control hint. During gaps, the current implementation falls back to the song in the station label.
+- For a future refresh mechanism, investigate how the two [song-text natives](../gta6-radio-re.md#bottom-line-the-song-and-artist-natives-task-a) identify the station, what can hide the line before lookup, and whether reusing a hash pair reuses stale text. Confirm whether any candidate text keys are shared with other stations.
+- Rewriting the stream's marker table was rejected because the game frees and reuses those heap objects at song changes.

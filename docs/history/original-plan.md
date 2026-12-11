@@ -44,14 +44,14 @@ FFmpeg/OpenSSL/curl: Spotify serves Ogg Vorbis (96/160/320 kbps) to librespot-st
 ```
 
 ### Risks
-- **Spotify ToS / account risk.** Third-party streaming clients break the ToS, and accounts using librespot-family clients have occasionally been flagged. Keep decrypted audio in RAM only (no disk cache), use one device, and don't redistribute.
+- **Spotify terms and account risk.** This approach depended on unofficial clients. It was never intended to cache decrypted audio or redistribute it.
 - **Protocol drift.** Spotify removed password login for these clients in 2024 and periodically changes AP/spclient behaviour. Pin a cspot commit, and watch librespot's issue tracker as an early warning.
 
 ---
 
 ## 2. Authentication & API constraints
 
-There are **three separate planes**. Mixing them up is the usual mistake:
+The design distinguished three interfaces:
 
 | Plane | What it's for | Auth |
 |---|---|---|
@@ -61,18 +61,7 @@ There are **three separate planes**. Mixing them up is the usual mistake:
 
 **The Web API never serves audio.** Your developer Client ID only reaches the third plane. The audio path (planes 1–2) is what cspot/librespot implement.
 
-### Recommended flow: Zeroconf first, stored credentials after
-1. On first boot there's no `/data/spotify-radio/credentials.json`, so the payload advertises `_spotify-connect._tcp` over mDNS and serves `GET/POST /spotify_info` on port 7864. This is already implemented in `src/spotify/spotify_session.cpp`.
-2. Open Spotify on your phone and pick the **"PS5 Radio"** device. The app POSTs an encrypted blob, and cspot logs in to the AP.
-3. `ctx->getCredentialsJson()` (reusable credentials, not your password) is written atomically with mode 0600. Later boots log in with no phone needed.
-4. If auth fails with stored creds, the file is deleted and the next attempt falls back to Zeroconf.
-
-This avoids needing a Client ID that the AP will accept. librespot's OAuth flow uses Spotify's own desktop client ID to get a `streaming`-scoped token. I would **not** expect a token from your personal developer app to work for AP login.
-
-**Zeroconf fallback:** the PS5 OS may already own UDP 5353, and if so the phone won't see the device. In that case, run `librespot` on a PC once (Zeroconf or `--enable-oauth`), take the reusable credentials it caches, convert them to cspot's `loadJson` format (username + auth type + base64 auth data), and FTP the file to `/data/spotify-radio/credentials.json`.
-
-### Optional: Web API with PKCE (Phase 5)
-This is for queueing or picking a "station" from the companion web UI. Host it on **port 9202** to avoid colliding with YTRadio's 9201. Spotify now requires HTTPS redirect URIs or loopback IP literals (`http://127.0.0.1:PORT/cb`). Loopback means *the browser's* device, so the practical flow is: authorize in a browser, let the redirect fail, then paste the `code` from the address bar into the web UI, which does the PKCE exchange. Development-mode apps are also restricted (allow-listed users, and several endpoints like recommendations are unavailable to new apps), so check the current dashboard limits before designing around any endpoint.
+The prototype used Zeroconf for pairing and persisted its session for restart. The design identified two limits: the console OS might already own the multicast discovery port, and Web API authorization did not grant access to the playback protocol. A companion UI would therefore have used the Web API separately for queueing and selection. This authentication design was abandoned with the cspot prototype.
 
 ---
 
@@ -122,7 +111,7 @@ This answers the diegetic question: the audio enters **inside the game's own wav
   - Cover source:
     - Spotify: cspot's `TrackInfo.imageUrl` (`https://i.scdn.co/image/<id>`), fetched with bell's `HTTPClient` and decoded by stb_image v2.30 on a worker thread (`CoverWorker`, latest request wins). The image is centre-cropped and area-averaged to 128×128.
     - Test sources: `cover=` in `config.txt`.
-  - TODO: cspot uses `cover_group.image[0]`, which may be the 64 px size. Picking the largest image would need a small cspot patch.
+  - The prototype selected the first cover image, which could be a low-resolution variant.
   - **Restriction:** with VI-Patch folders (more than one), a folder switch writes the folder picture back. We then re-assert the cover within 0.5 s. Spotify-as-folders would replace this anyway.
 - **Licensing:** VI-Patch has no license file. We implement the same interface independently and copy none of its code. Credit it, and ask the author before redistributing anything derived from it.
 
@@ -134,7 +123,7 @@ vi-radio publishes `folders.txt` (`k|songs|cover|name`), and VI-Patch then puts 
 | Phase | Goal | Exit criteria |
 |---|---|---|
 | **0 — host** | Build on Linux with `SR_WITH_CSPOT=ON` and run `TcpDebugSink` piped to `ffplay` | Phone sees "PS5 Radio"; skip/seek/pause are clean; credentials reused on restart |
-| **1 — console, no game** | Cross-compile and send via elfldr (`nc <ps5> 9021 < spotify-radio.elf`). First `--tone`, then Spotify | 440 Hz then music on `nc <ps5> 9203 \| ffplay -f s16le -ar 48000 -ch_layout stereo -nodisp -`; mDNS works or the fallback is used |
+| **1 — console, no game** | Test the tone and the streaming source through the debug sink | Audible 440 Hz tone followed by music; local discovery works or a fallback is available |
 | **2 — VI-Patch on console** | `--tone --sink vipatch` with vi-patch.elf loaded, then Spotify. `VipatchSink`/`VipatchControl` are written and pass host tests against a simulated hook | 440 Hz, then music, on "Custom" in a car. Pause menu holds it. R2/L2 skips. Title shows in the wheel |
 | **3 — playlists as stations** | `folders.txt` + covers from Spotify playlists, `folder k` → load playlist | Each playlist is its own wheel slot |
 | **4 — hardening** | AP reconnect (backoff is in `main.cpp`), watchdog, memory caps, autoplay on `DEPLETED`, speexdsp | 3-hour session with no dropouts or leaks |

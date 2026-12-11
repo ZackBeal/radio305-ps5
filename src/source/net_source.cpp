@@ -131,13 +131,13 @@ void NetSource::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons(port_);
-  a.sin_addr.s_addr = htonl(INADDR_ANY);
-  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || listen(ls, 1) < 0) {
-    logf("net: cannot listen on :%u", port_);
+  if (ls < 0 || inet_pton(AF_INET, bindAddress_.c_str(), &a.sin_addr) != 1 ||
+      bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || listen(ls, 1) < 0) {
+    logf("net: cannot listen on %s:%u", bindAddress_.c_str(), port_);
     if (ls >= 0) close(ls);
     return;
   }
-  logf("net: waiting for the PC bridge on :%u", port_);
+  logf("net: waiting for audio on %s:%u", bindAddress_.c_str(), port_);
   while (running) {
     pollfd pf{ls, POLLIN, 0};
     if (poll(&pf, 1, 250) <= 0) continue;

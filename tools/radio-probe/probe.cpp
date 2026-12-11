@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ZackBeal
-// radio-probe.elf: READ-ONLY check of the GTA VI signature table against the running
-// game (phase 2 of docs/history/native-radio-plan.md). Writes nothing to the game.
+// radio-probe.elf: check the GTA VI signature table against the running game.
+// The default checks are read-only; some explicit test modes write game memory.
 //
-// Input:  /data/sr/gta6-sigs.txt  (sigscan EBOOT export, on the PC)
-// Output: /data/sr/radio-probe.log
+// Input:  /data/radio305/probe/gta6-sigs.txt (sigscan EBOOT export, on the PC)
+// Output: /data/radio305/probe/radio-probe.log
 // Stages (on-screen toasts say what to do):
 //   1. checks: base, vtable slot 0, radio manager, station list, hidden station, mixer tick
 //   2. buttons: hold R2, L2, L3, D-pad right/left one at a time (all four pads read);
 //      then 15 s of scrolling stations (tuned station, radio on)
 //   3. wheel test: closed / radio wheel / closed / weapon wheel / radio wheel snapshots of
 //      the game's globals; dwords that follow only the radio wheel are kept, saved to
-//      /data/sr/wheel-cand.txt, and the next run starts from them
-// Touch /data/sr/probe-quit to stop early.
+//      /data/radio305/probe/wheel-cand.txt, and the next run starts from them
+// Touch /data/radio305/probe/probe-quit to stop early.
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -56,7 +57,8 @@ int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
 namespace {
 
 constexpr uint64_t kBase = 0x400000;  // the eboot's load address (checked below)
-constexpr const char* kDir = "/data/sr";
+#define PROBE_DIR "/data/radio305/probe"
+constexpr const char* kDir = PROBE_DIR;
 FILE* g_log = nullptr;
 
 void L(const char* fmt, ...) {
@@ -76,7 +78,7 @@ void toast(const char* msg) {
   sceKernelSendNotificationRequest(0, &r, sizeof r, 0);
   L("toast: %s", msg);
 }
-bool quit() { return access("/data/sr/probe-quit", F_OK) == 0; }
+bool quit() { return access(PROBE_DIR "/probe-quit", F_OK) == 0; }
 double now() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -89,7 +91,7 @@ void sleepS(double s) {
 
 std::map<std::string, uint64_t> g_sig;
 bool loadSigs() {
-  FILE* f = std::fopen("/data/sr/gta6-sigs.txt", "r");
+  FILE* f = std::fopen(PROBE_DIR "/gta6-sigs.txt", "r");
   if (!f) return false;
   char line[256];
   while (std::fgets(line, sizeof line, f)) {
@@ -599,7 +601,7 @@ void iconTest(sr::GameMemory& m, uint32_t stationHash) {
   const size_t N = s0.bytes;
   std::vector<uint8_t> orig(N);
   if (!m.read(s0.px, orig.data(), N)) return L("icon test: pixels unreadable: no write");
-  if (FILE* f = std::fopen("/data/sr/icon-orig.bin", "wb")) std::fwrite(orig.data(), 1, N, f), std::fclose(f);
+  if (FILE* f = std::fopen(PROBE_DIR "/icon-orig.bin", "wb")) std::fwrite(orig.data(), 1, N, f), std::fclose(f);
   // A whole-icon gradient (red = x, green = y over 64x64 blocks of 4x4 px), tiles of 16x16 blocks
   // placed row by row (order 0) or in Morton / Z order (order 1); blocks row by row inside a tile.
   auto pattern = [&](int order) {
@@ -620,7 +622,7 @@ void iconTest(sr::GameMemory& m, uint32_t stationHash) {
   std::vector<uint8_t> pat;
   {
     std::vector<uint8_t> c128(128 * 128 * 4);
-    FILE* f = std::fopen("/data/spotify-radio/spotify-cover.rgba", "rb");
+    FILE* f = std::fopen(PROBE_DIR "/spotify-cover.rgba", "rb");
     const bool have = f && std::fread(c128.data(), 1, c128.size(), f) == c128.size();
     if (f) std::fclose(f);
     if (have) {
@@ -717,13 +719,13 @@ std::vector<uint64_t> textObjects(sr::GameMemory& m, uint32_t hash) {
 void bootMap(sr::GameMemory& m);
 
 // ---- where does the wheel's "now playing" line come from? (mode "findtext", read only) ----
-// /data/sr/probe-arg.txt: one search string per line (case-insensitive substring). Walks every
+// probe-arg.txt: one search string per line (case-insensitive substring). Walks every
 // text in every live text store, prints matches (hash, object, string), then looks for those
 // hashes (as u32) in the hidden station, its asset, the radio manager, and the objects those
 // point to one level down.
 void findText(sr::GameMemory& m) {
   std::vector<std::string> needles;
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     char line[256];
     while (std::fgets(line, sizeof line, f)) {
       line[std::strcspn(line, "\r\n")] = 0;
@@ -733,7 +735,7 @@ void findText(sr::GameMemory& m) {
     }
     std::fclose(f);
   }
-  if (needles.empty()) return L("findtext: no search strings in /data/sr/probe-arg.txt");
+  if (needles.empty()) return L("findtext: no search strings in " PROBE_DIR "/probe-arg.txt");
   uint64_t sc = 0, sb = 0, sp = 0, ss = 0;
   if (!need("text_store.count", sc) || !need("text_store.bitmap", sb) || !need("text_store.pool", sp) ||
       !need("text_store.stride", ss))
@@ -830,7 +832,7 @@ void findText(sr::GameMemory& m) {
 // for the matching hashes as u32 and prints every hit (module-relative).
 void findHash(sr::GameMemory& m) {
   std::vector<std::string> args;
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     char line[256];
     while (std::fgets(line, sizeof line, f)) {
       line[std::strcspn(line, "\r\n")] = 0;
@@ -897,12 +899,12 @@ void findHash(sr::GameMemory& m) {
 // ---- the now-playing hashes on the heap (mode "heapscan", read only) ----
 // probe-arg.txt: hash values (hex), one per line. Reads the game's memory map (KERN_PROC_VMMAP),
 // scans readable+writable regions up to 1 GB each for those u32 values, logs every hit with
-// the region. Saves the hit addresses to /data/sr/heap-hits.txt; mode "heapcheck" rereads them.
+// the region. Saves the hit addresses to heap-hits.txt; mode "heapcheck" rereads them.
 void heapScan(sr::GameMemory& m, bool recheck) {
   const int pid = m.pid();
   if (recheck) {
-    FILE* f = std::fopen("/data/sr/heap-hits.txt", "r");
-    if (!f) return L("heapcheck: no /data/sr/heap-hits.txt");
+    FILE* f = std::fopen(PROBE_DIR "/heap-hits.txt", "r");
+    if (!f) return L("heapcheck: no " PROBE_DIR "/heap-hits.txt");
     unsigned long long a = 0;
     unsigned h = 0;
     bool first = true;
@@ -916,7 +918,7 @@ void heapScan(sr::GameMemory& m, bool recheck) {
     return;
   }
   std::vector<uint32_t> hs;
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     unsigned h = 0;
     while (std::fscanf(f, "%x", &h) == 1) hs.push_back(h);
     std::fclose(f);
@@ -944,7 +946,7 @@ void heapScan(sr::GameMemory& m, bool recheck) {
     total += en - s;
   }
   L("heapscan: %zu RW regions, %.1f MB to scan for %zu hash(es)", regs.size(), double(total) / 1048576.0, hs.size());
-  FILE* out = std::fopen("/data/sr/heap-hits.txt", "w");
+  FILE* out = std::fopen(PROBE_DIR "/heap-hits.txt", "w");
   std::vector<uint32_t> w(0x10000 / 4);
   int hits = 0;
   uint64_t done = 0;
@@ -976,7 +978,7 @@ void heapScan(sr::GameMemory& m, bool recheck) {
 // ---- peek (mode "peek", read only): probe-arg.txt lines "ADDR [BYTES]" (hex), hexdumped; with
 // "find HASH" lines, the dumped ranges are also searched for that u32 ----
 void peek(sr::GameMemory& m) {
-  FILE* f = std::fopen("/data/sr/probe-arg.txt", "r");
+  FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r");
   if (!f) return L("peek: no probe-arg.txt");
   std::vector<std::pair<uint64_t, size_t>> rs;
   std::vector<uint32_t> finds;
@@ -1036,7 +1038,7 @@ void trackInfo(sr::GameMemory& m) {
   };
 
   unsigned long long uiPair = 0;
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     if (std::fscanf(f, "%llx", &uiPair) != 1) uiPair = 0;
     std::fclose(f);
   }
@@ -1148,7 +1150,7 @@ void trackInfo(sr::GameMemory& m) {
 // in probe-arg.txt (hex, e.g. the now-playing title/artist).
 void streams(sr::GameMemory& m) {
   std::vector<uint32_t> hs;
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     unsigned h = 0;
     while (std::fscanf(f, "%x", &h) == 1) hs.push_back(h);
     std::fclose(f);
@@ -1200,7 +1202,7 @@ void streams(sr::GameMemory& m) {
 // counters for 60 s, remove), "keep" (install and leave it), "remove".
 void noTrack(sr::GameMemory& m) {
   char arg[16] = "check";
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     if (std::fscanf(f, "%15s", arg) != 1) std::strcpy(arg, "check");
     std::fclose(f);
   }
@@ -1256,7 +1258,7 @@ void noTrack(sr::GameMemory& m) {
 // it, with protection and path, and the one that contains it.
 void vmWhere(sr::GameMemory& m) {
   unsigned long long t = 0;
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     if (std::fscanf(f, "%llx", &t) != 1) t = 0;
     std::fclose(f);
   }
@@ -1286,7 +1288,7 @@ void vmWhere(sr::GameMemory& m) {
 // in the UI heap region 0xF000000000..0xF000D00000 (this session's), prints where.
 void findPtr(sr::GameMemory& m) {
   unsigned long long lo = 0, hi = 0;
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     if (std::fscanf(f, "%llx %llx", &lo, &hi) != 2) lo = hi = 0;
     std::fclose(f);
   }
@@ -1321,13 +1323,13 @@ void findPtr(sr::GameMemory& m) {
 void nowPlaying(sr::GameMemory& m) {
   unsigned long long a = 0;
   unsigned h0 = 0;
-  if (FILE* f = std::fopen("/data/sr/heap-hits.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/heap-hits.txt", "r")) {
     if (std::fscanf(f, "%llx %x", &a, &h0) != 2) a = 0;
     std::fclose(f);
   }
   if (!a) return L("nowplaying: no record address (run heapscan first)");
   uint32_t ours[2] = {0, 0};
-  if (FILE* f = std::fopen("/data/sr/probe-arg.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
     unsigned t = 0, r = 0;
     if (std::fscanf(f, "%x %x", &t, &r) == 2) ours[0] = t, ours[1] = r;
     std::fclose(f);
@@ -1700,7 +1702,7 @@ bool countdown(int delay, const char* what) {
 }
 int probeDelay() {
   int delay = 0;
-  if (FILE* f = std::fopen("/data/sr/probe-delay.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-delay.txt", "r")) {
     if (std::fscanf(f, "%d", &delay) != 1) delay = 0;
     std::fclose(f);
   }
@@ -1852,12 +1854,15 @@ void bootMap(sr::GameMemory& m) {
 }  // namespace
 
 int main() {
-  mkdir(kDir, 0777);
-  unlink("/data/sr/probe-quit");
-  g_log = std::fopen("/data/sr/radio-probe.log", "w");
-  L("radio-probe (read-only) pid %d", int(getpid()));
+  if (mkdir(kDir, 0777) != 0 && errno != EEXIST) {
+    L("cannot create %s: %s", kDir, std::strerror(errno));
+    return 1;
+  }
+  unlink(PROBE_DIR "/probe-quit");
+  g_log = std::fopen(PROBE_DIR "/radio-probe.log", "w");
+  L("radio-probe pid %d", int(getpid()));
   if (!loadSigs()) {
-    L("no /data/sr/gta6-sigs.txt (sigscan EBOOT export)");
+    L("no " PROBE_DIR "/gta6-sigs.txt (sigscan EBOOT export)");
     return 1;
   }
   L("%zu signature values loaded", g_sig.size());
@@ -1868,7 +1873,7 @@ int main() {
     return 1;
   }
   char mode[32] = "";
-  if (FILE* f = std::fopen("/data/sr/probe-mode.txt", "r")) {
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-mode.txt", "r")) {
     if (!std::fgets(mode, sizeof mode, f)) mode[0] = 0;
     std::fclose(f);
     mode[std::strcspn(mode, "\r\n")] = 0;
@@ -1974,7 +1979,7 @@ int main() {
     // swapped with one 8-byte write while the game runs. Stub at G: lock inc qword [G+0x20];
     // jmp [G+0x28] (old slot 0). 10 s, then everything is put back.
     int delay = 0;
-    if (FILE* f = std::fopen("/data/sr/probe-delay.txt", "r")) {
+    if (FILE* f = std::fopen(PROBE_DIR "/probe-delay.txt", "r")) {
       if (std::fscanf(f, "%d", &delay) != 1) delay = 0;
       std::fclose(f);
     }
@@ -2116,7 +2121,7 @@ int main() {
   }
   if (!std::strcmp(mode, "icontest")) {  // the first write test: AfroBank FM's icon pixels
     int delay = 0;
-    if (FILE* f = std::fopen("/data/sr/probe-delay.txt", "r")) {
+    if (FILE* f = std::fopen(PROBE_DIR "/probe-delay.txt", "r")) {
       if (std::fscanf(f, "%d", &delay) != 1) delay = 0;
       std::fclose(f);
     }
@@ -2144,7 +2149,7 @@ int main() {
   L("checks: %d passed, %d failed", g_pass, g_fail);
   // Time to get to the controller: the guided part starts after a countdown.
   int delay = 180;
-  if (FILE* f = std::fopen("/data/sr/probe-delay.txt", "r")) {
+    if (FILE* f = std::fopen(PROBE_DIR "/probe-delay.txt", "r")) {
     if (std::fscanf(f, "%d", &delay) != 1) delay = 180;
     std::fclose(f);
   }

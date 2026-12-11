@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ZackBeal
-// sr-launch.elf: start the Radio 305 stack in order and keep it running.
+// radio305.elf: start the Radio 305 stack in order and keep it running.
 //
 // The two payloads are embedded (blobs.S: dist/radio305-core.elf and
 // dist/soloist-ps5/slx.elf), so this one file is all a user sends. A file at
@@ -15,12 +15,14 @@
 // Log: /data/radio305/launcher/launch.log
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -30,6 +32,8 @@
 #include <unistd.h>
 
 #define DIR "/data/radio305/launcher"
+#define OLD_DIR "/data/spotify-radio"
+#define WATCHDOG_PID DIR "/pid"
 #ifndef SR_VERSION
 #define SR_VERSION "unknown"
 #endif
@@ -89,6 +93,33 @@ static pid_t read_pid(const char* path) {
 static int alive(pid_t pid) {
   char comm[64];
   return pid > 0 && kill(pid, 0) == 0 && proc_comm(pid, comm, sizeof comm) && strcmp(comm, "eboot.bin");
+}
+
+static pid_t running_watchdog(void) {
+  const pid_t pid = read_pid(WATCHDOG_PID);
+  char comm[64], self[64];
+  return pid != getpid() && alive(pid) && proc_comm(pid, comm, sizeof comm) &&
+         proc_comm(getpid(), self, sizeof self) && strcmp(comm, self) == 0 ? pid : -1;
+}
+
+/* Keep the lock file in place so simultaneous sends always lock the same inode.
+ * If the file system has no flock, carry on unlocked (the pid file still guards the watchdog). */
+static int lock_startup(int fd) {
+  static int warned;
+  int rc;
+  do { rc = flock(fd, LOCK_EX); } while (rc < 0 && errno == EINTR);
+  if (rc < 0 && !warned) {
+    warned = 1;
+    L("cannot lock launcher (%s): continuing without the start lock", strerror(errno));
+  }
+  return 0;
+}
+
+static int write_watchdog_pid(void) {
+  FILE* f = fopen(WATCHDOG_PID, "w");
+  if (!f) return -1;
+  const int ok = fprintf(f, "%d\n", (int)getpid()) > 0;
+  return fclose(f) == 0 && ok ? 0 : -1;
 }
 
 static int send_buf(const char* label, const unsigned char* data, size_t n) {
@@ -210,41 +241,95 @@ static int start_comp(comp* c) {
   return -1;
 }
 
-int main(void) {
-  /* One-time migration, before anything else touches the data dir: move the old
-   * /data/spotify-radio tree to /data/radio305 when no payload from it is live.
-   * The outcome is logged once the log is open below. */
-  int mig_done = 0, mig_errno = 0, mig_live_pid = 0, mig_cfg = 0;
+/* Do not create the destination on failure: a later send must be able to retry. */
+static int migrate_data(void) {
   struct stat st;
-  if (stat("/data/radio305", &st) != 0 && stat("/data/spotify-radio", &st) == 0) {
-    const pid_t p = read_pid("/data/spotify-radio/pid");
-    if (alive(p)) {
-      mig_live_pid = (int)p;
-    } else if (rename("/data/spotify-radio", "/data/radio305") == 0) {
-      mig_done = 1;
-      mig_cfg = rewrite_radio_dir();
-    } else {
-      mig_errno = errno;
-    }
+  if (lstat("/data/radio305", &st) == 0) return 0;
+  if (errno != ENOENT) {
+    L("cannot check /data/radio305: %s", strerror(errno));
+    notify("Radio 305: could not check the data directory");
+    return -1;
   }
+  if (lstat(OLD_DIR, &st) != 0) {
+    if (errno == ENOENT) return 0;
+    L("cannot check %s: %s", OLD_DIR, strerror(errno));
+    notify("Radio 305: could not check the old data directory");
+    return -1;
+  }
+  const pid_t old = read_pid(OLD_DIR "/pid");
+  if (alive(old)) {
+    /* Append only if the legacy log exists; leave both directory trees alone. */
+    const int fd = open(OLD_DIR "/spotify-radio.log", O_WRONLY | O_APPEND);
+    if (fd >= 0) {
+      g_log = fdopen(fd, "a");
+      if (!g_log) close(fd);
+    }
+    L("older radio still running (pid %d): stop it before migrating %s", (int)old, OLD_DIR);
+    if (g_log) fclose(g_log);
+    g_log = NULL;
+    notify("Radio 305: stop the older radio and load Radio 305 again");
+    return -1;
+  }
+  if (rename(OLD_DIR, "/data/radio305") != 0) {
+    L("migration from %s failed: %s", OLD_DIR, strerror(errno));
+    notify("Radio 305: could not migrate the old data directory; try again");
+    return -1;
+  }
+  return 1;
+}
+
+int main(void) {
+  const int migrated = migrate_data();
+  if (migrated < 0) return 1;
+  const int migrated_config = migrated && rewrite_radio_dir();
   mkdir("/data/radio305", 0777);
   mkdir(DIR, 0777); /* /data/radio305/launcher */
-  struct stat ls;
-  if (stat(DIR "/launch.log", &ls) == 0 && ls.st_size > 256 * 1024) rename(DIR "/launch.log", DIR "/launch.log.1");
-  g_log = fopen(DIR "/launch.log", "a"); /* keep history: restarts are what we want to see (one old copy) */
-  unlink(DIR "/quit");
-  L("sr-launch %s", SR_VERSION);
-  L("sr-launch start (pid %d)", getpid());
-  if (mig_done) L("migrated /data/spotify-radio to /data/radio305");
-  if (mig_errno) L("migration of /data/spotify-radio to /data/radio305 failed (%d): %s; continuing with a fresh /data/radio305", mig_errno, strerror(mig_errno));
-  if (mig_live_pid) {
-    /* An older version still runs: starting ours too would put two radios on one station. */
-    L("an older version still runs (pid %d, /data/spotify-radio): stop it first (create /data/spotify-radio/quit), then send this again", mig_live_pid);
-    notify("Radio 305: stop the older version first (create /data/spotify-radio/quit), then send this again");
-    if (g_log) fclose(g_log);
+  const int lock = open(DIR "/start.lock", O_CREAT | O_RDWR, 0600);
+  if (lock < 0) {
+    L("cannot open launcher lock: %s", strerror(errno));
     return 1;
   }
-  if (mig_cfg) L("rewrote radio_dir=/data/radio305/music in /data/radio305/config.txt");
+  if (lock_startup(lock) != 0) {
+    close(lock);
+    return 1;
+  }
+  /* A lifetime lock also protects against a stale PID being reused by another payload. */
+  const int owner = open(DIR "/watch.lock", O_CREAT | O_RDWR, 0600);
+  if (owner < 0) {
+    L("cannot open watchdog lock: %s", strerror(errno));
+    close(lock);
+    return 1;
+  }
+  int watch = flock(owner, LOCK_EX | LOCK_NB) == 0;
+  if (!watch && errno != EWOULDBLOCK) {
+    /* No flock here: fall back to the pid file alone. */
+    L("cannot claim watchdog lock (%s): checking the pid file instead", strerror(errno));
+    watch = running_watchdog() <= 0;
+  }
+  struct stat ls;
+  if (watch && stat(DIR "/launch.log", &ls) == 0 && ls.st_size > 256 * 1024)
+    rename(DIR "/launch.log", DIR "/launch.log.1");
+  g_log = fopen(DIR "/launch.log", "a"); /* keep history: restarts are what we want to see (one old copy) */
+  L("sr-launch %s", SR_VERSION);
+  if (watch) {
+    if (write_watchdog_pid() != 0) {
+      L("cannot write launcher pid file: %s", strerror(errno));
+      unlink(WATCHDOG_PID);
+      if (g_log) fclose(g_log);
+      close(owner);
+      close(lock);
+      return 1;
+    }
+    unlink(DIR "/quit");
+    L("sr-launch start (pid %d)", (int)getpid());
+  } else {
+    const pid_t watcher = running_watchdog();
+    if (watcher > 0) L("watchdog already running (pid %d)", (int)watcher);
+    else L("watchdog already running (PID unavailable)");
+    close(owner);
+  }
+  if (migrated) L("migrated %s to /data/radio305", OLD_DIR);
+  if (migrated_config) L("rewrote radio_dir=/data/radio305/music in /data/radio305/config.txt");
 
   mkdir("/data/radio305/music", 0777);
   mkdir("/data/soloist", 0777);
@@ -276,15 +361,15 @@ int main(void) {
     if (alive(read_pid(comps[1].pidfile))) {
       L("api-key.txt found, but slx is already running: stop it (/data/soloist/quit), then send this again");
     } else {
-      L("api-key.txt found: Soloist stores the key once");
+      L("api-key.txt found: starting Soloist key setup");
       start_comp(&comps[1]); /* may exit before its PID file is seen: fine */
       for (int i = 0; i < 600 && alive(read_pid(comps[1].pidfile)); ++i) usleep(100000);
       if (access("/data/soloist/api-key.txt", F_OK) == 0) {
         L("api-key.txt is still there: slx didn't take it (see /data/soloist/slx.log); kept for the next try");
         notify("Radio 305: the Soloist API key wasn't taken (see /data/soloist/slx.log)");
       } else {
-        L("key handed to Soloist (its answer is in /data/soloist/slx.log)");
-        notify("Radio 305: Soloist API key saved (api-key.txt removed)");
+        L("api-key.txt consumed; see /data/soloist/slx.log for the setup result");
+        notify("Radio 305: Soloist API key handed over; check slx.log if Spotify doesn't start");
       }
       comps[1].running = 0;
       comps[1].failures = 0;
@@ -306,10 +391,17 @@ int main(void) {
     if (i == 0) sleep(1); /* the radio first: Soloist's audio connects to it */
   }
 
+  if (!watch) {
+    if (g_log) fclose(g_log);
+    close(lock);
+    return 0;
+  }
+  flock(lock, LOCK_UN);
   /* 3. watch */
   static const int backoff[] = {5, 15, 30, 60, 120, 300};
   for (;;) {
     sleep(5);
+    if (lock_startup(lock) != 0) break;
     if (access(DIR "/quit", F_OK) == 0) {
       unlink(DIR "/quit");
       L("quit file seen: watchdog stops (payloads keep running)");
@@ -318,15 +410,22 @@ int main(void) {
     const time_t now = time(0);
     for (int i = 0; i < 2; ++i) {
       comp* c = &comps[i];
-      if (!c->want) continue;
       struct stat st;
       const int has_pid = stat(c->pidfile, &st) == 0;
       const pid_t p = read_pid(c->pidfile);
       if (has_pid && alive(p)) {
+        if (!c->want) {
+          /* A later send may start Soloist for the first time or restart a stopped input. */
+          c->want = 1;
+          c->failures = 0;
+          c->next_try = 0;
+          c->started = now;
+        }
         c->running = 1;
         if (c->failures && now - c->started > 600) c->failures = 0; /* stable for 10 min */
         continue;
       }
+      if (!c->want) continue;
       if (!has_pid && c->running) { /* it removed its own PID file: stopped on purpose */
         L("%s stopped on purpose (quit file): not restarting", c->name);
         c->want = 0;
@@ -340,7 +439,11 @@ int main(void) {
       c->failures++;
       c->next_try = start_comp(c) ? now + backoff[k] : 0;
     }
+    flock(lock, LOCK_UN);
   }
+  if (read_pid(WATCHDOG_PID) == getpid()) unlink(WATCHDOG_PID);
   if (g_log) fclose(g_log);
+  close(owner);
+  close(lock);
   return 0;
 }

@@ -10,7 +10,7 @@ elfldr passes no command-line arguments to payloads, which is why settings come 
 
 ## `radio305-core.elf`: `config.txt`
 
-Location: `/data/radio305/config.txt`. Read once at start; to apply changes, stop the payload (create `/data/radio305/quit`), then send `radio305.elf` again; it starts whichever parts aren't running.
+Location: `/data/radio305/config.txt`. Read once at start. To apply changes, stop the watchdog (`/data/radio305/launcher/quit`), stop the radio (`/data/radio305/quit`), then send `radio305.elf` again.
 
 Format: one `key=value` per line. Blank lines and lines starting with `#` are ignored; whitespace around key and value is trimmed. An unknown key is logged (`config: unknown key '…' (ignored)`) and skipped. Numeric values out of range are replaced and logged. Booleans: see each key (most treat anything but `0` as on).
 
@@ -22,6 +22,7 @@ The authoritative list is [`src/config.hpp`](../src/config.hpp) / [`src/config.c
 |---|---|---|
 | `source` | `net` | `net`: Spotify's audio from Soloist over TCP (the normal setup). `tone`: a 440 Hz test tone. `wav`: a looping WAV file (tests without Spotify). Anything else: the payload logs an error and exits. |
 | `net_port` | `9204` | TCP port the `net` source listens on on the console. Range 1..65535. The `SR_PULSE_OUT` line in `slx.conf` must point at the same port. |
+| `net_bind` | `127.0.0.1` | IPv4 bind address for the audio input and the TCP debug sink. For a PC bridge or remote debug client, use the console's LAN address or `0.0.0.0` for all interfaces. An invalid address falls back to loopback. |
 | `soloist_ws` | `127.0.0.1:9090` | Soloist's local WebSocket API (song, cover, skip, pause). Must match `--ws` in `slx.conf`. Empty = none. |
 | `music` | `1` | `1`: your music folders are more inputs after Spotify. `0`: Spotify only. |
 | `radio_dir` | `/data/radio305/music` | Folder with your music: the songs right in it are one input, every subfolder is another. `/data/vi-patch/radio` is still scanned if present. USB drives are scanned too, at `/mnt/usb0` to `/mnt/usb7` + `/radio`. |
@@ -35,14 +36,15 @@ The authoritative list is [`src/config.hpp`](../src/config.hpp) / [`src/config.c
 |---|---|---|
 | `sink` | `native` | `native`: our own mixer and station inside the game. `tcp`: raw s16le 48 kHz stereo served on port 9203 instead (debugging without the game). Anything else: error and exit. |
 | `radio_station` | `thrillbilly` | The hidden station the payload takes over: `thrillbilly` (Thrillbilly Mud Club Radio), `vault` (The Vault Radio, **unproven**), or a station-name hash in hex. An invalid value is logged and falls back to `thrillbilly`. |
-| `sigs` | `/data/radio305/gta6-sigs.txt` | Optional: the game's addresses for another game version, exported on a PC with `sigscan` ([BUILDING](BUILDING.md#game-signatures)). The table for 01.002.001 is built in. A table with live checks is used only if at least three quarters match; an older export without checks is a last resort. |
+| `sigs` | `/data/radio305/gta6-sigs.txt` | Optional: the game's addresses for another game version, exported on a PC with `sigscan` ([BUILDING](BUILDING.md#game-signatures)). The table for 01.002.001 is built in. A checked table is used only if at least three quarters of its live checks match. |
+| `sigs_unchecked` | `0` | `1`: allow an old export without live checks, only when no checked table matches. A table that fails its live checks remains refused. |
 
 ### Sound
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
 | `volume` | `100` | 0..100 | The station's own level. |
-| `boost_db` | `6` | -24..18 | Make-up gain for Spotify in dB, with a peak limiter (`0` = off). Spotify is mastered quieter than GTA's stations. |
+| `boost_db` | `6` | -24..18 | Make-up gain for Spotify in dB, with a peak limiter (`0` disables make-up gain). Spotify is mastered quieter than GTA's stations. |
 | `music_boost_db` | `0` | -24..18 | The same for your music files. |
 
 ### The wheel
@@ -82,7 +84,7 @@ Environment variables used by the loader and its built-in fake libpulse:
 |---|---|
 | `SLX_DNS` | DNS server for Soloist's own lookups (the console has no `/etc/resolv.conf` for payloads). Unset or `auto`: the console's own DNS server from its network settings; or an address, e.g. your router. |
 | `SR_PULSE_OUT` | Where Soloist's audio goes. `tcp:127.0.0.1:9204` for the radio payload's `net_port`. |
-| `SR_PULSE_VOLUME` | `fixed`: ignore the Spotify app's volume slider (the station always gets full-scale audio). `cubic` (default): follow it. |
+| `SR_PULSE_VOLUME` | `fixed` (set in the bundled config): ignore the Spotify app's volume slider. `cubic` (the loader's default when unset): follow it. |
 | `SR_PULSE_LOG` | `1`: log every libpulse call (debugging). |
 
 ## Optional files
@@ -105,13 +107,13 @@ If the console's internet access is blocked except for what it needs (recommende
 |---|---|---|---|
 | DNS lookups (radio and Soloist) | When a host below is needed | The console's DNS server (`dns=auto`, `SLX_DNS=auto`), or the address you set | UDP 53 |
 | Spotify (Soloist) | Login, playback and Connect | `spotify.com`, `spotifycdn.com`, `spotifycdn.net`, `scdn.co`, `audio-ak-spotify-com.akamaized.net`, `audio4-ak-spotify-com.akamaized.net`, `heads4-ak-spotify-com.akamaized.net` | any (not narrowed down yet; mostly 443) |
-| Spotify cover images (radio) | Spotify artwork on the wheel icon | The image URL Soloist reports, normally Spotify's image CDN under `scdn.co` | 443 |
+| Spotify cover images (radio) | Spotify artwork on the wheel icon | The image URL Soloist reports, normally Spotify's image CDN under `scdn.co` | 443 (80 for the fallback without a readable CA bundle) |
 | Deezer cover lookup (radio) | `online_covers=1`, `cover_source=deezer` (default source), and no embedded or folder cover | `api.deezer.com` (artist/title search), `cdn-images.dzcdn.net` (image) | 443 |
 | MusicBrainz cover lookup (radio) | Same as above, with `cover_source=musicbrainz` | `musicbrainz.org`, `coverartarchive.org`, `archive.org` | 443 (the Cover Art Archive also redirects through 80) |
 
 HTTPS artwork downloads are checked against `ca_bundle`. With `online_covers=1`, the artist and title of each local song without an embedded or folder cover are sent to the chosen service's search once; results and misses are cached in `/data/radio305/cover-cache`. Deezer only supplies artwork, with no account or music playback. It ranks by popularity (for a classic that can be a greatest-hits album); MusicBrainz plus the Cover Art Archive are ranked towards the original release. With `online_covers=0` (default), local songs make no requests.
 
-Connect discovery, FTP and elfldr (port 9021) use the local network. Audio (9204) and Soloist's API (9090) use `127.0.0.1` only. Internet connections are outbound only; there are no telemetry or update checks.
+Connect discovery, FTP and elfldr (port 9021) use the local network. The audio input (9204), optional TCP debug sink (9203) and bundled Soloist WebSocket API (9090) default to loopback. Only change `net_bind` when you need a remote audio connection. If you bind to a specific LAN address and use on-console Soloist, set `SR_PULSE_OUT` to that same address. Radio 305 itself makes no telemetry or update checks.
 
 Domain-based firewall rules (UniFi and similar) only see names the gateway itself resolves: if the console uses its own DNS server, let that server forward to the gateway.
 

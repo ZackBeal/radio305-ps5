@@ -12,11 +12,15 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    env:
+      SDK_URL: https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip
+      SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
           submodules: true
+          fetch-depth: 0 # include the tag for the pinned slx commit
 
       - name: Fetch pinned mbedTLS 3.6.8 (HTTPS for album art; SHA-256 checked)
         run: scripts/fetch-mbedtls.sh
@@ -38,15 +42,13 @@ jobs:
       - name: Verify and unpack PS5 Payload SDK v0.50
         working-directory: ${{ runner.temp }}
         run: |
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip \
-            --output ps5-payload-sdk.zip
-          echo '2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2  ps5-payload-sdk.zip' | sha256sum --check
+          curl --fail --silent --show-error --location --retry 3 "$SDK_URL" --output ps5-payload-sdk.zip
+          printf '%s  ps5-payload-sdk.zip\n' "$SDK_SHA256" | sha256sum --check
           unzip -q ps5-payload-sdk.zip
           test -x ps5-payload-sdk/bin/prospero-clang
           echo "PS5_PAYLOAD_SDK=$PWD/ps5-payload-sdk" >> "$GITHUB_ENV"
 
-      - name: Build and checksum PS5 payloads
+      - name: Build PS5 payloads
         env:
           LLVM_CONFIG: /usr/bin/llvm-config-18
         run: |
@@ -55,8 +57,44 @@ jobs:
           tools/sr-launch/build-ps5.sh
           mkdir -p release
           cp dist/radio305.elf dist/radio305-core.elf dist/soloist-ps5/slx.elf release/
+
+      - name: Package license notices and exact source references
+        run: |
+          slx_commit=$(git -C port/slx rev-parse HEAD)
+          slx_tag=$(git -C port/slx describe --tags --exact-match HEAD)
+          mbedtls_version=$(sed -n 's/^VER=//p' scripts/fetch-mbedtls.sh)
+          mbedtls_sha=$(sed -n 's/^SHA=//p' scripts/fetch-mbedtls.sh)
+          ca_date=$(sed -n 's/^DATE=//p' scripts/fetch-ca-bundle.sh)
+          ca_sha=$(sed -n 's/^SHA256=//p' scripts/fetch-ca-bundle.sh)
+          test -n "$mbedtls_version" && test -n "$mbedtls_sha" && test -n "$ca_date" && test -n "$ca_sha" || exit 1
+          {
+            cat <<EOF
+          SOURCE
+          Radio 305 commit: $(git rev-parse HEAD) ($GITHUB_REF)
+          https://github.com/$GITHUB_REPOSITORY/tree/$(git rev-parse HEAD)
+          clone with --recursive for the pinned submodule; build instructions are in docs/BUILDING.md.
+
+          slx-ps5: $slx_tag ($slx_commit)
+          https://github.com/ZackBeal/slx-ps5/tree/$slx_commit
+
+          PS5 payload SDK v0.50 source: https://github.com/ps5-payload-dev/sdk/tree/v0.50
+          SDK binary zip: $SDK_URL
+          SHA-256: $SDK_SHA256
+
+          Mbed TLS $mbedtls_version: https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$mbedtls_version/mbedtls-$mbedtls_version.tar.bz2
+          SHA-256: $mbedtls_sha
+
+          Mozilla CA data from curl: https://curl.se/ca/cacert-$ca_date.pem
+          SHA-256: $ca_sha
+          EOF
+            for notice in LICENSE THIRD_PARTY.md src/third_party/PROVENANCE.md \
+                          port/slx/LICENSE port/slx/THIRD_PARTY.md third_party/mbedtls/LICENSE; do
+              printf '\n--- %s ---\n\n' "$notice"
+              cat "$notice" || exit 1
+            done
+          } > release/NOTICES.txt
           cd release
-          sha256sum *.elf > SHA256SUMS
+          sha256sum *.elf NOTICES.txt > SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -82,4 +120,4 @@ jobs:
         run: |
           sha256sum --check SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            radio305.elf radio305-core.elf slx.elf SHA256SUMS
+            radio305.elf radio305-core.elf slx.elf NOTICES.txt SHA256SUMS

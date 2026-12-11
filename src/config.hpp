@@ -9,6 +9,7 @@
 //   source=net                Spotify over TCP (Soloist via slx's fake libpulse, or a PC bridge);
 //                             tone = a 440 Hz test tone, wav = a looping WAV (tests without Spotify)
 //   net_port=9204             where source=net listens (slx.conf's audio output points here)
+//   net_bind=127.0.0.1        IPv4 bind address for source=net and sink=tcp; 0.0.0.0 opts into LAN
 //   soloist_ws=127.0.0.1:9090 Soloist's WebSocket API: song, album art, skip/previous/pause
 //   music=1                   your music folders (radio_dir, /mnt/usb0..7/radio) as more inputs after Spotify
 //   radio_dir=/data/radio305/music   its subfolders = inputs; the songs right in it = local_name
@@ -24,6 +25,7 @@
 //   radio_station=thrillbilly the hidden station we take over: thrillbilly (Thrillbilly Mud Club
 //                             Radio), vault (The Vault Radio, unproven) or a station name hash in hex
 //   sigs=/data/radio305/gta6-sigs.txt  the game's addresses (host: sigscan EBOOT export)
+//   sigs_unchecked=0         1 = allow an older export without live checks as a fallback
 //
 // Sound
 //   volume=100                0..100, the station's own level
@@ -62,9 +64,11 @@ struct Config {
   int volume = 100;
   float boostDb = 6.0f;  // make-up gain before the game, with a peak limiter
   int netPort = 9204;  // source=net listen port
+  std::string netBind = "127.0.0.1";
   std::string soloistWs = "127.0.0.1:9090";  // Soloist's --ws API (empty = none, e.g. a PC bridge)
   bool music = true;
   std::string sigs = "/data/radio305/gta6-sigs.txt";  // sigscan export of the game's addresses
+  bool sigsUnchecked = false;
   bool wheelHint = true;
   bool wheelIcon = true;                // wheel_icon=0: the station keeps its own icon
   bool onlineCovers = false;            // online_covers=1: look up covers for local songs without one

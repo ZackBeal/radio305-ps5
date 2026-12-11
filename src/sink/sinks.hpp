@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../audio/pcm_pipeline.hpp"
@@ -39,11 +40,12 @@ class MetadataSink {
 };
 
 // Streams raw s16le stereo over TCP at real-time pace — emulates a game that
-// pulls audio. Use it to validate the whole Spotify path before touching the game:
+// pulls audio. For a remote listener, set net_bind to a LAN address:
 //   nc <ps5-ip> 9203 | ffplay -f s16le -ar 48000 -ch_layout stereo -nodisp -
 class TcpDebugSink final : public PcmSink {
  public:
-  explicit TcpDebugSink(uint16_t port = 9203) : port_(port) {}
+  explicit TcpDebugSink(uint16_t port = 9203, std::string bindAddress = "127.0.0.1")
+      : port_(port), bindAddress_(std::move(bindAddress)) {}
   ~TcpDebugSink() override { stop(); }
   const char* name() const override { return "tcp-debug"; }
   AudioFormat format() const override { return {48000, 2}; }
@@ -53,6 +55,7 @@ class TcpDebugSink final : public PcmSink {
  private:
   void run(PcmPipeline* pipe);
   uint16_t port_;
+  std::string bindAddress_;
   int listenFd_ = -1;
   std::atomic<bool> running_{false};
   std::thread thread_;
