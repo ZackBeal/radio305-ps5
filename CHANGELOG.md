@@ -1,8 +1,12 @@
 # Changelog
 
-All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged releases yet, so everything is under "Unreleased", grouped by development stage (dates are the commit dates).
+All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Dates are the commit dates. 0.1.0 collects everything up to the first release, grouped by development stage.
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-11
+
+First release (private). Tested on one console (firmware 4.03) with GTA VI PPSA38500 01.002.001.
 
 ### Added
 - **Single-payload install**: `ps5-spotify-radio.elf` embeds the radio payload, `slx.elf`, the example configs and (when fetched) the Mozilla CA bundle; on first run it creates the data folders and default configs, uses a developer override from `/data/sr/payloads/` when present, and runs the radio without slx (with a notification) until the user copies their own Soloist binary to `/data/soloist/soloist`.
