@@ -4,6 +4,8 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-12
+
 ### Fixed
 - The launcher no longer restarts a crashing part every 5 seconds forever: every restart now waits longer (5 s up to 5 min), and after 8 start attempts without 10 stable minutes it stops and shows one notification (#2, seen with #1).
 
