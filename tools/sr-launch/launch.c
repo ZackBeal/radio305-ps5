@@ -34,6 +34,7 @@
 #define DIR "/data/radio305/launcher"
 #define OLD_DIR "/data/spotify-radio"
 #define WATCHDOG_PID DIR "/pid"
+#define MAX_RESTARTS 8
 #ifndef SR_VERSION
 #define SR_VERSION "unknown"
 #endif
@@ -434,10 +435,21 @@ int main(void) {
       }
       if (now < c->next_try) continue;
       c->running = 0;
+      if (c->failures >= MAX_RESTARTS) {
+        c->want = 0;
+        c->running = 0;
+        L("%s keeps crashing (%d start attempts without 10 stable minutes): not restarting it again; see its log", c->name, c->failures);
+        notify(c == &comps[1]
+               ? "Radio 305: Soloist keeps crashing, so it was stopped (see /data/soloist/slx.log)"
+               : "Radio 305: the radio keeps crashing, so it was stopped (see /data/radio305/radio305.log)");
+        continue;
+      }
       L("%s is down%s: restarting (attempt %d)", c->name, has_pid ? " (crashed)" : "", c->failures + 1);
       const int k = c->failures < 5 ? c->failures : 5;
       c->failures++;
-      c->next_try = start_comp(c) ? now + backoff[k] : 0;
+      /* Backoff applies to crashes too, even when the restart itself succeeds. */
+      start_comp(c);
+      c->next_try = now + backoff[k];
     }
     flock(lock, LOCK_UN);
   }
