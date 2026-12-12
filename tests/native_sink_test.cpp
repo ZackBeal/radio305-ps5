@@ -171,6 +171,17 @@ int main() {
   CHECK(NativeSink::blockFor(BSS_END) == 0xE880000);
   CHECK(NativeSink::blockFor(BSS_END, 1) == 0xE8C0000 && NativeSink::blockFor(BSS_END, 3) == 0xE940000);
 
+  // the RELRO windows: wholly inside the padding, none overlapping another, audited bss end only
+  for (int i = NativeSink::kBssGapChoices; i < NativeSink::kGapChoices; ++i) {
+    const uint64_t w = NativeSink::gapFor(BSS_END, i);
+    CHECK(w >= NativeSink::kRelroFileEnd && w + 0x100 <= NativeSink::kRelroMapEnd);
+    for (int j = i + 1; j < NativeSink::kGapChoices; ++j) {
+      const uint64_t o = NativeSink::gapFor(BSS_END, j);
+      CHECK(w + 0x100 <= o || o + 0x100 <= w);
+    }
+  }
+  CHECK(NativeSink::gapFor(BSS_END + 0x100, 6) == 0);
+
   FakeKernel k;
   FakeGame g(k);
   setupGame(g, k);
@@ -467,21 +478,106 @@ int main() {
     CHECK(g5.bootRuns == 0);
     CHECK(g5.get<uint64_t>(B + VT) == B + GEN);
   }
-  {  // the first bootstrap window isn't free (another mod uses it): the next one, the first untouched
+  {  // the first bootstrap window isn't free (another mod uses it): the first RELRO window instead
     FakeKernel k6;
     FakeGame g6(k6);
     setupGame(g6, k6);
     g6.put<uint32_t>(GAP + 0x40, 0xDEADBEEF);
-    const uint64_t GAP1 = B + NativeSink::gapFor(BSS_END, 1);
+    const uint64_t GAP_RELRO = B + NativeSink::gapFor(BSS_END, NativeSink::kBssGapChoices);
     NativeSink s6(g6, k6, sigs());
     fakeTime(s6);
     PcmPipeline p6(48000, {48000, 2});
     CHECK(s6.prepare(p6));
     s6.step(600);
-    CHECK(s6.installed() && g6.bootRuns == 1 && g6.bootGap == GAP1 && g6.get<uint64_t>(B + VT) == BLK);
+    CHECK(s6.installed() && g6.bootRuns == 1 && g6.bootGap == GAP_RELRO && g6.get<uint64_t>(B + VT) == BLK);
     CHECK(g6.get<uint32_t>(GAP + 0x40) == 0xDEADBEEF && k6.prot[GAP] == 3);
-    CHECK(g6.get<uint64_t>(GAP1) == 0 && k6.prot[GAP1] == 3);  // its bootstrap cleaned up
+    CHECK(g6.get<uint64_t>(GAP_RELRO) == 0 && k6.prot[GAP_RELRO] == 3);  // its bootstrap cleaned up
     s6.uninstall();
+  }
+  {  // the first bootstrap window and every RELRO window in use: the second tail window, last
+    FakeKernel k26;
+    FakeGame g26(k26);
+    setupGame(g26, k26);
+    g26.put<uint32_t>(GAP + 0x40, 0xDEADBEEF);
+    for (int i = NativeSink::kBssGapChoices; i < NativeSink::kGapChoices; ++i)
+      g26.put<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 0x40, 0x5EED0000u + unsigned(i));
+    const uint64_t GAP1 = B + NativeSink::gapFor(BSS_END, 1);
+    NativeSink s26(g26, k26, sigs());
+    fakeTime(s26);
+    PcmPipeline p26(48000, {48000, 2});
+    CHECK(s26.prepare(p26));
+    s26.step(610);
+    CHECK(s26.installed() && g26.bootRuns == 1 && g26.bootGap == GAP1 && g26.get<uint64_t>(B + VT) == BLK);
+    CHECK(g26.get<uint32_t>(GAP + 0x40) == 0xDEADBEEF && k26.prot[GAP] == 3);
+    for (int i = NativeSink::kBssGapChoices; i < NativeSink::kGapChoices; ++i)
+      CHECK(g26.get<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 0x40) == 0x5EED0000u + unsigned(i) &&
+            k26.prot[B + NativeSink::gapFor(BSS_END, i)] == 3);
+    CHECK(g26.get<uint64_t>(GAP1) == 0 && k26.prot[GAP1] == 3);  // its bootstrap cleaned up
+    s26.uninstall();
+  }
+  {  // the first bootstrap window is free: it is used, no RELRO window touched
+    FakeKernel k27;
+    FakeGame g27(k27);
+    setupGame(g27, k27);
+    NativeSink s27(g27, k27, sigs());
+    fakeTime(s27);
+    PcmPipeline p27(48000, {48000, 2});
+    CHECK(s27.prepare(p27));
+    s27.step(620);
+    CHECK(s27.installed() && g27.bootRuns == 1 && g27.bootGap == GAP && g27.get<uint64_t>(B + VT) == BLK);
+    CHECK(g27.get<uint64_t>(GAP) == 0 && k27.prot[GAP] == 3);  // its bootstrap cleaned up
+    for (int i = NativeSink::kBssGapChoices; i < NativeSink::kGapChoices; ++i) {
+      const uint64_t w = B + NativeSink::gapFor(BSS_END, i);
+      uint8_t bytes[sizeof kBoot], zero[sizeof kBoot] = {};
+      g27.read(w, bytes, sizeof bytes);
+      CHECK(!std::memcmp(bytes, zero, sizeof bytes) && k27.prot[w] == 3);
+    }
+    s27.uninstall();
+  }
+  {  // unchecked signatures: every tail window in use, the RELRO windows free but not candidates
+    FakeKernel k28;
+    FakeGame g28(k28);
+    setupGame(g28, k28);
+    for (int i = 0; i < NativeSink::kBssGapChoices; ++i)
+      g28.put<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 8, 0x1234u + i);
+    NativeSink s28(g28, k28, std::vector<NativeSink::SigTable>{{"unchecked", sigs("", false)}}, true);
+    fakeTime(s28);
+    PcmPipeline p28(48000, {48000, 2});
+    CHECK(s28.prepare(p28));
+    s28.step(630);
+    CHECK(!s28.installed() && g28.bootRuns == 0 && g28.get<uint64_t>(B + VT) == B + GEN);
+    for (int i = 0; i < NativeSink::kBssGapChoices; ++i)
+      CHECK(g28.get<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 8) == 0x1234u + i);
+    for (int i = NativeSink::kBssGapChoices; i < NativeSink::kGapChoices; ++i) {
+      const uint64_t w = B + NativeSink::gapFor(BSS_END, i);
+      uint8_t bytes[sizeof kBoot], zero[sizeof kBoot] = {};
+      g28.read(w, bytes, sizeof bytes);
+      CHECK(!std::memcmp(bytes, zero, sizeof bytes) && k28.prot[w] == 3);
+    }
+  }
+  {  // checked signatures naming a different __error GOT: RELRO windows still not candidates.
+     // The game's __error pointer sits at that (unaudited) address, so the mapper's GOT
+     // cross-check would pass: only resolve()'s audited-address rule keeps RELRO out.
+    FakeKernel k29;
+    FakeGame g29(k29);
+    setupGame(g29, k29);
+    g29.put<uint64_t>(B + GOT_ERR + 8, ERR);
+    for (int i = 0; i < NativeSink::kBssGapChoices; ++i)
+      g29.put<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 8, 0x1234u + i);
+    NativeSink s29(g29, k29, sigs("import.__error=0xa3ea5f8\n"));
+    fakeTime(s29);
+    PcmPipeline p29(48000, {48000, 2});
+    CHECK(s29.prepare(p29));
+    s29.step(640);
+    CHECK(!s29.installed() && g29.bootRuns == 0 && g29.get<uint64_t>(B + VT) == B + GEN);
+    for (int i = 0; i < NativeSink::kBssGapChoices; ++i)
+      CHECK(g29.get<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 8) == 0x1234u + i);
+    for (int i = NativeSink::kBssGapChoices; i < NativeSink::kGapChoices; ++i) {
+      const uint64_t w = B + NativeSink::gapFor(BSS_END, i);
+      uint8_t bytes[sizeof kBoot], zero[sizeof kBoot] = {};
+      g29.read(w, bytes, sizeof bytes);
+      CHECK(!std::memcmp(bytes, zero, sizeof bytes) && k29.prot[w] == 3);
+    }
   }
   {  // every bootstrap window in use: refused before anything is written
     FakeKernel k10;

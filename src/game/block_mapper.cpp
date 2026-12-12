@@ -2,6 +2,7 @@
 // Copyright (C) 2026 ZackBeal
 #include "block_mapper.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -12,6 +13,28 @@
 #include "game_memory.hpp"
 
 namespace sr {
+
+namespace {
+
+bool emptyWindow(GameMemory& mem, uint64_t gap) {
+  uint8_t bytes[sizeof kBoot];
+  if (!mem.read(gap, bytes, sizeof bytes)) {
+    logf("native: bootstrap window %#llx: read failed", (unsigned long long)gap);
+    return false;
+  }
+  for (size_t i = 0; i < sizeof bytes; ++i) {
+    if (!bytes[i]) continue;
+    const size_t aligned = i & ~size_t(7);
+    uint64_t word;
+    std::memcpy(&word, bytes + aligned, sizeof word);
+    logf("native: bootstrap window %#llx: first nonzero byte at +%#zx (qword at +%#zx = %#llx)",
+         (unsigned long long)gap, i, aligned, (unsigned long long)word);
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 double BlockMapper::now() const {
   if (now_) return now_();
@@ -45,14 +68,19 @@ uint64_t BlockMapper::map(const BlockSpec& s) {
   BlockSpec t = s;
   if (!s.gaps.empty()) {  // the bootstrap window: the first free candidate, picked before any write
     t.gap = 0;
-    for (uint64_t g : s.gaps) {
-      uint8_t cur[sizeof kBoot] = {}, zero[sizeof kBoot] = {};
-      if (mem_.read(g, cur, sizeof cur) && !std::memcmp(cur, zero, sizeof cur)) {
-        t.gap = g;
-        break;
-      }
-      logf("native: bootstrap window %#llx is in use: trying the next", (unsigned long long)g);
+    // In order, except that once a shared window is in use (another mod works there), the
+    // remaining shared ones are tried only after all the others: don't race that mod for its area.
+    const size_t shared = std::min(s.sharedGaps, s.gaps.size());
+    size_t i = 0;
+    while (i < shared && !t.gap) {  // the shared ones in order, until one is in use
+      const uint64_t g = s.gaps[i++];
+      if (!emptyWindow(mem_, g)) break;
+      t.gap = g;
     }
+    for (size_t j = shared; j < s.gaps.size() && !t.gap; ++j)  // then the others
+      if (emptyWindow(mem_, s.gaps[j])) t.gap = s.gaps[j];
+    for (; i < shared && !t.gap; ++i)  // the rest of the shared ones last
+      if (emptyWindow(mem_, s.gaps[i])) t.gap = s.gaps[i];
     if (!t.gap) return fail("no free bootstrap window", false);
   }
   for (uint64_t b : free) {
@@ -79,12 +107,13 @@ uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
   }
 
   // 2. the gap and the slot
-  uint8_t cur[sizeof kBoot] = {}, zero[sizeof kBoot] = {};
-  if (!mem_.read(s.gap, cur, sizeof cur) || std::memcmp(cur, zero, sizeof cur)) return fail("bootstrap gap not free", false);
+  uint8_t zero[sizeof kBoot] = {};
+  if (!emptyWindow(mem_, s.gap)) return fail("bootstrap gap not free", false);
   uint64_t old = 0;
   if (!mem_.read(s.slot, &old, 8) || !old || old == s.gap) return fail("wave player slot unreadable", true);
   const int p0 = kern_.protection(s.gap, sizeof kBoot);
   if (p0 < 0) return fail("bootstrap gap protection unreadable", false);
+  logf("native: using bootstrap window %#llx (protection %d)", (unsigned long long)s.gap, p0);
   if (!kern_.setProtection(s.gap, sizeof kBoot, 7) || kern_.protection(s.gap, sizeof kBoot) != 7) {
     kern_.setProtection(s.gap, sizeof kBoot, p0);
     // Seen right after a game start (live 2026-12-10: refused 24 s after the game appeared,

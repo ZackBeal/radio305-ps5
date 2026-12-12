@@ -167,6 +167,70 @@ Use `peek` with `ebc5b00 100`, `ebc5f00 100`, and `ebc5800 100` on separate line
 each available fallback should read as 256 zero bytes. Zeroes are necessary but
 do not prove that no other code will claim the space later.
 
+### Bootstrap windows outside the bss tail (issue #3, 2026-12-12, static)
+
+**The report:** with a newer build of a frame-generation mod (ps5-fg-ng) loaded, all six
+tail windows read as in use and the radio refused ("no free bootstrap window").
+
+**The frame-generation mod claims the whole tail page.** Both builds studied (1.0.0-beta1
+207b5bf, 1.0.0-beta5 7fff8bd; facts only, from their data tables) hold:
+- a `{0xE7C5500, 0x2B00}` region, i.e. `alignUp(bss_end, 0x100)` to the page end
+  `0xE7C8000` (its "spare data": it refuses to write if another tool already uses it);
+- a table of known places, `{0xE7C7000, 0x1000}, {0xE7C6000, 0x1000}`, plus tagged
+  entries at 0xE7C6000, 0xE7C7000, 0xE7C7200 and 0xE7C72C0;
+- in beta5, a placement map for its own pieces, `{0xE7C5520, 0xD0}, {0xE7C5EA0, 0x48},
+  {0xE7C56D0, 0x750}, {0xE7C55F0, 0x10}, {0xE7C5F18, 0x10}, {0xE7C5E20, 0x80},
+  {0xE7C5EE8, 0x30}, {0xE7C5F28, 0x58}`, and its Settings rows' self-linked list nodes
+  0xE7C56E8..0xE7C5EE4 (pointing at the game vtable 0xA291370). Beta5 also reads 8 bytes
+  at 0xE7C7F00.
+
+So every tail window can be taken at runtime; static cleanliness in the eboot doesn't help
+there. Any further bootstrap place must lie outside that page.
+
+**The RELRO segment's page padding.** The RW segment at 0x9ECC000 (`GNU_RELRO` covers it
+fully) has `p_filesz=0x5219E0`, `p_memsz=0x524000`: its last page is mapped and the part
+after the file data, **0xA3ED9E0..0xA3F0000** (0x2620 bytes), is zero fill from rounding
+to the page. The file data ends with the process parameters (`PT_SCE_PROCPARAM`
+0xA3ED980..0xA3ED9E0). Evidence that nothing uses the padding:
+- No ModR/M-checked RIP-relative operand or rel32 branch into it. The one raw candidate
+  (bytes at 0x2ACEC6) is a `prefetcht1 [rdx+rcx]` at 0x2ACEC6, not a RIP-relative access.
+- No aligned 64-bit pointer (RVA or RVA + 0x400000) in any loaded segment; the only raw
+  matches lie in the flags-zero segment from 0xE7C54F0 (relocation and symbol tables,
+  not mapped).
+- No `DT_RELA`/`DT_JMPREL` destination or addend in it.
+- None of the 69 byte-write entries in the user's patch set overlaps it (under
+  either RVA convention). Neither frame-generation build has a decoded game-address
+  operand or placement-table entry targeting this padding. Beta5 has incidental
+  unaligned four-byte patterns `0xA3EFD77` (file +0xC8F55) and `0xA3EF000`
+  (file +0xC94A6) in non-address data; a raw four-byte search alone is insufficient.
+
+Eight windows, spread over the padding: 0xA3EDC40, 0xA3EDE80, 0xA3EE450, 0xA3EE5C0,
+0xA3EEC00, 0xA3EEEC0, 0xA3EF240, 0xA3EE040. While the bootstrap runs, the page
+0xA3EC000..0xA3F0000 is made RWX. That page holds 816 `R_X86_64_RELATIVE`
+relocation destinations (0xA3EC000..0xA3ED9C8), but no *import/PLT* GOT slots:
+`DT_PLTGOT` is 0xA3EA018 and the 730 `DT_JMPREL` slots are below this page.
+This does not exclude local GOT-like pointers among the 816 destinations.
+`kernel_set_vmem_protection` changes the overlapping **vm_map entry**, not necessarily
+only this page; its live entry boundaries and the effect of temporarily allowing writes
+and execution in RELRO have not been checked. Protection is restored afterwards on the
+successful cleanup path, as for the tail (and can remain changed if cleanup cannot safely
+remove the bootstrap). Runtime zero-checks do not prevent a concurrent allocator or mod
+from claiming a zero-filled window between the check and the write.
+
+**Wired in (host-tested):** `NativeSink::gapFor(bssEnd, i)`, i = 6..13. They're enabled
+when the checked signatures report this image's `bss_end` 0xE7C54E8 and GOT entries
+0xA3EA9A8 / 0xA3EA5F0. Those checks are not a cryptographic image identity; a modified
+game with matching values still needs a fresh audit. `BlockMapper` tries the tail windows
+in order until one is in use, then the RELRO
+windows, then the remaining tail windows. That way we don't race another mod for its page.
+Every window that isn't free is logged with "read failed" or its first nonzero offset and
+qword, so the next report shows what is there.
+
+**Live check still open:** the user's console with the radio only (expected: "using bootstrap
+window 0xebc5d00"), then with the frame-generation mod (expected: a tail window logged as in
+use, then "using bootstrap window 0xa7edc40", the station playing and frame generation
+unaffected).
+
 ### The console freezes of 2026-12-09, and the kernel R/W lock
 - **Symptom (3 times, each needing a hard power-off):** shortly after spotify-radio started next to VI-Patch and the game, the system shell froze (ShellCore heartbeat, later Shell UI), ftpsrv hung on file commands, payload log files stopped growing, and the kernel log went quiet. The game kept running. The 17:16 run used the old VI-Patch-sink build, so not the native code.
 - **Isolation:** VI-Patch alone with the game, fine. spotify-radio alone without the game, fine. Without PS Patch System, spotify-radio's game reads failed at random ("wave player slot 0 unreadable") while radio-probe, single-threaded, read the same address fine.

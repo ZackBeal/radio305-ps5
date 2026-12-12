@@ -148,13 +148,24 @@ bool NativeSink::resolve() {
       liveLabel_ = WheelRefresh::Mode::Off;
     }
   }
-  // The bootstrap must fit in the bss's last page, after its end.
-  const uint64_t gap = gapFor(a_.bssEnd), pageEnd = (a_.bssEnd + 0x3FFF) & ~0x3FFFull;
+  // Each window must fit wholly inside its padding: the bss tail page after the bss end, or (only
+  // for the audited image, cross-checked by its GOT entries and a checked signature file) the
+  // RELRO segment's page padding.
   gaps_.clear();
-  for (int i = 0; i < kGapChoices; ++i)
-    if (gapFor(a_.bssEnd, i) + 0x100 <= pageEnd) gaps_.push_back(kModuleBase + gapFor(a_.bssEnd, i));
-  if (gap + 0x100 > pageEnd || gaps_.empty()) {
-    logf("native: no room for the bootstrap after the bss end %#llx", (unsigned long long)a_.bssEnd);
+  sharedGaps_ = 0;
+  for (int i = 0; i < kGapChoices; ++i) {
+    const uint64_t gap = gapFor(a_.bssEnd, i);
+    if (!gap || gap > UINT64_MAX - kModuleBase - 0x100) continue;
+    const bool tail = i < kBssGapChoices;
+    if (!tail && (!sigs_.checks() || a_.gotMprot != kAuditedGotMprotect || a_.gotErr != kAuditedGotError)) continue;
+    const uint64_t lo = tail ? a_.bssEnd : kRelroFileEnd;
+    const uint64_t hi = tail ? (a_.bssEnd + 0x3FFF) & ~0x3FFFull : kRelroMapEnd;
+    if (gap < lo || gap + 0x100 > hi) continue;
+    gaps_.push_back(kModuleBase + gap);
+    if (tail) ++sharedGaps_;
+  }
+  if (gaps_.empty()) {
+    logf("native: no room for a bootstrap window (bss end %#llx)", (unsigned long long)a_.bssEnd);
     return false;
   }
   return resolved_ = true;
@@ -227,8 +238,8 @@ bool NativeSink::install(double now) {
 
   BlockSpec spec;
   spec.slot = slotVa;
-  spec.gap = kModuleBase + gapFor(a_.bssEnd);
   spec.gaps = gaps_;
+  spec.sharedGaps = sharedGaps_;
   spec.blocks = blocks;
   spec.ours = [this](uint64_t b) { return isOurBlock(b); };
   spec.size = kBlockSize;

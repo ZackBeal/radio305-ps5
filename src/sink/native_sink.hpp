@@ -126,15 +126,25 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // image.bss_end): 0x800 into the free tail after it (2026-12-09: 0xE7C5D00), and the third
   // 256 KB slot after the image (0xE880000; VI-Patch's block takes the first), or, if something
   // else holds that one, one of the next kBlockChoices - 1 slots.
-  static uint64_t gapFor(uint64_t bssEnd) { return ((bssEnd + 0xFF) & ~0xFFull) + 0x800; }
-  // ...and fallbacks in the same page if something uses that one (all statically unreferenced and
-  // not in the patch set; docs/gta6-radio-re.md task C). The first four were zero in normal
-  // sessions; with the frame-gen patch profile 0xE7C5400..0xE7C6000 held live objects (2026-12-10),
-  // so two more sit in the upper part, 0x500 below ps5-fg-ng's launch data at 0xE7C7800.
-  static constexpr int kGapChoices = 6;
+  // The bootstrap window: six candidates in the bss tail page first (live-tested; all statically
+  // unreferenced and not in the patch set, docs/gta6-radio-re.md task C). A frame-generation mod
+  // keeps its data and menu rows in that page too (issue #3: all six in use), so for the audited
+  // image only, eight more sit in the RELRO segment's page padding (0xA3ED9E0..0xA3F0000, after the
+  // process parameters: zero fill no code, pointer, relocation or patch refers to). The mapper
+  // still checks every byte live and skips the rest of the tail once one tail window is in use.
+  static constexpr int kBssGapChoices = 6;
+  static constexpr int kGapChoices = kBssGapChoices + 8;
+  static uint64_t gapFor(uint64_t bssEnd) { return gapFor(bssEnd, 0); }
+  static constexpr uint64_t kAuditedBssEnd = 0xE7C54E8;
+  static constexpr uint64_t kRelroFileEnd = 0xA3ED9E0, kRelroMapEnd = 0xA3F0000;
+  static constexpr uint64_t kAuditedGotMprotect = 0xA3EA9A8, kAuditedGotError = 0xA3EA5F0;
   static uint64_t gapFor(uint64_t bssEnd, int i) {
-    static constexpr uint64_t kOff[kGapChoices] = {0x800, 0x600, 0xA00, 0x300, 0x1B00, 0x1D00};
-    return ((bssEnd + 0xFF) & ~0xFFull) + kOff[i];
+    static constexpr uint64_t kOff[kBssGapChoices] = {0x800, 0x600, 0xA00, 0x300, 0x1B00, 0x1D00};
+    static constexpr uint64_t kRelro[kGapChoices - kBssGapChoices] = {
+        0xA3EDC40, 0xA3EDE80, 0xA3EE450, 0xA3EE5C0, 0xA3EEC00, 0xA3EEEC0, 0xA3EF240, 0xA3EE040};
+    if (i < 0 || i >= kGapChoices || bssEnd > UINT64_MAX - 0x4000) return 0;
+    if (i < kBssGapChoices) return ((bssEnd + 0xFF) & ~0xFFull) + kOff[i];
+    return bssEnd == kAuditedBssEnd ? kRelro[i - kBssGapChoices] : 0;
   }
   static uint64_t blockFor(uint64_t bssEnd) { return ((((bssEnd + 0x3FFF) & ~0x3FFFull) + 0x3FFFF) & ~0x3FFFFull) + 0x80000; }
   static constexpr int kBlockChoices = 4;
@@ -176,6 +186,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   bool resolved_ = false;
   int target_ = -1;  // the sound id our mixer serves (MixerState.target)
   std::vector<uint64_t> gaps_;  // bootstrap window candidates (absolute), from resolve()
+  size_t sharedGaps_ = 0;       // how many of them lie in the bss tail (other mods use it too)
   uint32_t hash_ = kStationHash;
   bool takeover_ = false;
   bool songLineOn_ = false;

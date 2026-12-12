@@ -4,6 +4,15 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-12
+
+### Fixed
+- The station no longer fails to appear when another mod (such as the frame-generation mod FGNG) uses the spare memory at the end of the game's data, where the radio briefly puts its 256-byte bootstrap (#3). For game version 01.002.001 there are now eight more places, in unused padding elsewhere in the game. Once another mod is seen in the usual area, the radio uses those first.
+- The log now says, for each place that isn't free, whether reading it failed or what was there.
+
+### Tested
+- Live with GTA VI PPSA38500 01.002.001 and FGNG beta6: bootstrap fell back to a padding window, station takeover and Spotify audio worked, frame generation unaffected.
+
 ## [1.0.2] - 2026-12-12
 
 ### Fixed
