@@ -4,6 +4,12 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-12
+
+### Changed
+- Diagnostic-only release for #1. slx (the Soloist loader) now line-buffers and per-line flushes its trace file (SLX_TRACE), so the last few lines survive a crash instead of being dropped with the stdio buffer. The crash handler now logs the kernel-provided signal number, siginfo and ucontext pointers on entry (before any later step can corrupt them), and dumps the side-stack return addresses so nested-import context is visible instead of just the last-entered import index. No behaviour change.
+- Bumped `port/slx` to v0.1.3.
+
 ## [1.0.3] - 2026-12-12
 
 ### Fixed
