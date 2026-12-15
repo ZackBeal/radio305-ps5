@@ -55,7 +55,7 @@ void StationSwitch::runArt() {
         std::lock_guard<std::mutex> la(artMx_);
         latest = seq == artSeq_;
       }
-      if (latest && folder == cur_ && !lib_.folders()[size_t(cur_)].spotify)
+      if (latest && folder == cur_ && !lib_.folders()[size_t(cur_)].isSpotify())
         display_.folderPicture(have ? rgba : lib_.folders()[size_t(cur_)].cover);  // no cover of its own: the folder's
     }
     l.lock();
@@ -66,7 +66,7 @@ void StationSwitch::setSpotify(Controllable* c, std::atomic<bool>* netMuted) {
   std::lock_guard<std::mutex> lk(mx_);
   spotify_ = c;
   netMuted_ = netMuted;
-  if (netMuted_) *netMuted_ = !lib_.folders()[size_t(cur_)].spotify;
+  if (netMuted_) *netMuted_ = !lib_.folders()[size_t(cur_)].isSpotify();
 }
 
 // ---- Spotify side: cached always, shown only while folder 0 is tuned ----
@@ -75,12 +75,12 @@ void StationSwitch::SpotifyMeta::onNowPlaying(const NowPlaying& np) {
   s_.spotifyNp_ = np;
   s_.haveSpotifyNp_ = true;
   if (np.title.empty()) s_.spotifyCover_.clear();  // nothing loaded: its cover goes with it
-  if (s_.lib_.folders()[size_t(s_.cur_)].spotify) s_.showSpotify(false);
+  if (s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onPlaybackState(bool playing) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.spotifyPlaying_ = playing;
-  if (s_.lib_.folders()[size_t(s_.cur_)].spotify) {
+  if (s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) {
     for (auto* m : s_.outs_) m->onPlaybackState(playing);
     s_.showSpotify(false);
   }
@@ -88,12 +88,12 @@ void StationSwitch::SpotifyMeta::onPlaybackState(bool playing) {
 void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.link_ = link;
-  if (s_.lib_.folders()[size_t(s_.cur_)].spotify) s_.showSpotify(false);
+  if (s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onCoverArt(const std::vector<uint8_t>& rgba) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.spotifyCover_ = rgba;
-  if (s_.lib_.folders()[size_t(s_.cur_)].spotify && s_.link_ == SourceLink::Ready && !s_.spotifyNp_.title.empty()) {
+  if (s_.lib_.folders()[size_t(s_.cur_)].isSpotify() && s_.link_ == SourceLink::Ready && !s_.spotifyNp_.title.empty()) {
     for (auto* m : s_.outs_) m->onCoverArt(rgba);
     s_.shownPic_ = 2;
   }
@@ -149,7 +149,7 @@ void StationSwitch::showSpotify(bool force) {
 
 void StationSwitch::onFileTrack(const NowPlaying& np) {
   std::lock_guard<std::mutex> lk(mx_);
-  if (lib_.folders()[size_t(cur_)].spotify) return;
+  if (lib_.folders()[size_t(cur_)].isSpotify()) return;
   for (auto* m : outs_) m->onNowPlaying(np);
   if (artThread_.joinable() && !np.trackId.empty()) {  // the song's own cover (trackId = its path)
     {
@@ -164,8 +164,8 @@ void StationSwitch::onFileTrack(const NowPlaying& np) {
 void StationSwitch::enter(int k, bool announce) {
   const MusicFolder& f = lib_.folders()[size_t(k)];
   cur_ = k;
-  if (display_.setBoostDb) display_.setBoostDb(f.spotify ? gains_.spotifyDb : gains_.musicDb);
-  if (f.spotify) {
+  if (display_.setBoostDb) display_.setBoostDb(f.isSpotify() ? gains_.spotifyDb : gains_.musicDb);
+  if (f.isSpotify()) {
     files_.activate(-1);
     if (netMuted_) *netMuted_ = false;
     if (resumeSpotify_ && !userPaused_ && spotify_) {  // we paused it on the way out: resume
@@ -197,7 +197,7 @@ void StationSwitch::start(int k) {
 void StationSwitch::selectFolder(int k) {
   std::lock_guard<std::mutex> lk(mx_);
   if (k < 0 || size_t(k) >= lib_.folders().size() || k == cur_) return;
-  const bool wasSpotify = lib_.folders()[size_t(cur_)].spotify;
+  const bool wasSpotify = lib_.folders()[size_t(cur_)].isSpotify();
   logf("radio: folder %d \"%s\" -> %d \"%s\"", cur_, lib_.folders()[size_t(cur_)].shown.c_str(), k,
        lib_.folders()[size_t(k)].shown.c_str());
   if (wasSpotify && spotifyPlaying_ && spotify_) {  // pause Spotify while a music folder plays
@@ -221,7 +221,7 @@ void StationSwitch::nextFolder() {
     for (int i = 1; i < n && k < 0; ++i) {
       const int c = (cur_ + i) % n;
       const MusicFolder& f = lib_.folders()[size_t(c)];
-      if (f.spotify || !f.tracks.empty()) k = c;
+      if (f.isSpotify() || !f.tracks.empty()) k = c;
     }
   }
   if (k >= 0) selectFolder(k);
@@ -230,7 +230,7 @@ void StationSwitch::nextFolder() {
 
 void StationSwitch::next() {
   std::lock_guard<std::mutex> lk(mx_);
-  if (lib_.folders()[size_t(cur_)].spotify) {
+  if (lib_.folders()[size_t(cur_)].isSpotify()) {
     if (spotify_) spotify_->next();
   } else {
     files_.next();
@@ -238,7 +238,7 @@ void StationSwitch::next() {
 }
 void StationSwitch::previous() {
   std::lock_guard<std::mutex> lk(mx_);
-  if (lib_.folders()[size_t(cur_)].spotify) {
+  if (lib_.folders()[size_t(cur_)].isSpotify()) {
     if (spotify_) spotify_->previous();
   } else {
     files_.previous();
@@ -247,7 +247,7 @@ void StationSwitch::previous() {
 void StationSwitch::setPaused(bool p) {
   std::lock_guard<std::mutex> lk(mx_);
   userPaused_ = p;
-  if (lib_.folders()[size_t(cur_)].spotify) {
+  if (lib_.folders()[size_t(cur_)].isSpotify()) {
     if (spotify_) spotify_->setPaused(p);
   } else {
     files_.setPaused(p);

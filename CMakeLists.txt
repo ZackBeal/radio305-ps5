@@ -219,6 +219,52 @@ target_link_libraries(cover_test PRIVATE Threads::Threads)
 add_test(NAME cover COMMAND cover_test ${CMAKE_SOURCE_DIR}/tests/assets/cover_src.jpg
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+# DLNA PoC (host-only, exploratory: docs/explore/next-sources.md)
+add_executable(dlna_ssdp_test tests/dlna_ssdp_test.cpp src/dlna/ssdp.cpp)
+target_include_directories(dlna_ssdp_test PRIVATE src)
+add_test(NAME dlna_ssdp COMMAND dlna_ssdp_test)
+
+add_executable(dlna_descriptors_test tests/dlna_descriptors_test.cpp src/dlna/descriptors.cpp)
+target_include_directories(dlna_descriptors_test PRIVATE src)
+add_test(NAME dlna_descriptors COMMAND dlna_descriptors_test)
+
+add_executable(dlna_soap_test tests/dlna_soap_test.cpp src/dlna/soap.cpp)
+target_include_directories(dlna_soap_test PRIVATE src)
+add_test(NAME dlna_soap COMMAND dlna_soap_test)
+
+add_executable(dlna_http_test tests/dlna_http_test.cpp src/dlna/http.cpp)
+target_include_directories(dlna_http_test PRIVATE src)
+add_test(NAME dlna_http COMMAND dlna_http_test)
+
+add_executable(dlna_avtransport_test tests/dlna_avtransport_test.cpp src/dlna/avtransport.cpp src/dlna/soap.cpp)
+target_include_directories(dlna_avtransport_test PRIVATE src)
+add_test(NAME dlna_avtransport COMMAND dlna_avtransport_test)
+
+add_executable(dlna_renderer_test tests/dlna_renderer_test.cpp
+  src/dlna/renderer.cpp src/dlna/avtransport.cpp src/dlna/soap.cpp
+  src/dlna/http.cpp src/dlna/descriptors.cpp)
+target_include_directories(dlna_renderer_test PRIVATE src)
+add_test(NAME dlna_renderer COMMAND dlna_renderer_test)
+
+add_executable(streaming_mp3_test tests/streaming_mp3_test.cpp
+  src/audio/streaming_mp3.cpp src/source/decoders_impl.c)
+target_include_directories(streaming_mp3_test PRIVATE src)
+add_test(NAME streaming_mp3 COMMAND streaming_mp3_test ${CMAKE_SOURCE_DIR}/tests/assets/music)
+
+add_executable(dlna_media_fetcher_test tests/dlna_media_fetcher_test.cpp src/dlna/media_fetcher.cpp)
+target_include_directories(dlna_media_fetcher_test PRIVATE src)
+target_link_libraries(dlna_media_fetcher_test PRIVATE Threads::Threads)
+add_test(NAME dlna_media_fetcher COMMAND dlna_media_fetcher_test)
+
+# Host-only DLNA PoC runner (docs/explore/next-sources.md).
+add_executable(dlna-poc tools/dlna-poc/main.cpp
+  src/dlna/renderer.cpp src/dlna/avtransport.cpp src/dlna/soap.cpp
+  src/dlna/http.cpp src/dlna/descriptors.cpp src/dlna/ssdp.cpp
+  src/dlna/media_fetcher.cpp
+  src/audio/streaming_mp3.cpp src/source/decoders_impl.c)
+target_include_directories(dlna-poc PRIVATE src)
+target_link_libraries(dlna-poc PRIVATE Threads::Threads)
+
 # (slx and its fake libpulse tests live in the slx-ps5 submodule: port/slx, `make test` there)
 endif()
 

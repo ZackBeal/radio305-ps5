@@ -67,7 +67,7 @@ class StationSwitch final : public Controllable {
   void selectFolder(int k);  // switch to folder k
   void nextFolder();         // L2+R2: the next channel that can play (wraps; empty folders skipped)
   int folder() const { return cur_; }
-  bool spotifyActive() const { return lib_.folders()[size_t(cur_)].spotify; }
+  bool spotifyActive() const { return lib_.folders()[size_t(cur_)].isSpotify(); }
 
   // Controllable: the wheel's next / previous, and pause
   void next() override;

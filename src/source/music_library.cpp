@@ -128,7 +128,7 @@ void MusicLibrary::scan(const std::string& radioDir, const std::vector<std::stri
   // Folder 0: Spotify. A radio/<spotifyName>/ folder only styles it (station.txt, cover).
   MusicFolder sp;
   sp.name = spotifyName;
-  sp.spotify = true;
+  sp.kind = FolderKind::Spotify;
   if (!radioDir.empty() && isDir(radioDir + "/" + spotifyName)) sp.dirs.push_back(radioDir + "/" + spotifyName);
   folders_.push_back(sp);
 
@@ -162,7 +162,7 @@ int MusicLibrary::startFolder(const std::string& lastFile) const {
     if (readFile(lastFile, last)) {
       last = last.substr(0, last.find_first_of("\r\n"));
       for (size_t i = 0; i < folders_.size(); ++i)
-        if (!last.empty() && folders_[i].shown == last && (folders_[i].spotify || !folders_[i].tracks.empty()))
+        if (!last.empty() && folders_[i].shown == last && (folders_[i].isSpotify() || !folders_[i].tracks.empty()))
           return int(i);
     }
   }

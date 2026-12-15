@@ -148,7 +148,7 @@ static void testLibrary(const std::string& r) {
   const auto& f = lib.folders();
   CHECK(f.size() == 3);
   if (f.size() != 3) return;
-  CHECK(f[0].spotify && f[0].shown == "My Spotify" && f[0].tracks.empty() && f[0].cover.empty());
+  CHECK(f[0].isSpotify() && f[0].shown == "My Spotify" && f[0].tracks.empty() && f[0].cover.empty());
   CHECK(f[1].name == "Local" && f[1].shown == "Local" && f[1].tracks.size() == 1);
   CHECK(f[2].name == "Chill" && f[2].shown == "Chill|Vibes" && f[2].tracks.size() == 2);
   CHECK(f[2].cover.size() == kIconBytes);

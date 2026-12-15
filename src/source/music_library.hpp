@@ -12,13 +12,17 @@
 
 namespace sr {
 
+enum class FolderKind { Files, Spotify, Dlna };
+
 struct MusicFolder {
   std::string name;   // folder name (the root name = songs right in radio/)
   std::string shown;  // the wheel name: station.txt, else the folder name
   std::vector<std::string> dirs;    // where it was found (PS5 and USB copies merge)
   std::vector<std::string> tracks;  // full paths, sorted by name
   std::vector<uint8_t> cover;       // 128x128 RGBA, empty = none (the "no artwork" picture shows)
-  bool spotify = false;
+  FolderKind kind = FolderKind::Files;
+  bool isSpotify() const { return kind == FolderKind::Spotify; }
+  bool isDlna() const { return kind == FolderKind::Dlna; }
 };
 
 struct RadioSettings {  // radio/radio.txt
