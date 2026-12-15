@@ -42,6 +42,8 @@ add_executable(radio305-core
   ${SR_BUILTIN_SIGS_SRC}
   src/main.cpp
   src/config.cpp
+  src/heartbeat.cpp
+  src/shutdown_deadline.cpp
   src/source/test_sources.cpp
   src/source/net_source.cpp
   src/source/soloist_link.cpp
@@ -128,6 +130,20 @@ target_include_directories(native_sink_test PRIVATE src)
 target_link_libraries(native_sink_test PRIVATE Threads::Threads)
 add_test(NAME native_sink COMMAND native_sink_test)
 
+add_executable(heartbeat_test tests/heartbeat_test.cpp src/heartbeat.cpp src/platform/platform.cpp)
+target_include_directories(heartbeat_test PRIVATE src)
+target_link_libraries(heartbeat_test PRIVATE Threads::Threads)
+add_test(NAME heartbeat COMMAND heartbeat_test)
+
+add_executable(shutdown_deadline_test tests/shutdown_deadline_test.cpp src/shutdown_deadline.cpp)
+target_include_directories(shutdown_deadline_test PRIVATE src)
+target_link_libraries(shutdown_deadline_test PRIVATE Threads::Threads)
+add_test(NAME shutdown_deadline COMMAND shutdown_deadline_test)
+
+add_executable(proc_supervise_test tests/proc_supervise_test.c)
+target_include_directories(proc_supervise_test PRIVATE tools/sr-launch)
+add_test(NAME proc_supervise COMMAND proc_supervise_test)
+
 add_executable(no_track_test tests/no_track_test.cpp src/game/no_track.cpp)
 target_include_directories(no_track_test PRIVATE src)
 add_test(NAME no_track COMMAND no_track_test)
@@ -182,6 +198,9 @@ add_test(NAME bc7 COMMAND bc7_test ${CMAKE_SOURCE_DIR}/tests/assets/cover_src.jp
 add_executable(sig_scan_test tests/sig_scan_test.cpp src/game/sig_scan.cpp)
 target_include_directories(sig_scan_test PRIVATE src)
 add_test(NAME sig_scan COMMAND sig_scan_test)
+
+add_executable(kill_payloads_test tests/kill_payloads_test.c)
+add_test(NAME kill_payloads COMMAND kill_payloads_test)
 
 # Host RE tool: sigscan EBOOT find|xref|resolve (not part of the payload)
 add_executable(sigscan tools/sigscan/sigscan.cpp src/game/sig_scan.cpp)

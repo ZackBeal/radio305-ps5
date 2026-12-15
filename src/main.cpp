@@ -16,9 +16,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "art/cover_art.hpp"
@@ -27,6 +29,8 @@
 #include "audio/pcm_pipeline.hpp"
 #include "config.hpp"
 #include "game/game_memory.hpp"
+#include "heartbeat.hpp"
+#include "shutdown_deadline.hpp"
 #include "platform/platform.hpp"
 #ifdef SR_PS5
 #include "platform/ps5_dns.h"
@@ -49,6 +53,34 @@
 namespace {
 
 std::atomic<bool> g_running{true};
+
+// Per-run pid/stop-intent cleanup (replaces the old unconditional PidFile RAII).
+// Constructed only after sr::beginRun succeeds, and declared in main() right
+// after the ShutdownDeadline: destruction is reverse-order, so every other
+// local in main is destroyed first, then this runs -- removing this run's
+// files only (a newer run's pid/intent are left untouched) -- and only then
+// is the deadline stopped/joined. The deadline's own destructor (declared
+// before this guard, so destroyed after it) stops it again, which is
+// idempotent. On the deadline-expiry path _exit(124) runs no destructors at
+// all, so the matching pid + intent stay in place for sr-launch, as intended.
+struct RunFilesGuard {
+  RunFilesGuard(std::string pidPath, std::string intentPath, const sr::RunIdentity& run,
+                sr::ShutdownDeadline& deadline)
+      : pidPath(std::move(pidPath)), intentPath(std::move(intentPath)), run(run), deadline(deadline) {}
+  ~RunFilesGuard() {
+    try {
+      sr::clearRunFiles(pidPath, intentPath, run);
+    } catch (...) {
+      // A destructor must not throw; leftovers stay for sr-launch to judge
+      // (matching pid+intent reads as a deliberate stop, anything else not).
+    }
+    deadline.stop();
+  }
+  std::string pidPath;
+  std::string intentPath;
+  sr::RunIdentity run;
+  sr::ShutdownDeadline& deadline;
+};
 
 // Off-air policy for sinks without their own: when nothing pulls, keep draining
 // at real time so the station stays "live" like a real radio.
@@ -81,17 +113,38 @@ std::string soloistDeviceName() {
   return "";
 }
 
-// Polls for <kDataDir>/quit once a second.
-void runQuitWatcher() {
+// Polls for <kDataDir>/quit once a second. On a user quit the order is the
+// contract with sr-launch: arm the shutdown deadline and clear g_running
+// FIRST (cleanup starts now, bounded), THEN publish this run's pid+token
+// stop-intent, and only on successful publication consume (delete) the quit
+// file. Logging comes last, and nothing touches the filesystem (beyond
+// observing the quit file) or the log before arming has been attempted. The
+// identity is taken by value: this thread may still be publishing while
+// main's per-source objects destruct.
+void runQuitWatcher(sr::ShutdownDeadline& shutdownDeadline, sr::RunIdentity run) {
   const std::string path = std::string(sr::kDataDir) + "/quit";
   std::remove(path.c_str());  // a stale one from an earlier run
   while (g_running) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
-    if (access(path.c_str(), F_OK) == 0) {
-      std::remove(path.c_str());
-      sr::logf("quit file seen: stopping");
+    if (access(path.c_str(), F_OK) != 0) continue;
+    if (!shutdownDeadline.arm()) {
+      // Prestarted at startup, so this should be unreachable; fail safe
+      // rather than publish an intent no deadline backs: still stop (the
+      // user asked to), leave the quit file, and say so once, last.
       g_running = false;
+      sr::logf("quit file seen but the shutdown deadline could not be armed: stopping without a stop-intent");
+      continue;
     }
+    g_running = false;
+    if (!sr::publishStopIntent(sr::kStopIntentPath, run)) {
+      // Not consumed and not published: a wedged cleanup then expires as
+      // _exit(124) with a retained pid but no intent, i.e. a crash to
+      // sr-launch (bounded restarts), never a silent legacy fallback.
+      sr::logf("quit file seen but publishing the stop-intent failed: stopping (quit file left in place)");
+      continue;
+    }
+    std::remove(path.c_str());
+    sr::logf("quit file seen: stopping");
   }
 }
 
@@ -99,21 +152,49 @@ void runQuitWatcher() {
 
 int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);  // dropped TCP clients must not kill the payload
+  // No SIGINT/SIGTERM handler arms the deadline: ShutdownDeadline::arm() locks
+  // a mutex/condition_variable, so it is not async-signal-safe. Signal
+  // behaviour is unchanged (default termination, no stop-intent).
+  //
+  // Prestarted here, before anything else can fail: the quit watcher must be
+  // able to arm it without spawning a thread on the shutdown path. Declared
+  // first on purpose -- main's locals destruct in reverse order, so this
+  // outlives (and its budget therefore covers) every destructor below it,
+  // and RunFilesGuard, declared next, destructs just before it.
+  sr::ShutdownDeadline shutdownDeadline;
+  if (!shutdownDeadline.start()) {
+    // No fallback to running without a deadline (and no legacy pid file):
+    // a payload sr-launch cannot supervise as intended must not come up.
+    sr::logf("cannot start the shutdown deadline thread: not starting");
+    return 1;
+  }
   sr::ensureDir(sr::kDataDir);
-  // PID file: present while running. A launcher/watchdog (tools/sr-launch) restarts us
-  // if the file outlives the process (a crash); a clean stop removes it.
-  struct PidFile {
-    std::string path = std::string(sr::kDataDir) + "/pid";
-    PidFile() {
-      if (FILE* pf = std::fopen(path.c_str(), "w")) {
-        std::fprintf(pf, "%d\n", int(getpid()));
-        std::fclose(pf);
-      }
-    }
-    ~PidFile() { std::remove(path.c_str()); }  // every normal exit, including errors
-  } pidFile;
+  // PID file: present while running, "<pid> <per-run token>" via
+  // sr::beginRun (which first drops any stale stop-intent, so an earlier
+  // run's intent can never match this run's pid file). A launcher/watchdog
+  // (tools/sr-launch) restarts us if a pid file outlives the process with no
+  // matching stop-intent (a crash); a clean stop removes both files.
+  const std::string pidPath = std::string(sr::kDataDir) + "/pid";
+  sr::RunIdentity runIdentity{};
+  if (!sr::beginRun(pidPath, sr::kStopIntentPath, runIdentity)) {
+    // Randomness or pid-file publication failed. Deliberately no legacy
+    // PID-only fallback (deadline exits would be misread by sr-launch):
+    // refuse to start, as the errors below do, instead of running on with
+    // semantics sr-launch no longer intends for this build.
+    sr::logf("cannot publish the per-run pid file (randomness or filesystem): not starting");
+    return 1;
+  }
+  // Removes this run's pid/intent on every normal exit (including the
+  // startup errors below, as the old PidFile RAII did), then stops the
+  // deadline. The deadline is armed, and an intent published, only by the
+  // quit watcher, so those error exits are never a deliberate deadline stop.
+  RunFilesGuard runFiles(pidPath, sr::kStopIntentPath, runIdentity, shutdownDeadline);
   sr::Config cfg = sr::Config::load(argc, argv);
   sr::logf("radio305 " SR_VERSION " starting: source=%s sink=%s", cfg.source.c_str(), cfg.sink.c_str());
+  // Progress heartbeat for sr-launch: bumped from the sink thread's completed step() only
+  // (see heartbeat.hpp). Only the native sink pulses the counter, so only start the writer
+  // when we're the console payload sr-launch supervises; sink=tcp (host debug) would stale.
+  const bool startHeartbeat = cfg.sink == "native";
 #ifdef SR_PS5
   if (cfg.dns.empty() || cfg.dns == "auto") {  // the console's own DNS server
     char ip[16];
@@ -214,13 +295,14 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  if (startHeartbeat) sr::startHeartbeatWriter(std::string(sr::kDataDir) + "/heartbeat");
   sr::PcmPipeline pipe(inRate, sink->format());
   if (!sink->start(pipe)) {
     if (!native || !native->sigsRefused())  // that one has said why already
       sr::notify("Radio 305: sink '" + std::string(sink->name()) + "' failed to start");
     return 1;
   }
-  std::thread quitWatcher(runQuitWatcher);
+  std::thread quitWatcher(runQuitWatcher, std::ref(shutdownDeadline), runIdentity);
   std::thread drain;
   if (!sink->handlesOffAir()) drain = std::thread(runOffAirDrain, std::ref(pipe));
 
@@ -279,9 +361,9 @@ int main(int argc, char** argv) {
       int playable = 0;
       for (size_t k = 0; k < lib->folders().size(); ++k) {
         const auto& f = lib->folders()[k];
-        playable += f.spotify || !f.tracks.empty();
+        playable += f.isSpotify() || !f.tracks.empty();
         sr::logf("radio: input %zu \"%s\": %s, picture %s", k, f.shown.c_str(),
-                 f.spotify ? "Spotify" : (std::to_string(f.tracks.size()) + " songs").c_str(),
+                 f.isSpotify() ? "Spotify" : (std::to_string(f.tracks.size()) + " songs").c_str(),
                  f.cover.empty() ? "none" : "yes");
       }
       sr::StationSwitch::Display show;
@@ -339,6 +421,7 @@ int main(int argc, char** argv) {
       target = spotify;
     }
     net.run(pipe, g_running);
+    g_running = false;
     target = nullptr;
     stations = nullptr;
     // The sink's input thread may be inside a wheel command that uses sw / files / link right
@@ -353,6 +436,14 @@ int main(int argc, char** argv) {
   if (quitWatcher.joinable()) quitWatcher.join();
   if (drain.joinable()) drain.join();
   sink->stop();
+  // Heartbeat stop is inside the same armed window: joins the writer and
+  // unlinks its file, so a hang here is still ended by the deadline.
+  sr::stopHeartbeatWriter();
   sr::logf("stopped cleanly");
+  // Deliberately no disarm()/stop() here, above all not just because
+  // "stopped cleanly" logged: returning destructs the remaining locals
+  // (sink, game objects, wav, ...) still under the armed deadline, and only
+  // then does RunFilesGuard remove the matching pid/intent files and stop
+  // the timer (see its declaration at the top of main).
   return 0;
 }

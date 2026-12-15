@@ -11,6 +11,15 @@
 // 2. slx.elf, the same way (/data/soloist/slx.pid).
 // 3. Watch: a PID file whose process is gone means a crash -> restart it, with
 //    backoff. No PID file means it was stopped on purpose (quit file): leave it.
+//    The radio core also publishes /data/radio305/stop-intent (pid + per-run
+//    token, the same token its PID file carries) before its bounded shutdown;
+//    a retained PID file matching it once the process is confirmed gone is a
+//    deliberate stop (deadline exit), never a crash: files are removed and it
+//    is not restarted. An older launcher ignores the intent file and may
+//    restart the radio once after such a timeout (known limitation).
+//    A live process whose progress heartbeat file stops advancing is wedged:
+//    hard-kill and restart it the same way (components without a heartbeat file
+//    are treated as not having one and still only pid-checked).
 // Touch /data/radio305/launcher/quit to stop the watchdog (the payloads keep running).
 // Log: /data/radio305/launcher/launch.log
 #include <arpa/inet.h>
@@ -30,6 +39,9 @@
 #include <sys/user.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../../src/stop_intent.h" /* shared strict pid+token parsing (header-only) */
+#include "proc_supervise.h" /* pure tri-state process status + identity matching */
 
 #define DIR "/data/radio305/launcher"
 #define OLD_DIR "/data/spotify-radio"
@@ -72,15 +84,48 @@ static void L(const char* fmt, ...) {
   if (g_log) fprintf(g_log, "%s %s\n", ts, b), fflush(g_log);
 }
 
-/* ---- process list (step by ki_structsize: the PS5's record is larger than the SDK's) ---- */
-static int proc_comm(pid_t pid, char* comm, size_t n) {
+/* ---- process status (step by ki_structsize: the PS5's record is larger than the SDK's) ---- */
+/* Tri-state query for one PID: GONE only on positive evidence (sysctl
+ * success with no record, ESRCH/ENOENT from sysctl or kill), PRESENT when a
+ * process is positively there (identified when the record is complete and
+ * names this PID, otherwise present-but-unidentified), UNKNOWN on any other
+ * failure. Never collapse UNKNOWN into GONE: callers must wait, not clean
+ * up, restart, or signal on an unknown answer. */
+static sr_proc_status_t proc_query(pid_t pid, sr_proc_identity_t* id) {
+  sr_proc_identity_clear(id);
+  if (pid <= 0) return SR_PROC_UNKNOWN;
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
   struct kinfo_proc kp[2];
   size_t len = sizeof kp;
   memset(kp, 0, sizeof kp);
-  if (sysctl(mib, 4, kp, &len, 0, 0) || len == 0) return 0;
-  snprintf(comm, n, "%s", kp[0].ki_comm);
-  return kp[0].ki_pid == pid;
+  const int sysctl_failed = sysctl(mib, 4, kp, &len, 0, 0) != 0;
+  const int sysctl_errno = sysctl_failed ? errno : 0;
+  const int record_ok = !sysctl_failed && len >= sizeof kp[0];
+  const int pid_matches = record_ok && kp[0].ki_pid == pid;
+  int kill_failed = 1;
+  int kill_errno = EINVAL;
+  if (sysctl_failed && sysctl_errno != ESRCH && sysctl_errno != ENOENT) {
+    if (kill(pid, 0) == 0) {
+      kill_failed = 0;
+      kill_errno = 0;
+    } else {
+      kill_errno = errno;
+    }
+  }
+  const sr_proc_status_t status =
+      sr_proc_classify((int)pid, sysctl_failed, sysctl_errno, len, pid_matches, kill_failed, kill_errno);
+  if (status == SR_PROC_PRESENT && pid_matches && id) {
+    char comm[SR_PROC_COMM_MAX];
+    snprintf(comm, sizeof comm, "%s", kp[0].ki_comm);
+    if (comm[0] != '\0') {
+      id->pid = (int)pid;
+      snprintf(id->comm, sizeof id->comm, "%s", comm);
+      id->start_sec = (long long)kp[0].ki_start.tv_sec;
+      id->start_usec = (long long)kp[0].ki_start.tv_usec;
+      id->valid = 1;
+    }
+  }
+  return status;
 }
 static pid_t read_pid(const char* path) {
   FILE* f = fopen(path, "r");
@@ -90,17 +135,59 @@ static pid_t read_pid(const char* path) {
   fclose(f);
   return p;
 }
-/* alive and still one of our payloads (guards against PID reuse) */
-static int alive(pid_t pid) {
-  char comm[64];
-  return pid > 0 && kill(pid, 0) == 0 && proc_comm(pid, comm, sizeof comm) && strcmp(comm, "eboot.bin");
+/* Status of the PID a file names. No file (ENOENT) is SR_PROC_GONE with
+ * has_file=0; a stat error other than ENOENT is UNKNOWN with has_file=1 so
+ * callers fail closed instead of mistaking it for "no file". */
+static sr_proc_status_t named_status(const char* path, pid_t* pid_out, int* has_file,
+                                     sr_proc_identity_t* id) {
+  sr_proc_identity_clear(id);
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    if (pid_out) *pid_out = -1;
+    if (errno == ENOENT) {
+      if (has_file) *has_file = 0;
+      return SR_PROC_GONE;
+    }
+    if (has_file) *has_file = 1;
+    return SR_PROC_UNKNOWN;
+  }
+  if (has_file) *has_file = 1;
+  const pid_t pid = read_pid(path);
+  if (pid_out) *pid_out = pid;
+  return proc_query(pid, id);
+}
+
+static int named_is_game(sr_proc_status_t status, const sr_proc_identity_t* id) {
+  return sr_proc_identity_present(status, id) && sr_proc_is_game_comm(id->comm);
+}
+
+/* Identified, still one of our payloads (not the game): the positive
+ * "a component may be running" answer. Anything else is handled by the
+ * caller's GONE/game/UNKNOWN branches, never by assuming it is dead. */
+static int named_component_present(sr_proc_status_t status, const sr_proc_identity_t* id) {
+  return sr_proc_identity_present(status, id) && !sr_proc_is_game_comm(id->comm);
+}
+
+/* A named PID that is present (identified or not) or unknown: a second
+ * copy must not be started while this holds. */
+static int pidfile_may_be_running(const char* path) {
+  int has_file = 0;
+  sr_proc_identity_t id;
+  const sr_proc_status_t status = named_status(path, NULL, &has_file, &id);
+  return has_file && !sr_proc_may_start_replacement(status, has_file, named_is_game(status, &id));
 }
 
 static pid_t running_watchdog(void) {
-  const pid_t pid = read_pid(WATCHDOG_PID);
-  char comm[64], self[64];
-  return pid != getpid() && alive(pid) && proc_comm(pid, comm, sizeof comm) &&
-         proc_comm(getpid(), self, sizeof self) && strcmp(comm, self) == 0 ? pid : -1;
+  int has_file = 0;
+  pid_t pid = -1;
+  sr_proc_identity_t id;
+  const sr_proc_status_t status = named_status(WATCHDOG_PID, &pid, &has_file, &id);
+  if (!has_file || pid <= 0 || pid == getpid() || status == SR_PROC_GONE) return -1;
+  if (named_is_game(status, &id)) return -1; /* PID reused by the game */
+  if (!sr_proc_identity_present(status, &id)) return pid; /* unknown: fail closed, assume a watchdog */
+  sr_proc_identity_t self;
+  if (!sr_proc_identity_present(proc_query(getpid(), &self), &self)) return pid; /* cannot disprove */
+  return strcmp(id.comm, self.comm) == 0 ? pid : -1;
 }
 
 /* Keep the lock file in place so simultaneous sends always lock the same inode.
@@ -212,33 +299,121 @@ typedef struct {
   const char* name;
   const char* elf; /* developer-override path, if a file exists there */
   const char* pidfile;
+  const char* heartbeat; /* progress heartbeat file (payload bumps it while it works) */
   const unsigned char* blob;
   size_t blob_len;
   int failures;
   time_t next_try, started;
-  int running; /* seen alive since our last (re)start */
-  int want;    /* keep it running; cleared when it stops itself (removes its PID file) */
+  int running;         /* seen alive since our last (re)start */
+  int want;            /* keep it running; cleared when it stops itself (removes its PID file) */
+  int heartbeat_seen;  /* a heartbeat file has appeared since our last (re)start */
+  time_t heartbeat_mtime; /* its mtime the last time we saw it (ages a missing file) */
+  const char* intent;  /* stop-intent file (radio only; NULL for slx, which is unchanged) */
+  /* Identity bound only when this launcher positively observed the startup
+   * it sent (start_comp saw the fresh PID file). Adopted pre-existing
+   * components stay unbound and are never signalled on a stale PID file. */
+  sr_proc_identity_t ident;
+  int ident_valid;
+  int unknown_logged; /* "status unknown, waiting" already logged for this episode */
+  int stale_logged;   /* "heartbeat stale, cannot signal" already logged for this episode */
 } comp;
 
+static void clear_bound(comp* c) {
+  sr_proc_identity_clear(&c->ident);
+  c->ident_valid = 0;
+  c->stale_logged = 0;
+}
+
+/* Read a whole small file (an identity file is ~45 bytes). 1 ok, 0 otherwise. */
+static int read_small(const char* path, char* buf, size_t n, size_t* len) {
+  FILE* f = fopen(path, "rb");
+  size_t got = 0;
+  if (!f) return 0;
+  while (got < n) {
+    const size_t r = fread(buf + got, 1, n - got, f);
+    if (r == 0) break;
+    got += r;
+  }
+  if (got == n || ferror(f)) { fclose(f); return 0; } /* oversized/malformed: never deliberate */
+  fclose(f);
+  *len = got;
+  return 1;
+}
+
+/* Deliberate stop? Only the retained PID file plus a stop-intent agreeing on
+ * pid AND token (shared strict parser). Callers invoke this only once the
+ * process is confirmed gone; a live process is never acted on here. */
+static int deliberate_stop(const comp* c, pid_t retained_pid) {
+  char pid_text[128], intent_text[128];
+  size_t pid_len = 0, intent_len = 0;
+  sr_stop_intent_t parsed;
+  if (!c->intent) return 0;
+  if (!read_small(c->pidfile, pid_text, sizeof pid_text, &pid_len)) return 0;
+  if (!sr_stop_intent_parse(pid_text, pid_len, &parsed) || parsed.pid != (int)retained_pid) return 0;
+  if (!read_small(c->intent, intent_text, sizeof intent_text, &intent_len)) return 0;
+  return sr_stop_intent_is_deliberate(pid_text, pid_len, intent_text, intent_len);
+}
+
 static int start_comp(comp* c) {
+  /* Duplicate guard, rechecked under the start lock: never unlink files or
+   * send a second copy while the named PID may still be our component.
+   * Only a positively gone PID (or one now owned by the game) is replaced. */
+  {
+    int has_file = 0;
+    sr_proc_identity_t cur;
+    const sr_proc_status_t status = named_status(c->pidfile, NULL, &has_file, &cur);
+    if (!sr_proc_may_start_replacement(status, has_file, named_is_game(status, &cur))) {
+      L("%s not started: named pid status unknown or already running (fail closed)", c->name);
+      return -1;
+    }
+  }
   unlink(c->pidfile);
+  if (c->heartbeat) unlink(c->heartbeat); /* a stale file must not fool the watchdog */
+  if (c->intent) {
+    if (access(c->intent, F_OK) == 0) L("clearing stale stop-intent for %s", c->name);
+    unlink(c->intent);
+  }
+  c->heartbeat_seen = 0;
+  c->heartbeat_mtime = 0;
+  c->unknown_logged = 0;
+  clear_bound(c); /* the old identity is positively gone; a new one is bound below */
   if (access(c->elf, F_OK) == 0) {
     L("using override %s", c->elf);
     if (send_file(c->elf)) return -1;
   } else if (send_buf(c->name, c->blob, c->blob_len)) {
     return -1;
   }
+  int saw_unknown = 0;
+  pid_t last_pid = -1;
   for (int i = 0; i < 100; ++i) { /* up to 10 s for the PID file */
     usleep(100000);
-    const pid_t p = read_pid(c->pidfile);
-    if (alive(p)) {
+    int has_file = 0;
+    pid_t p = -1;
+    sr_proc_identity_t cur;
+    const sr_proc_status_t status = named_status(c->pidfile, &p, &has_file, &cur);
+    if (named_component_present(status, &cur) && sr_proc_is_payload_comm(cur.comm)) {
+      /* Positively observed startup of the copy we just sent (the PID file
+       * was unlinked by us before the send): bind pid+comm+start sec/usec
+       * as the only identity this launcher may ever signal for it. */
       L("%s running (pid %d)", c->name, p);
+      c->ident = cur;
+      c->ident_valid = 1;
       c->started = time(0);
       c->running = 1;
       return 0;
     }
+    if (has_file && !sr_proc_confirmed_component_gone(status, has_file, named_is_game(status, &cur))) {
+      saw_unknown = 1; /* present but unidentified, or status unknown */
+      last_pid = p;
+    } else if (has_file) {
+      last_pid = p;
+    }
   }
-  L("%s did not come up", c->name);
+  if (saw_unknown)
+    L("%s did not come up confirmed (pid %d status unknown): not sending another copy while unknown",
+      c->name, (int)last_pid);
+  else
+    L("%s did not come up", c->name);
   return -1;
 }
 
@@ -257,15 +432,19 @@ static int migrate_data(void) {
     notify("Radio 305: could not check the old data directory");
     return -1;
   }
-  const pid_t old = read_pid(OLD_DIR "/pid");
-  if (alive(old)) {
+  pid_t old = -1;
+  int old_has_file = 0;
+  sr_proc_identity_t old_id;
+  const sr_proc_status_t old_status = named_status(OLD_DIR "/pid", &old, &old_has_file, &old_id);
+  if (!sr_proc_may_start_replacement(old_status, old_has_file, named_is_game(old_status, &old_id))) {
     /* Append only if the legacy log exists; leave both directory trees alone. */
     const int fd = open(OLD_DIR "/spotify-radio.log", O_WRONLY | O_APPEND);
     if (fd >= 0) {
       g_log = fdopen(fd, "a");
       if (!g_log) close(fd);
     }
-    L("older radio still running (pid %d): stop it before migrating %s", (int)old, OLD_DIR);
+    L("older radio still running or status unknown (pid %d): stop it before migrating %s", (int)old,
+      OLD_DIR);
     if (g_log) fclose(g_log);
     g_log = NULL;
     notify("Radio 305: stop the older radio and load Radio 305 again");
@@ -346,10 +525,12 @@ int main(void) {
 #endif
 
   comp comps[2] = {
-      {"radio305-core", DIR "/payloads/radio305-core.elf", "/data/radio305/pid",
-       sr_blob_radio_start, (size_t)(sr_blob_radio_end - sr_blob_radio_start), 0, 0, 0, 0, 1},
-      {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid",
-       sr_blob_slx_start, (size_t)(sr_blob_slx_end - sr_blob_slx_start), 0, 0, 0, 0, 1},
+      {"radio305-core", DIR "/payloads/radio305-core.elf", "/data/radio305/pid", "/data/radio305/heartbeat",
+       sr_blob_radio_start, (size_t)(sr_blob_radio_end - sr_blob_radio_start), 0, 0, 0, 0, 1, 0, 0,
+       "/data/radio305/stop-intent", {0, "", 0, 0, 0}, 0, 0, 0},
+      {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid", "/data/soloist/heartbeat",
+       sr_blob_slx_start, (size_t)(sr_blob_slx_end - sr_blob_slx_start), 0, 0, 0, 0, 1, 0, 0, NULL,
+       {0, "", 0, 0, 0}, 0, 0, 0},
   };
   if (access("/data/soloist/soloist", F_OK) != 0) {
     L("missing /data/soloist/soloist (your own Spotify client binary): not starting slx");
@@ -359,12 +540,14 @@ int main(void) {
   /* One-shot: the user's Soloist API key in /data/soloist/api-key.txt. slx sees the file, runs
    * `soloist setup-api-key` with it (removing it) and exits; then slx starts normally below. */
   if (comps[1].want && access("/data/soloist/api-key.txt", F_OK) == 0) {
-    if (alive(read_pid(comps[1].pidfile))) {
-      L("api-key.txt found, but slx is already running: stop it (/data/soloist/quit), then send this again");
+    if (pidfile_may_be_running(comps[1].pidfile)) {
+      /* Present or unknown: never start a second slx copy for the setup. */
+      L("api-key.txt found, but slx is already running or its status is unknown: stop it "
+        "(/data/soloist/quit), then send this again");
     } else {
       L("api-key.txt found: starting Soloist key setup");
       start_comp(&comps[1]); /* may exit before its PID file is seen: fine */
-      for (int i = 0; i < 600 && alive(read_pid(comps[1].pidfile)); ++i) usleep(100000);
+      for (int i = 0; i < 600 && pidfile_may_be_running(comps[1].pidfile); ++i) usleep(100000);
       if (access("/data/soloist/api-key.txt", F_OK) == 0) {
         L("api-key.txt is still there: slx didn't take it (see /data/soloist/slx.log); kept for the next try");
         notify("Radio 305: the Soloist API key wasn't taken (see /data/soloist/slx.log)");
@@ -380,11 +563,25 @@ int main(void) {
   /* 1 + 2: start what isn't running */
   for (int i = 0; i < 2; ++i) {
     if (!comps[i].want) continue;
-    const pid_t p = read_pid(comps[i].pidfile);
-    if (alive(p)) {
+    int has_file = 0;
+    pid_t p = -1;
+    sr_proc_identity_t cur;
+    const sr_proc_status_t status = named_status(comps[i].pidfile, &p, &has_file, &cur);
+    if (named_component_present(status, &cur)) {
+      /* Adopted: running, but its startup was not observed by this launcher
+       * (no bound identity), so it must never be signalled from this PID
+       * file alone. A bound identity from our own api-key setup copy is
+       * kept only if it still matches this exact process. */
       L("%s already running (pid %d)", comps[i].name, p);
+      if (comps[i].ident_valid && !sr_proc_identity_equal(&comps[i].ident, &cur)) clear_bound(&comps[i]);
       comps[i].started = time(0);
       comps[i].running = 1;
+    } else if (!sr_proc_may_start_replacement(status, has_file, named_is_game(status, &cur))) {
+      /* Unknown (or present but unidentified): fail closed, start no copy.
+       * The watchdog loop rechecks every cycle and waits the same way. */
+      L("%s pid %d status unknown: not starting another copy", comps[i].name, (int)p);
+      comps[i].started = time(0);
+      comps[i].unknown_logged = 1;
     } else if (start_comp(&comps[i])) {
       comps[i].failures = 1;
       comps[i].next_try = time(0) + 10;
@@ -411,33 +608,191 @@ int main(void) {
     const time_t now = time(0);
     for (int i = 0; i < 2; ++i) {
       comp* c = &comps[i];
-      struct stat st;
-      const int has_pid = stat(c->pidfile, &st) == 0;
-      const pid_t p = read_pid(c->pidfile);
-      if (has_pid && alive(p)) {
+      int has_pid = 0;
+      pid_t p = -1;
+      sr_proc_identity_t cur;
+      const sr_proc_status_t status = named_status(c->pidfile, &p, &has_pid, &cur);
+      const int identified = sr_proc_identity_present(status, &cur);
+      const int is_game = named_is_game(status, &cur);
+      const int confirmed_gone = sr_proc_confirmed_component_gone(status, has_pid, is_game);
+      /* UNKNOWN, and PRESENT without an observed identity, both wait below:
+       * no deliberate-stop cleanup, no restart, no signal. Only a positively
+       * identified component (or a confirmed exit) leaves this cycle. */
+      const int status_unknown = has_pid && !confirmed_gone && !(identified && !is_game);
+      if (!status_unknown) c->unknown_logged = 0;
+      if (identified && !is_game) {
         if (!c->want) {
-          /* A later send may start Soloist for the first time or restart a stopped input. */
+          /* A later send may start Soloist for the first time or restart a stopped input.
+           * Adopted here: no bound identity is taken from this PID file. */
           c->want = 1;
           c->failures = 0;
           c->next_try = 0;
           c->started = now;
         }
+        if (c->ident_valid && !sr_proc_identity_equal(&c->ident, &cur)) {
+          /* The PID file now names a different process than the startup we
+           * bound (external restart or PID reuse). Drop the bound identity
+           * fail-closed; this process is adopted untrusted, never signalled. */
+          L("%s pid identity no longer matches its bound startup: adopting it without signalling rights",
+            c->name);
+          clear_bound(c);
+        }
         c->running = 1;
         if (c->failures && now - c->started > 600) c->failures = 0; /* stable for 10 min */
+        /* Alive but wedged: its progress heartbeat has stopped advancing. Only
+         * once a heartbeat exists (an older build without one is left alone:
+         * no file since our (re)start means "disabled") and past a 30 s grace. */
+        if (c->heartbeat && now - c->started >= 30) {
+          struct stat hst;
+          int stale = 0;
+          if (stat(c->heartbeat, &hst) == 0) {
+            /* Clock-skew: future mtime is only fresh for the FIRST grace window we see it,
+             * then we age from that observation. Overwriting heartbeat_mtime=now every cycle
+             * would mask a real wedge forever if the file's mtime stays in the future. */
+            if (hst.st_mtime > now + 5) {
+              if (!c->heartbeat_seen) {
+                c->heartbeat_mtime = now; /* start the clock now, only once */
+                c->stale_logged = 0;
+              }
+              c->heartbeat_seen = 1;
+              stale = c->heartbeat_mtime > 0 && now - c->heartbeat_mtime > 30;
+            } else {
+              if (hst.st_mtime != c->heartbeat_mtime) c->stale_logged = 0; /* a new heartbeat episode */
+              c->heartbeat_seen = 1;
+              c->heartbeat_mtime = hst.st_mtime;
+              stale = now - hst.st_mtime > 30;
+            }
+          } else if (c->heartbeat_seen) {
+            /* A clean-shutdown race can leave the file gone briefly while the
+             * process is tearing down. Age the gap from last-seen mtime so a
+             * normal "unlink then remove pidfile" sequence doesn't SIGKILL. */
+            stale = c->heartbeat_mtime > 0 && now - c->heartbeat_mtime > 30;
+          }
+          if (!stale) c->stale_logged = 0;
+          if (stale) {
+            /* Signal only the identity bound at the startup we positively
+             * observed, rechecked against a fresh query (and a PID file
+             * still naming that PID) immediately before kill(). Adopted
+             * components have no bound identity: hands off, fail closed.
+             * (Residual TOCTOU: kill() takes a PID number, so a reuse in
+             * the instant between recheck and kill() cannot be excluded
+             * on this OS; the recheck is the last thing before kill().) */
+            if (!c->ident_valid || c->ident.pid != p || !sr_proc_may_signal(&c->ident, status, &cur)) {
+              if (!c->stale_logged) {
+                L("%s heartbeat stale but no bound identity matches pid %d: not signalling (fail closed)",
+                  c->name, (int)p);
+                c->stale_logged = 1;
+              }
+              continue;
+            }
+            if (read_pid(c->pidfile) != c->ident.pid) {
+              if (!c->stale_logged)
+                L("%s pid file no longer names its bound pid %d: not signalling", c->name,
+                  (int)c->ident.pid);
+              clear_bound(c);
+              c->stale_logged = 1;
+              continue;
+            }
+            sr_proc_identity_t re;
+            const sr_proc_status_t re_status = proc_query(c->ident.pid, &re);
+            if (!sr_proc_may_signal(&c->ident, re_status, &re)) continue; /* raced exit/reuse/unknown */
+            /* Kill immediately after recheck so the log call can't widen the TOCTOU window. */
+            const int kill_rc = kill(c->ident.pid, SIGKILL);
+            const int kill_errno = kill_rc < 0 ? errno : 0;
+            if (kill_rc < 0)
+              L("%s SIGKILL failed (heartbeat stale for %lds): %s", c->name,
+                (long)(now - c->heartbeat_mtime), strerror(kill_errno));
+            else
+              L("%s wedged (heartbeat stale for %lds): hard kill and restart", c->name,
+                (long)(now - c->heartbeat_mtime));
+            int confirmed_exited = 0;
+            for (int waited = 0; waited < 5 && !confirmed_exited; ++waited) {
+              sleep(1);
+              sr_proc_identity_t after;
+              const sr_proc_status_t after_status = proc_query(c->ident.pid, &after);
+              if (after_status == SR_PROC_GONE) confirmed_exited = 1; /* bound process is gone */
+              else if (sr_proc_identity_present(after_status, &after) &&
+                       !sr_proc_identity_equal(&c->ident, &after))
+                confirmed_exited = 1; /* PID reused: the bound process is gone */
+              /* UNKNOWN / present-but-unidentified / still the bound process: keep waiting. */
+            }
+            if (!confirmed_exited) {
+              sr_proc_identity_t fin;
+              const sr_proc_status_t fin_status = proc_query(c->ident.pid, &fin);
+              if (sr_proc_may_signal(&c->ident, fin_status, &fin)) {
+                L("%s SIGKILL didn't take: skipping restart this cycle", c->name);
+                continue;
+              }
+              if (!(fin_status == SR_PROC_GONE ||
+                    (sr_proc_identity_present(fin_status, &fin) &&
+                     !sr_proc_identity_equal(&c->ident, &fin)))) {
+                L("%s status unknown after SIGKILL (pid %d): waiting, not restarting", c->name,
+                  (int)c->ident.pid);
+                continue;
+              }
+              /* The final query positively shows the bound process exited. */
+            }
+            /* Only unlink the pidfile if it still names the SIGKILLed PID: a replacement process
+             * may have already overwritten it. */
+            if (read_pid(c->pidfile) == c->ident.pid) unlink(c->pidfile);
+            if (c->heartbeat) unlink(c->heartbeat);
+            c->heartbeat_seen = 0;
+            c->heartbeat_mtime = 0;
+            clear_bound(c);
+            c->running = 0;
+            /* Let the restart path count this as one failure (its failures++ at the single site)
+             * and apply backoff; we only ask it to try as soon as possible, not instantly. */
+            c->next_try = now;
+            continue;
+          }
+        }
+        continue;
+      }
+      if (status_unknown) {
+        /* Conservative wait: a query failure is not an exit. No deliberate-
+         * stop cleanup, no crash restart, no signal until a later cycle
+         * positively classifies this PID again. */
+        if (!c->unknown_logged) {
+          L("%s pid %d status unknown: waiting (not restarting, cleaning up, or signalling)", c->name,
+            (int)p);
+          c->unknown_logged = 1;
+        }
         continue;
       }
       if (!c->want) continue;
       if (!has_pid && c->running) { /* it removed its own PID file: stopped on purpose */
         L("%s stopped on purpose (quit file): not restarting", c->name);
+        if (c->intent) unlink(c->intent);
         c->want = 0;
         c->running = 0;
+        clear_bound(c);
         continue;
       }
+      if (c->intent && confirmed_gone && deliberate_stop(c, p)) {
+        /* Confirmed gone above (PID gone, or now owned by the game) with its
+         * PID file retained: pid AND token match the stop-intent, so its
+         * bounded shutdown ended it on purpose (deadline exit). Clear the
+         * per-run files and do not restart. A live, unknown, mismatching,
+         * stale or malformed intent never reaches this branch. */
+        L("%s stopped on purpose (stop-intent, pid %d): not restarting", c->name, (int)p);
+        unlink(c->pidfile);
+        if (c->heartbeat) unlink(c->heartbeat);
+        unlink(c->intent);
+        c->heartbeat_seen = 0;
+        c->heartbeat_mtime = 0;
+        c->want = 0;
+        c->running = 0;
+        clear_bound(c);
+        continue;
+      }
+      /* Reaching here: no PID file, or the named PID is positively gone. */
+      if (has_pid && !confirmed_gone) continue; /* unreachable by construction; fail closed */
       if (now < c->next_try) continue;
       c->running = 0;
       if (c->failures >= MAX_RESTARTS) {
         c->want = 0;
         c->running = 0;
+        clear_bound(c);
         L("%s keeps crashing (%d start attempts without 10 stable minutes): not restarting it again; see its log", c->name, c->failures);
         notify(c == &comps[1]
                ? "Radio 305: Soloist keeps crashing, so it was stopped (see /data/soloist/slx.log)"

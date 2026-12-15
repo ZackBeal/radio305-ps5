@@ -61,6 +61,40 @@ static void backpressureAndFlush() {
   std::puts("backpressure/flush: ok");
 }
 
+// KNOWN BUG reproducer (pre-fix; flip the starvation asserts when the pipeline fix lands):
+// requestFlush() gates pushInput until a consumer pull/pullAvailable clears it, but nothing
+// in the header tells a consumer it must pull on an EMPTY ring to ack a flush. A gated
+// consumer -- pull only when bufferedFrames() > 0, the natural pullAvailable pattern --
+// therefore waits forever for audio the producer is forbidden to add: producer waits for a
+// pull, consumer waits for buffered frames. The gate is pipeline-global, so the other source
+// (and StationSwitch's re-flush on a folder switch) starves too; only an unconditional
+// pullAvailable(..., 0) clears it. Deterministic single-thread interleaving of the public API.
+static void flushOnEmptyStarvesGatedConsumer() {
+  PcmPipeline p(48000, {48000, 2}, 750);
+  std::vector<int16_t> chunk(480 * 2, 1234), out(480 * 2);
+  auto gatedTick = [&]() {  // consumer: silence (no pull call) while nothing is buffered
+    return p.bufferedFrames() ? p.pullAvailable(out.data(), 480) : size_t(0);
+  };
+  assert(p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2) == chunk.size() * 2);
+  assert(gatedTick() == 480 && p.bufferedFrames() == 0);  // flowing, ring now empty
+
+  p.requestFlush();  // flush on an empty ring (connect / skip / switch after a drain)
+  size_t accepted = 0;
+  for (int i = 0; i < 100; ++i) {
+    accepted += p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2);
+    assert(gatedTick() == 0);  // never pulls: bufferedFrames() stays 0
+  }
+  assert(accepted == 0 && p.bufferedFrames() == 0);
+  assert(p.stats().framesIn.load() == 480 && p.stats().framesOut.load() == 480);  // no new input at all
+
+  p.requestFlush();  // a switch re-flushes (StationSwitch::selectFolder): cannot clear the gate either
+  assert(p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2) == 0);
+
+  assert(p.pullAvailable(out.data(), 0) == 0);  // the only escape: an unconditional zero-length pull
+  assert(p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2) == chunk.size() * 2);
+  std::puts("flush-on-empty starvation: REPRODUCED (gated consumer, both sources gated, zero-pull acks)");
+}
+
 static void threaded() {
   PcmPipeline p(44100, {48000, 2}, 200);
   constexpr size_t kFrames = 44100 * 5;
@@ -143,6 +177,7 @@ int main() {
   twoProducers();
   resampleRatio();
   backpressureAndFlush();
+  flushOnEmptyStarvesGatedConsumer();
   threaded();
   leveler();
   std::puts("all tests passed");

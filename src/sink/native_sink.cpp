@@ -15,6 +15,7 @@
 #include "../art/cover_art.hpp"
 #include "../art/no_artwork.hpp"
 #include "../game/mixer/mixer_bin.h"
+#include "../heartbeat.hpp"
 #include "../platform/platform.hpp"
 
 namespace sr {
@@ -531,6 +532,7 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
 }
 
 void NativeSink::step(double now) {
+  sr::SinkTickScope beat;  // RAII: pulses the heartbeat counter on every completed iteration
   if (!mem_.attached()) {
     block_ = 0;
     if (now >= nextTry_) {
