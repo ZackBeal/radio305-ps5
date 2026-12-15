@@ -112,7 +112,7 @@ uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
   uint64_t old = 0;
   if (!mem_.read(s.slot, &old, 8) || !old || old == s.gap) return fail("wave player slot unreadable", true);
   const int p0 = kern_.protection(s.gap, sizeof kBoot);
-  if (p0 < 0) return fail("bootstrap gap protection unreadable", false);
+  if (p0 < 0) return fail("bootstrap gap protection unreadable", true);
   logf("native: using bootstrap window %#llx (protection %d)", (unsigned long long)s.gap, p0);
   if (!kern_.setProtection(s.gap, sizeof kBoot, 7) || kern_.protection(s.gap, sizeof kBoot) != 7) {
     kern_.setProtection(s.gap, sizeof kBoot, p0);

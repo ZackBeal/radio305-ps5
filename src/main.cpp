@@ -296,7 +296,10 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  if (startHeartbeat) sr::startHeartbeatWriter(std::string(sr::kDataDir) + "/heartbeat");
+  if (startHeartbeat && !sr::startHeartbeatWriter(std::string(sr::kDataDir) + "/heartbeat")) {
+    sr::logf("cannot start heartbeat writer: not starting");
+    return 1;
+  }
   sr::PcmPipeline pipe(inRate, sink->format());
   if (!sink->start(pipe)) {
     if (!native || !native->sigsRefused())  // that one has said why already
@@ -343,6 +346,25 @@ int main(int argc, char** argv) {
     std::unique_ptr<sr::OnlineCovers> covers;  // before sw: its art thread may still use it while sw stops
     std::unique_ptr<sr::StationSwitch> sw;
     std::unique_ptr<sr::DlnaSource> dlna;
+    // Attached atomically via setCallbacks() once StationSwitch exists (or in
+    // the toast fallback below): until then the source runs callback-less and
+    // setCallbacks() replays its current status/cover with no live callback
+    // interleaving between the two.
+    sr::DlnaSource::StatusFn dlnaOnStatus = [&stations, &meta, native](const sr::DlnaStatus& st) {
+      if (auto* s = stations.load()) {
+        sr::StationSwitch::DlnaInfo info;
+        info.playing = st.state == sr::DlnaState::Playing;
+        info.paused = st.state == sr::DlnaState::Paused;
+        info.title = st.title;
+        info.artist = st.artist;
+        s->onDlnaState(info);
+      } else if (!native && st.state == sr::DlnaState::Playing) {
+        for (auto* m : meta) m->onNowPlaying({st.title, st.artist, st.album, "", "dlna", 0});
+      }
+    };
+    sr::DlnaSource::CoverFn dlnaOnCover = [&stations](const std::vector<uint8_t>& rgba) {
+      if (auto* s = stations.load()) s->onDlnaCover(rgba);
+    };
     std::thread filesThread;
     std::vector<sr::MetadataSink*> spotifyMeta = meta;
     const std::string lastChannel = std::string(sr::kDataDir) + "/last-channel.txt";
@@ -352,23 +374,8 @@ int main(int argc, char** argv) {
       dc.httpPort = cfg.dlnaPort;
       dc.bindAddress = cfg.dlnaBind;
       dc.enableSsdp = true;
-      dlna = std::make_unique<sr::DlnaSource>(
-          dc, pipe,
-          [&stations, &meta, native](const sr::DlnaStatus& st) {
-            if (auto* s = stations.load()) {
-              sr::StationSwitch::DlnaInfo info;
-              info.playing = st.state == sr::DlnaState::Playing;
-              info.paused = st.state == sr::DlnaState::Paused;
-              info.title = st.title;
-              info.artist = st.artist;
-              s->onDlnaState(info);
-            } else if (!native && st.state == sr::DlnaState::Playing) {
-              for (auto* m : meta) m->onNowPlaying({st.title, st.artist, st.album, "", "dlna", 0});
-            }
-          },
-          [&stations](const std::vector<uint8_t>& rgba) {
-            if (auto* s = stations.load()) s->onDlnaCover(rgba);
-          });
+      dlna = std::make_unique<sr::DlnaSource>(dc, pipe, sr::DlnaSource::StatusFn{},
+                                              sr::DlnaSource::CoverFn{});
       if (!dlna->start()) {
         sr::logf("dlna: failed to start on port %d; DLNA input disabled", cfg.dlnaPort);
         dlna.reset();
@@ -388,7 +395,12 @@ int main(int argc, char** argv) {
       lib->setRootName(cfg.localName);
       if (!cfg.music) extraRoots.clear();
       lib->scan(cfg.music ? cfg.radioDir : std::string(), extraRoots, cfg.spotifyFolder, lastCover);
-      if (dlna) lib->addDlnaFolder("DLNA");
+      if (dlna && !lib->addDlnaFolder("DLNA")) {
+        sr::logf("dlna: cannot add the DLNA folder (duplicate DLNA folder, shown-name collision, "
+                 "or folder limit reached): DLNA input disabled");
+        dlna->stop();
+        dlna.reset();
+      }
       int playable = 0;
       for (size_t k = 0; k < lib->folders().size(); ++k) {
         const auto& f = lib->folders()[k];
@@ -451,17 +463,14 @@ int main(int argc, char** argv) {
       }
       sw->setRememberPath(lastChannel);
       stations = sw.get();
-      if (dlna) {
-        const sr::DlnaStatus st = dlna->status();
-        if (st.state != sr::DlnaState::Idle) {
-          sw->onDlnaState({st.state == sr::DlnaState::Playing, st.state == sr::DlnaState::Paused,
-                           st.title, st.artist});
-        }
-      }
+      if (dlna) dlna->setCallbacks(dlnaOnStatus, dlnaOnCover);  // atomic status+cover replay
       sw->start(lib->startFolder(lastChannel));
       target = sw.get();
     } else {
-      if (dlna) dlna->setActive(true);
+      if (dlna) {
+        dlna->setCallbacks(dlnaOnStatus, dlnaOnCover);  // toast fallback (no StationSwitch)
+        dlna->setActive(true);
+      }
       target = spotify;
     }
     net.run(pipe, g_running);

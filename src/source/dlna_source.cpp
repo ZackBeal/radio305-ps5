@@ -58,6 +58,10 @@ bool validIpv4(const std::string& s) {
   return ::inet_pton(AF_INET, s.c_str(), &a) == 1 && a.s_addr != 0;
 }
 
+// Canonical IPv4 text from inet_ntop/detectLocalIpv4 starts "127." iff it is
+// in the loopback /8.
+bool isLoopbackIpv4(const std::string& s) { return s.rfind("127.", 0) == 0; }
+
 std::string detectLocalIpv4(const std::string& bindAddress) {
   if (validIpv4(bindAddress)) return bindAddress;
 #ifdef SR_PS5
@@ -240,7 +244,8 @@ std::string readRequest(int fd, const std::atomic<bool>& stopping) {
       continue;
     }
     if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
-    const ssize_t n = ::recv(fd, chunk, sizeof chunk, 0);
+    const size_t want = std::min(sizeof chunk, kMaxRequestBytes - buf.size());
+    const ssize_t n = ::recv(fd, chunk, want, 0);
     if (n < 0) {
       if (errno == EINTR) continue;
       break;
@@ -253,8 +258,12 @@ std::string readRequest(int fd, const std::atomic<bool>& stopping) {
     const size_t end = e1 != std::string::npos ? e1 + 4
                        : e2 != std::string::npos ? e2 + 2
                                                  : std::string::npos;
-    if (end == std::string::npos) continue;
+    if (end == std::string::npos) {
+      if (buf.size() == kMaxRequestBytes) return std::string{};  // headers never finished: 400
+      continue;
+    }
     size_t cl = 0;
+    bool malformed = false;
     const std::string hdrs = buf.substr(0, end);
     for (size_t i = 0; i < hdrs.size();) {
       const size_t lineEnd = hdrs.find('\n', i);
@@ -269,11 +278,40 @@ std::string readRequest(int fd, const std::atomic<bool>& stopping) {
                                name.back() == '\r'))
         name.pop_back();
       if (name == "content-length") {
-        cl = static_cast<size_t>(std::strtoul(line.c_str() + colon + 1, nullptr, 10));
+        std::string value = line.substr(colon + 1);
+        while (!value.empty() && value.back() == '\r') value.pop_back();  // CRLF ending
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+          value.erase(value.begin());
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
+        if (value.empty()) {
+          malformed = true;  // empty value
+        } else {
+          for (const char c : value) {
+            // Reject signed (+/-), non-digit and trailing-junk values.
+            if (c < '0' || c > '9') malformed = true;
+          }
+          if (!malformed) {
+            errno = 0;
+            char* parseEnd = nullptr;
+            const unsigned long long parsed = std::strtoull(value.c_str(), &parseEnd, 10);
+            // Header+body budget: reject when end + cl would exceed the cap
+            // (guarded so kMaxRequestBytes - end never underflows).
+            const unsigned long long budget =
+                end <= kMaxRequestBytes
+                    ? static_cast<unsigned long long>(kMaxRequestBytes - end)
+                    : 0;
+            if (errno == ERANGE || parseEnd != value.c_str() + value.size() || parsed > budget) {
+              malformed = true;  // overflow, junk, or header+body over the request cap
+            } else {
+              cl = static_cast<size_t>(parsed);
+            }
+          }
+        }
         break;
       }
     }
-    if (buf.size() >= end + cl) return buf;
+    if (malformed) return std::string{};  // httpLoop turns the empty parse into a 400
+    if (buf.size() - end >= cl) return buf;
   }
   return buf;
 }
@@ -302,7 +340,19 @@ bool DlnaSource::start() {
   stopping_.store(false);
   workerStop_.store(false);
   soapPaused_.store(false);
-  advertiseIp_ = detectLocalIpv4(cfg_.bindAddress);
+  {
+    const std::string detected = detectLocalIpv4(cfg_.bindAddress);
+    {
+      std::lock_guard<std::mutex> lk(advertiseMu_);
+      advertiseIp_ = detected;
+    }
+    // An explicit 127.0.0.1 bindAddress is validIpv4(), so it is not treated
+    // as this transient fallback (and ssdpLoop will not retry over it).
+    if (!validIpv4(cfg_.bindAddress) && detected == "127.0.0.1") {
+      logf("dlna: no non-loopback IPv4 address yet, advertising 127.0.0.1 "
+           "(will keep retrying in the SSDP loop)");
+    }
+  }
 
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
@@ -346,7 +396,7 @@ bool DlnaSource::start() {
     sr::dlna::SsdpConfig sc;
     sc.uuid = uuid_;
     sc.friendlyName = cfg_.friendlyName;
-    sc.descriptionUrl = "http://" + advertiseIp_ + ":" + std::to_string(boundPort_.load()) +
+    sc.descriptionUrl = "http://" + advertiseIp() + ":" + std::to_string(boundPort_.load()) +
                         "/desc.xml";
     sc.announceIntervalSec = 1800;
     ssdp_ = std::make_unique<sr::dlna::Ssdp>(sc);
@@ -359,7 +409,7 @@ bool DlnaSource::start() {
     stop();
     return false;
   }
-  logf("dlna: %s at http://%s:%d/desc.xml", cfg_.friendlyName.c_str(), advertiseIp_.c_str(),
+  logf("dlna: %s at http://%s:%d/desc.xml", cfg_.friendlyName.c_str(), advertiseIp().c_str(),
        boundPort_.load());
   return true;
 }
@@ -396,11 +446,19 @@ void DlnaSource::setActive(bool active) { active_.store(active); }
 void DlnaSource::setPaused(bool p) { localPaused_.store(p); }
 
 std::string DlnaSource::advertiseIp() const {
-  if (!advertiseIp_.empty()) return advertiseIp_;
+  {
+    std::lock_guard<std::mutex> lk(advertiseMu_);
+    if (!advertiseIp_.empty()) return advertiseIp_;
+  }
   return detectLocalIpv4(cfg_.bindAddress);
 }
 
 DlnaStatus DlnaSource::status() const { return snapshotStatus(); }
+
+std::vector<uint8_t> DlnaSource::cover() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return cover_;
+}
 
 DlnaStatus DlnaSource::snapshotStatus() const {
   std::lock_guard<std::mutex> lk(mu_);
@@ -409,17 +467,24 @@ DlnaStatus DlnaSource::snapshotStatus() const {
 
 DlnaStatus DlnaSource::applyStatus(DlnaState state, const std::string& title,
                                    const std::string& artist, const std::string& album,
-                                   const std::string& artUri) {
+                                   const std::string& artUri, uint64_t& seqOut) {
   std::lock_guard<std::mutex> lk(mu_);
   status_.state = state;
   status_.title = title;
   status_.artist = artist;
   status_.album = album;
   status_.albumArtUri = artUri;
+  seqOut = ++statusSeq_;
   return status_;
 }
 
-void DlnaSource::notifyStatus(const DlnaStatus& st) {
+void DlnaSource::notifyStatus(const DlnaStatus& st, uint64_t seq) {
+  // Callers applyStatus() first and release mu_; deliver under cbMu_ only.
+  // Suppress duplicates/out-of-order deliveries already replayed by
+  // setCallbacks() (which sets deliveredStatusSeq_ to its snapshot seq).
+  std::lock_guard<std::mutex> cbLock(cbMu_);
+  if (seq <= deliveredStatusSeq_) return;
+  deliveredStatusSeq_ = seq;
   if (!onStatus_) return;
   try {
     onStatus_(st);
@@ -428,12 +493,51 @@ void DlnaSource::notifyStatus(const DlnaStatus& st) {
   }
 }
 
-void DlnaSource::notifyCoverClear() {
+void DlnaSource::notifyCover(const std::vector<uint8_t>& rgba, uint64_t seq) {
+  std::lock_guard<std::mutex> cbLock(cbMu_);
+  if (seq <= deliveredCoverSeq_) return;
+  deliveredCoverSeq_ = seq;
   if (!onCover_) return;
   try {
-    onCover_({});
+    onCover_(rgba);
   } catch (...) {
     logf("dlna: cover callback threw");
+  }
+}
+
+void DlnaSource::setCallbacks(StatusFn onStatus, CoverFn onCover) {
+  std::lock_guard<std::mutex> cbLock(cbMu_);
+  onStatus_ = std::move(onStatus);
+  onCover_ = std::move(onCover);
+  DlnaStatus st;
+  uint64_t stSeq = 0;
+  std::vector<uint8_t> cov;
+  uint64_t covSeq = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);  // snapshot both once, under mu_
+    st = status_;
+    stSeq = statusSeq_;
+    cov = cover_;
+    covSeq = coverSeq_;
+  }
+  // Replayed snapshot is now delivered: in-flight notifies carrying these
+  // (or older) seqs are suppressed as duplicates instead of redelivered.
+  deliveredStatusSeq_ = stSeq;
+  deliveredCoverSeq_ = covSeq;
+  // Still holding cbMu_: no live callback can interleave with this replay.
+  if (st.state != DlnaState::Idle && onStatus_) {
+    try {
+      onStatus_(st);
+    } catch (...) {
+      logf("dlna: status callback threw");
+    }
+  }
+  if (!cov.empty() && onCover_) {
+    try {
+      onCover_(cov);
+    } catch (...) {
+      logf("dlna: cover callback threw");
+    }
   }
 }
 
@@ -456,10 +560,13 @@ void DlnaSource::onSetUri(std::string_view uri, std::string_view metadata) {
   const std::string url(uri);
   sr::dlna::didl::TrackMeta meta = sr::dlna::didl::parse(metadata);
   if (meta.title.empty()) meta.title = titleFromUrl(url);
+  uint64_t coverSeq = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
     uri_ = url;
     didlMeta_ = meta;
+    cover_.clear();  // new URI: the previous track's art no longer applies
+    coverSeq = ++coverSeq_;
   }
   elapsedSec_.store(0);
   soapPaused_.store(false);
@@ -468,14 +575,15 @@ void DlnaSource::onSetUri(std::string_view uri, std::string_view metadata) {
     renderer_->transport().setState(sr::dlna::avtransport::TransportState::Stopped);
     renderer_->transport().setRelTimeSeconds(0);
   }
-  const DlnaStatus upd =
-      applyStatus(DlnaState::Idle, meta.title, meta.artist, meta.album, meta.albumArtUri);
+  uint64_t statusSeq = 0;
+  const DlnaStatus upd = applyStatus(DlnaState::Idle, meta.title, meta.artist, meta.album,
+                                     meta.albumArtUri, statusSeq);
   logf("dlna: SetAVTransportURI \"%s\" (%s)", url.c_str(), meta.title.c_str());
-  notifyStatus(upd);
+  notifyStatus(upd, statusSeq);
   if (meta.albumArtUri.rfind("http://", 0) == 0) {
     startArtFetch(meta.albumArtUri);
   } else {
-    notifyCoverClear();
+    notifyCover(std::vector<uint8_t>{}, coverSeq);
   }
 }
 
@@ -485,9 +593,10 @@ void DlnaSource::onPlay() {
   if (soapPaused_.load() && gen != 0 && endedGen_.load() != gen && !workerStop_.load()) {
     soapPaused_.store(false);
     const DlnaStatus cur = snapshotStatus();
-    const DlnaStatus upd =
-        applyStatus(DlnaState::Playing, cur.title, cur.artist, cur.album, cur.albumArtUri);
-    notifyStatus(upd);
+    uint64_t statusSeq = 0;
+    const DlnaStatus upd = applyStatus(DlnaState::Playing, cur.title, cur.artist, cur.album,
+                                       cur.albumArtUri, statusSeq);
+    notifyStatus(upd, statusSeq);
     return;
   }
   std::string url;
@@ -509,10 +618,11 @@ void DlnaSource::onPlay() {
   soapPaused_.store(false);
   workerStop_.store(false);
   const DlnaStatus cur = snapshotStatus();
-  const DlnaStatus upd =
-      applyStatus(DlnaState::Playing, cur.title, cur.artist, cur.album, cur.albumArtUri);
+  uint64_t statusSeq = 0;
+  const DlnaStatus upd = applyStatus(DlnaState::Playing, cur.title, cur.artist, cur.album,
+                                     cur.albumArtUri, statusSeq);
   if (active_.load()) pipe_.requestFlush();
-  notifyStatus(upd);
+  notifyStatus(upd, statusSeq);
   std::lock_guard<std::mutex> lk(playbackMu_);
   try {
     playbackThread_ = std::thread(&DlnaSource::runPlayback, this, url, protocolInfo, newGen);
@@ -526,9 +636,10 @@ void DlnaSource::onPlay() {
 void DlnaSource::onPause() {
   soapPaused_.store(true);
   const DlnaStatus cur = snapshotStatus();
-  const DlnaStatus upd =
-      applyStatus(DlnaState::Paused, cur.title, cur.artist, cur.album, cur.albumArtUri);
-  notifyStatus(upd);
+  uint64_t statusSeq = 0;
+  const DlnaStatus upd = applyStatus(DlnaState::Paused, cur.title, cur.artist, cur.album,
+                                     cur.albumArtUri, statusSeq);
+  notifyStatus(upd, statusSeq);
 }
 
 void DlnaSource::onStop() {
@@ -537,10 +648,11 @@ void DlnaSource::onStop() {
   soapPaused_.store(false);
   endedGen_.store(0);
   const DlnaStatus cur = snapshotStatus();
-  const DlnaStatus upd =
-      applyStatus(DlnaState::Idle, cur.title, cur.artist, cur.album, cur.albumArtUri);
+  uint64_t statusSeq = 0;
+  const DlnaStatus upd = applyStatus(DlnaState::Idle, cur.title, cur.artist, cur.album,
+                                     cur.albumArtUri, statusSeq);
   if (active_.load()) pipe_.requestFlush();
-  notifyStatus(upd);
+  notifyStatus(upd, statusSeq);
 }
 
 void DlnaSource::stopPlayback() {
@@ -564,7 +676,7 @@ void DlnaSource::stopArt() {
 }
 
 void DlnaSource::startArtFetch(std::string url) {
-  if (!onCover_) return;
+  // Fetch even without a cover callback: cover_ is cached for cover() replay.
   stopArt();
   const uint64_t seq = artSeq_.fetch_add(1) + 1;
   std::lock_guard<std::mutex> lk(artMu_);
@@ -623,12 +735,15 @@ void DlnaSource::runArtFetch(std::string url, uint64_t seq) {
     logf("dlna: cover decode failed: %s", err.c_str());
     return;
   }
-  if (seq != artSeq_.load() || stopping_.load() || !onCover_) return;
-  try {
-    onCover_(rgba);
-  } catch (...) {
-    logf("dlna: cover callback threw");
+  if (seq != artSeq_.load() || stopping_.load()) return;
+  uint64_t coverSeq = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (seq != artSeq_.load() || stopping_.load()) return;
+    cover_ = rgba;  // cache before notifying, for cover() replay
+    coverSeq = ++coverSeq_;
   }
+  notifyCover(rgba, coverSeq);
 }
 
 void DlnaSource::runPlayback(std::string url, std::string protocolInfo, uint64_t gen) {
@@ -752,9 +867,10 @@ void DlnaSource::runPlayback(std::string url, std::string protocolInfo, uint64_t
     endedGen_.store(gen);
     if (playGen_.load() == gen) {
       const DlnaStatus cur = snapshotStatus();
-      const DlnaStatus upd =
-          applyStatus(DlnaState::Idle, cur.title, cur.artist, cur.album, cur.albumArtUri);
-      notifyStatus(upd);
+      uint64_t statusSeq = 0;
+      const DlnaStatus upd = applyStatus(DlnaState::Idle, cur.title, cur.artist, cur.album,
+                                         cur.albumArtUri, statusSeq);
+      notifyStatus(upd, statusSeq);
     }
   }
 }
@@ -824,21 +940,33 @@ void DlnaSource::ssdpLoop() {
     ::close(s);
     return;
   }
+  const auto applyMulticastIf = [s](const in_addr& iface) {
+    if (::setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof iface) != 0)
+      logf("dlna: ssdp IP_MULTICAST_IF failed: %s", std::strerror(errno));  // non-fatal
+  };
+  ip_mreq curMr{};
+  bool haveMembership = false;
   ip_mreq mr{};
   ::inet_pton(AF_INET, kSsdpGroup, &mr.imr_multiaddr);
   in_addr iface{};
-  if (::inet_pton(AF_INET, advertiseIp_.c_str(), &iface) == 1) {
+  if (::inet_pton(AF_INET, advertiseIp().c_str(), &iface) == 1) {
     mr.imr_interface = iface;
-    ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof iface);  // best effort
+    applyMulticastIf(iface);
   } else {
     mr.imr_interface.s_addr = htonl(INADDR_ANY);
   }
-  if (::setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr) != 0)
+  if (::setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr) != 0) {
     logf("dlna: ssdp IP_ADD_MEMBERSHIP failed: %s", std::strerror(errno));
+  } else {
+    curMr = mr;
+    haveMembership = true;
+  }
   const unsigned char ttl = 4;
-  ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
+  if (::setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl) != 0)
+    logf("dlna: ssdp IP_MULTICAST_TTL failed: %s", std::strerror(errno));  // non-fatal
   const unsigned char loop = 1;
-  ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+  if (::setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop) != 0)
+    logf("dlna: ssdp IP_MULTICAST_LOOP failed: %s", std::strerror(errno));  // non-fatal
 
   sockaddr_in mcast{};
   mcast.sin_family = AF_INET;
@@ -854,6 +982,7 @@ void DlnaSource::ssdpLoop() {
   for (int i = 0; i < 4 && !stopping_.load(); ++i) sleepSlice(50);
   if (!stopping_.load()) sendTo(ssdp_->alivePackets(), mcast);
   auto lastAlive = std::chrono::steady_clock::now();
+  auto lastIpRetry = std::chrono::steady_clock::now();
 
   while (!stopping_.load()) {
     pollfd pfd{};
@@ -868,6 +997,53 @@ void DlnaSource::ssdpLoop() {
       if (n > 0) {
         for (const auto& reply : ssdp_->onSearch(std::string_view(buf, static_cast<size_t>(n))))
           sendTo({reply}, from);
+      }
+    }
+    if (std::chrono::steady_clock::now() - lastIpRetry >= std::chrono::seconds(5)) {
+      lastIpRetry = std::chrono::steady_clock::now();
+      // Only a transient 127.0.0.1 fallback is retried: an explicit valid
+      // bindAddress (including 127.0.0.1) is never overridden.
+      if (!validIpv4(cfg_.bindAddress) && advertiseIp() == "127.0.0.1") {
+        const std::string detected = detectLocalIpv4("");
+        if (validIpv4(detected) && detected != "127.0.0.1" && !isLoopbackIpv4(detected)) {
+          in_addr newIface{};
+          if (::inet_pton(AF_INET, detected.c_str(), &newIface) == 1) {
+            // Join the new interface FIRST: only on success switch advertising
+            // over. On failure advertiseIp_ stays 127.0.0.1 (and ssdp_ is not
+            // replaced), so the retry condition above keeps firing every 5 s.
+            ip_mreq newMr{};
+            ::inet_pton(AF_INET, kSsdpGroup, &newMr.imr_multiaddr);
+            newMr.imr_interface = newIface;
+            const ip_mreq oldMr = curMr;
+            const bool hadMembership = haveMembership;
+            if (::setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &newMr, sizeof newMr) != 0) {
+              logf("dlna: ssdp IP_ADD_MEMBERSHIP on %s failed: %s (will retry)",
+                   detected.c_str(), std::strerror(errno));
+            } else {
+              if (hadMembership &&
+                  ::setsockopt(s, IPPROTO_IP, IP_DROP_MEMBERSHIP, &oldMr, sizeof oldMr) != 0)
+                logf("dlna: ssdp IP_DROP_MEMBERSHIP failed: %s", std::strerror(errno));
+              curMr = newMr;
+              haveMembership = true;
+              applyMulticastIf(newIface);
+              {
+                std::lock_guard<std::mutex> lk(advertiseMu_);
+                advertiseIp_ = detected;  // also clears the 127.0.0.1 retry condition
+              }
+              // Rebuild SSDP on this (ssdpLoop) thread with the new URL.
+              sr::dlna::SsdpConfig sc;
+              sc.uuid = uuid_;
+              sc.friendlyName = cfg_.friendlyName;
+              sc.descriptionUrl = "http://" + detected + ":" +
+                                  std::to_string(boundPort_.load()) + "/desc.xml";
+              sc.announceIntervalSec = 1800;
+              ssdp_ = std::make_unique<sr::dlna::Ssdp>(sc);
+              logf("dlna: ssdp advertising on %s", detected.c_str());
+              sendTo(ssdp_->alivePackets(), mcast);
+              lastAlive = std::chrono::steady_clock::now();
+            }
+          }
+        }
       }
     }
     if (std::chrono::steady_clock::now() - lastAlive >= std::chrono::minutes(15)) {

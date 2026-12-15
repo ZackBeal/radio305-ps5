@@ -12,6 +12,7 @@
 
 #include "audio/pcm_pipeline.hpp"
 #include "config.hpp"
+#include "game/block_mapper.hpp"
 #include "game/boot/boot_bin.h"
 #include "game/game_kernel.hpp"
 #include "game/game_memory.hpp"
@@ -631,6 +632,36 @@ int main() {
     CHECK(!s8.installed());  // not before the retry time
     s8.step(811);
     CHECK(s8.installed());
+  }
+  {  // bootstrap gap protection unreadable (protection() == -1, transient right after a game
+     // start on PS5): BlockMapper::map() fails retryable, so the sink retries in 10 s, not 300 s
+    FakeKernel k30;
+    FakeGame g30(k30);
+    setupGame(g30, k30);
+    k30.prot.erase(GAP);  // protection(GAP) now returns -1
+    BlockMapper mapper30(g30, k30);
+    BlockSpec spec30;
+    spec30.slot = B + VT;
+    spec30.gaps = {GAP};
+    spec30.blocks = {BLK};
+    spec30.size = NativeSink::kBlockSize;
+    spec30.gotMprotect = B + GOT_MPROT;
+    spec30.gotError = B + GOT_ERR;
+    CHECK(mapper30.map(spec30) == 0 && mapper30.retryable());
+    CHECK(mapper30.why() && !std::strcmp(mapper30.why(), "bootstrap gap protection unreadable"));
+    CHECK(g30.bootRuns == 0 && g30.get<uint64_t>(B + VT) == B + GEN);
+    NativeSink s30(g30, k30, sigs());
+    fakeTime(s30);
+    PcmPipeline p30(48000, {48000, 2});
+    CHECK(s30.prepare(p30));
+    s30.step(3000);
+    CHECK(!s30.installed() && g30.bootRuns == 0);
+    k30.prot[GAP] = 3;  // granted later
+    s30.step(3005);
+    CHECK(!s30.installed());  // not before the 10 s retry
+    s30.step(3011);
+    CHECK(s30.installed());
+    s30.uninstall();
   }
   {  // no station 0xFD094486 in the list: not installed, nothing touched
     FakeKernel k9;

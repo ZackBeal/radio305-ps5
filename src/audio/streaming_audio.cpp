@@ -151,7 +151,16 @@ void StreamingAudio::finish() {
   if (sniffing_) tryDecideSniff(true);  // falls back to MP3 when undecided
   switch (format_) {
     case StreamFormat::Mp3:
-      if (mp3_) mp3_->finish();
+      if (mp3_) {
+        mp3_->finish();
+        if (mp3_->failed()) {
+          failed_ = true;
+        } else if (mp3Fed_ && !mp3_->ready()) {
+          failed_ = true;  // bytes fed but a frame never initialized
+        }
+      } else if (mp3Fed_) {
+        failed_ = true;
+      }
       break;
     case StreamFormat::Wav:
       processWav();
@@ -165,6 +174,7 @@ void StreamingAudio::finish() {
     case StreamFormat::Unknown:
       break;
   }
+  if (sniffing_ && !sniffBuf_.empty()) failed_ = true;  // never decided, bytes stranded
 }
 
 size_t StreamingAudio::read(int16_t* stereoOut, size_t maxFrames) {
@@ -288,7 +298,10 @@ void StreamingAudio::feedBytes(const uint8_t* data, size_t n) {
   if (!data || n == 0 || failed_) return;
   switch (format_) {
     case StreamFormat::Mp3:
-      if (mp3_) mp3_->push(data, n);
+      if (mp3_) {
+        mp3Fed_ = true;
+        if (!mp3_->push(data, n) || mp3_->failed()) failed_ = true;
+      }
       break;
     case StreamFormat::Wav:
       buf_.insert(buf_.end(), data, data + n);

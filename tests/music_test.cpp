@@ -372,33 +372,85 @@ static void testSpotifyStates(const std::string& r) {
 }
 
 // The DLNA folder: appended after the scan, named (or "DLNA" by default), remembered by
-// startFolder like any other input, and capped at kMaxFolders like the rest.
+// startFolder like any other input. addDlnaFolder returns false without mutating folders_
+// on a shown-name collision, on a second DLNA folder, or past kMaxFolders.
 static void testDlnaLibrary(const std::string& r) {
   MusicLibrary lib;
   lib.scan(r, {}, "Spotify", {});
   CHECK(lib.folders().size() == 3);
   if (lib.folders().size() != 3) return;
-  lib.addDlnaFolder("DLNA");
+  // Shown-name collisions are rejected before any DLNA folder exists (the scanned
+  // folders show as "Spotify" -- testLibrary removed Spotify/station.txt --, "Local"
+  // and "Chill|Vibes"); nothing is mutated.
+  CHECK(!lib.addDlnaFolder("Local"));
+  CHECK(!lib.addDlnaFolder("Spotify"));
+  CHECK(!lib.addDlnaFolder("Chill|Vibes"));
+  CHECK(lib.folders().size() == 3);
+  CHECK(lib.addDlnaFolder("DLNA"));
   CHECK(lib.folders().size() == 4 && lib.folders()[3].isDlna() && lib.folders()[3].kind == FolderKind::Dlna);
   CHECK(lib.folders()[3].name == "DLNA" && lib.folders()[3].shown == "DLNA" && lib.folders()[3].tracks.empty());
-  lib.addDlnaFolder("");  // an empty name shows as "DLNA"
-  CHECK(lib.folders().size() == 5 && lib.folders()[4].isDlna() && lib.folders()[4].name == "DLNA" &&
-        lib.folders()[4].shown == "DLNA");
-  lib.addDlnaFolder("Living Room");
-  CHECK(lib.folders().size() == 6 && lib.folders()[5].isDlna() && lib.folders()[5].shown == "Living Room");
+  // A second DLNA folder is rejected whatever name it is given ("" means "DLNA").
+  CHECK(!lib.addDlnaFolder("DLNA"));
+  CHECK(!lib.addDlnaFolder(""));
+  CHECK(!lib.addDlnaFolder());
+  CHECK(!lib.addDlnaFolder("Living Room"));
+  CHECK(lib.folders().size() == 4);
   const std::string last = r + "/last-channel-dlna.txt";
   writeText(last, "DLNA\n");  // restored from the remembered channel, like the others
   CHECK(lib.startFolder(last) == 3);
   writeText(last, "Living Room\n");
-  CHECK(lib.startFolder(last) == 5);
+  CHECK(lib.startFolder(last) == 0);
   writeText(last, "Gone\n");
   CHECK(lib.startFolder(last) == 0);
   std::remove(last.c_str());
-  for (int i = 0; lib.folders().size() < MusicLibrary::kMaxFolders; ++i)
-    lib.addDlnaFolder("Extra " + std::to_string(i));
-  const size_t full = lib.folders().size();
-  lib.addDlnaFolder("One Too Many");  // past the cap: left out
-  CHECK(full == MusicLibrary::kMaxFolders && lib.folders().size() == full);
+}
+
+// The default/empty DLNA name colliding with a *Files* folder shown as "DLNA" is a
+// shown-name collision (no DLNA folder exists yet), so it is rejected too; a different
+// shown name is still accepted.
+static void testDlnaShownCollisionDefault() {
+  char tmpl[] = "/tmp/sr_dlna_shown_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  mkdir((r + "/DLNA").c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/DLNA/a.mp3");
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 a music folder shown as "DLNA"
+  CHECK(lib.folders().size() == 2 && !lib.folders()[1].isDlna() && lib.folders()[1].shown == "DLNA");
+  if (lib.folders().size() != 2) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+  CHECK(!lib.addDlnaFolder(""));
+  CHECK(!lib.addDlnaFolder("DLNA"));
+  CHECK(!lib.addDlnaFolder());
+  CHECK(lib.folders().size() == 2);
+  CHECK(lib.addDlnaFolder("Living Room"));
+  CHECK(lib.folders().size() == 3 && lib.folders()[2].isDlna() && lib.folders()[2].shown == "Living Room");
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
+// A library already at kMaxFolders (here: Spotify + 15 music folders) rejects the
+// DLNA folder without mutating the list.
+static void testDlnaFolderFull() {
+  char tmpl[] = "/tmp/sr_dlna_full_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  for (int i = 0; i + 1 < int(MusicLibrary::kMaxFolders); ++i) {
+    const std::string dir = r + "/F" + std::to_string(i);
+    mkdir(dir.c_str(), 0777);
+    copyFile(g_assets + "/a.mp3", dir + "/a.mp3");
+  }
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});
+  CHECK(lib.folders().size() == MusicLibrary::kMaxFolders);
+  CHECK(!lib.addDlnaFolder("DLNA"));
+  CHECK(!lib.addDlnaFolder("Living Room"));
+  CHECK(lib.folders().size() == MusicLibrary::kMaxFolders);
+  for (const auto& f : lib.folders()) CHECK(!f.isDlna());
+  std::system(("rm -rf '" + root + "'").c_str());
 }
 
 // The DLNA input in the switch: Spotify -> Local -> DLNA -> Spotify by L2+R2, the waiting
@@ -413,7 +465,7 @@ static void testDlnaSwitch() {
 
   MusicLibrary lib;
   lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
-  lib.addDlnaFolder("DLNA");       // 2 DLNA (before FilePlayer sizes its places)
+  CHECK(lib.addDlnaFolder("DLNA"));  // 2 DLNA (before FilePlayer sizes its places)
   CHECK(lib.folders().size() == 3 && lib.folders()[2].isDlna());
   if (lib.folders().size() != 3) {
     std::system(("rm -rf '" + root + "'").c_str());
@@ -557,6 +609,8 @@ int main(int argc, char** argv) {
   testSwitch(r);
   testSpotifyStates(r);
   testDlnaLibrary(r);
+  testDlnaShownCollisionDefault();
+  testDlnaFolderFull();
   testDlnaSwitch();
   std::system(("rm -rf '" + r.substr(0, r.rfind('/')) + "'").c_str());
   if (g_fail) {

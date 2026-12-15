@@ -64,12 +64,37 @@ struct StreamingMp3::Impl {
   // attempt starts by rewinding our cursor; drmp3_init zeroes its own state
   // and frees its scratch buffer on the way out, so retrying is safe.
   bool ensureInit() {
+    if (failed_) return false;
     if (inited_) return true;
     cursor_ = 0;  // buffer still holds the stream from its start (no compaction before init)
     const drmp3_bool32 ok = drmp3_init(&mp3_, &Impl::onRead, &Impl::onSeek, nullptr, nullptr, this, nullptr);
     if (!ok) return false;
     inited_ = true;
     return true;
+  }
+
+  static constexpr size_t kMaxId3TagBytes = 4 * 1024 * 1024;
+  static constexpr size_t kPreInitSearchBytes = 256 * 1024;
+
+  // If the buffered stream starts with a well-formed ID3v2 header, returns
+  // true and sets tagSize to 10 + synchsafe size (+10 for a footer). A
+  // partial (<10 bytes) or ill-formed header is not an ID3v2 tag (size 0).
+  bool leadingId3TagSize(size_t& tagSize) const {
+    tagSize = 0;
+    if (buf_.size() < 10) return false;
+    if (std::memcmp(buf_.data(), "ID3", 3) != 0) return false;
+    if (buf_[3] >= 0xFF || buf_[4] >= 0xFF) return false;  // version bytes
+    if (buf_[6] >= 0x80 || buf_[7] >= 0x80 || buf_[8] >= 0x80 || buf_[9] >= 0x80) return false;
+    const size_t synchsafe = (size_t(buf_[6]) << 21) | (size_t(buf_[7]) << 14) |
+                             (size_t(buf_[8]) << 7) | size_t(buf_[9]);
+    tagSize = 10 + synchsafe + ((buf_[5] & 0x10) ? 10 : 0);
+    return true;
+  }
+
+  void markFailed() {
+    failed_ = true;
+    buf_.clear();
+    cursor_ = 0;
   }
 
   // Drop bytes dr_mp3 has already copied out of our buffer. Only after a
@@ -87,6 +112,7 @@ struct StreamingMp3::Impl {
   size_t base_ = 0;    // absolute stream offset of buf_[0]
   bool finished_ = false;
   bool inited_ = false;
+  bool failed_ = false;
   drmp3 mp3_{};
 };
 
@@ -99,11 +125,29 @@ StreamingMp3::~StreamingMp3() {
 bool StreamingMp3::push(const void* data, size_t size) {
   if (size == 0) return true;
   if (!data) return false;
+  if (impl_->failed_) return false;
   try {
     const auto* p = static_cast<const uint8_t*>(data);
     impl_->buf_.insert(impl_->buf_.end(), p, p + size);
   } catch (...) {
+    impl_->markFailed();
     return false;  // allocation failure
+  }
+  if (!impl_->inited_) {
+    size_t id3TagSize = 0;
+    const bool hasId3 = impl_->leadingId3TagSize(id3TagSize);
+    if (hasId3 && id3TagSize > Impl::kMaxId3TagBytes) {
+      impl_->markFailed();
+      return false;
+    }
+    const size_t budget = (hasId3 ? id3TagSize : 0) + Impl::kPreInitSearchBytes;
+    // Past the budget, one init attempt decides: a synced frame inits here
+    // (push-whole-file callers may not have read yet); pure garbage fails
+    // cleanly instead of buffering without bound.
+    if (impl_->buf_.size() > budget && !impl_->ensureInit()) {
+      impl_->markFailed();
+      return false;
+    }
   }
   impl_->compact();
   return true;
@@ -111,6 +155,9 @@ bool StreamingMp3::push(const void* data, size_t size) {
 
 void StreamingMp3::finish() {
   impl_->finished_ = true;
+  if (!impl_->inited_ && !impl_->buf_.empty() && !impl_->ensureInit()) {
+    impl_->markFailed();  // undecodable bytes were fed but never synced a frame
+  }
   // A read() before finish() may have stopped on underrun, which makes
   // dr_mp3 latch atEnd (see read()); clear it so the buffered remainder can
   // still drain. Once drained for real, atEnd latches again and later
@@ -142,6 +189,10 @@ uint32_t StreamingMp3::channels() const {
 
 bool StreamingMp3::ready() const {
   return impl_->ensureInit();
+}
+
+bool StreamingMp3::failed() const {
+  return impl_ && impl_->failed_;
 }
 
 }  // namespace sr::audio

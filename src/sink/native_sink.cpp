@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 
 #include "../art/bc7.hpp"
 #include "../art/cover_art.hpp"
@@ -709,52 +710,59 @@ bool NativeSink::prepare(PcmPipeline& pipe) {
 }
 
 bool NativeSink::start(PcmPipeline& pipe) {
+  if (running_.load()) return true;
   if (!prepare(pipe)) return false;
   running_ = true;
-  if (onInput_)
-    inputThread_ = std::thread([this] {  // wheel commands (e.g. Soloist's next) off the audio thread
-      std::unique_lock<std::mutex> l(inputMu_);
-      while (running_) {
-        inputCv_.wait(l, [this] { return !running_ || !inputQ_.empty(); });
-        while (running_ && !inputQ_.empty()) {
-          const TriggerGesture::Event e = inputQ_.front();
-          inputQ_.pop_front();
+  try {
+    if (onInput_)
+      inputThread_ = std::thread([this] {  // wheel commands (e.g. Soloist's next) off the audio thread
+        std::unique_lock<std::mutex> l(inputMu_);
+        while (running_) {
+          inputCv_.wait(l, [this] { return !running_ || !inputQ_.empty(); });
+          while (running_ && !inputQ_.empty()) {
+            const TriggerGesture::Event e = inputQ_.front();
+            inputQ_.pop_front();
+            l.unlock();
+            onInput_(e);
+            l.lock();
+          }
+        }
+      });
+    if (takeover_ && iconOn_)
+      artThread_ = std::thread([this] {  // cover -> 256x256 -> BC7 in the game's layout, never on the sink thread
+        std::unique_lock<std::mutex> l(artMu_);
+        while (running_) {
+          artCv_.wait(l, [this] { return !running_ || artPending_; });
+          if (!running_) break;
+          std::vector<uint8_t> in;
+          in.swap(artIn_);
+          artPending_ = false;
           l.unlock();
-          onInput_(e);
+          std::shared_ptr<const std::vector<uint8_t>> pic;
+          if (!in.empty()) {
+            std::vector<uint8_t> big(size_t(bc7::kIconSide) * bc7::kIconSide * 4);
+            squareResample(in.data(), kIconSize, kIconSize, big.data(), bc7::kIconSide);
+            const double t0 = steadyNow();
+            pic = std::make_shared<const std::vector<uint8_t>>(bc7::encodeIcon(big.data()));
+            logf("native: icon: picture encoded (256x256 BC7) in %.0f ms", (steadyNow() - t0) * 1000);
+          }
           l.lock();
+          art_ = std::move(pic);
+          ++artGen_;
         }
-      }
-    });
-  if (takeover_ && iconOn_)
-    artThread_ = std::thread([this] {  // cover -> 256x256 -> BC7 in the game's layout, never on the sink thread
-      std::unique_lock<std::mutex> l(artMu_);
+      });
+    thread_ = std::thread([this] {
       while (running_) {
-        artCv_.wait(l, [this] { return !running_ || artPending_; });
-        if (!running_) break;
-        std::vector<uint8_t> in;
-        in.swap(artIn_);
-        artPending_ = false;
-        l.unlock();
-        std::shared_ptr<const std::vector<uint8_t>> pic;
-        if (!in.empty()) {
-          std::vector<uint8_t> big(size_t(bc7::kIconSide) * bc7::kIconSide * 4);
-          squareResample(in.data(), kIconSize, kIconSize, big.data(), bc7::kIconSide);
-          const double t0 = steadyNow();
-          pic = std::make_shared<const std::vector<uint8_t>>(bc7::encodeIcon(big.data()));
-          logf("native: icon: picture encoded (256x256 BC7) in %.0f ms", (steadyNow() - t0) * 1000);
-        }
-        l.lock();
-        art_ = std::move(pic);
-        ++artGen_;
+        step(steadyNow());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
+      uninstall();
     });
-  thread_ = std::thread([this] {
-    while (running_) {
-      step(steadyNow());
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    uninstall();
-  });
+  } catch (const std::exception& e) {
+    logf("native: sink thread start failed: %s", e.what());
+    stop();  // join any threads that did start
+    return false;
+  }
   logf("native: sink started, waiting for the game's radio");
   return true;
 }

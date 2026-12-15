@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstring>
@@ -22,12 +23,19 @@ HeartbeatWriteResult writeHeartbeatIfAdvanced(
     const std::function<void(const std::string&)>& logError) {
   if (current == lastWritten) return HeartbeatWriteResult::kSkipped;
 
-  const std::string tmp = path + ".tmp";
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_TRUNC, 0644);
+  // Unique, exclusively created temp in the same directory: a stale symlink
+  // or hardlink at the predictable path + ".tmp" can neither be followed nor
+  // truncated, and concurrent writers cannot clobber each other's temp.
+  static std::atomic<uint64_t> seq{0};
+  const std::string tmp = path + ".tmp." + std::to_string(::getpid()) + "." +
+                          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+  bool created = false;
   int savedErrno = 0;
   if (fd < 0) {
     savedErrno = errno;
   } else {
+    created = true;
     static constexpr char kBeat[] = "ok\n";
     size_t off = 0;
     while (off < sizeof(kBeat) - 1) {
@@ -44,7 +52,7 @@ HeartbeatWriteResult writeHeartbeatIfAdvanced(
   }
   if (fd >= 0) ::close(fd);
   if (savedErrno) {
-    ::unlink(tmp.c_str());
+    if (created) ::unlink(tmp.c_str());
     const bool neverLogged = lastErrorLog == std::chrono::steady_clock::time_point{};
     if (neverLogged || now - lastErrorLog >= std::chrono::seconds(60)) {
       lastErrorLog = now;

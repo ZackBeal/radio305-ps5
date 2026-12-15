@@ -80,6 +80,7 @@ void defaults() {
   assert(d.read(out, 8) == 0);
   assert(d.read(out, 8) == 0);  // stays at end
   assert(!d.ready());
+  assert(!d.failed());  // empty finish is drained, not a failure
   std::puts("defaults: ok");
 }
 
@@ -93,7 +94,63 @@ void garbage() {
   assert(d.read(out, 8) == 0);
   assert(!d.ready());
   assert(d.rate() == 0 && d.channels() == 0);
+  assert(d.failed());  // undecodable bytes at finish()
   std::puts("garbage: ok");
+}
+
+// A 10-byte ID3v2 header claiming `payloadSize` bytes of tag body.
+std::vector<uint8_t> makeId3Header(size_t payloadSize) {
+  std::vector<uint8_t> out = {'I', 'D', '3', 3, 0, 0, 0, 0, 0, 0};
+  out[6] = static_cast<uint8_t>((payloadSize >> 21) & 0x7F);
+  out[7] = static_cast<uint8_t>((payloadSize >> 14) & 0x7F);
+  out[8] = static_cast<uint8_t>((payloadSize >> 7) & 0x7F);
+  out[9] = static_cast<uint8_t>(payloadSize & 0x7F);
+  return out;
+}
+
+// A synthetic ID3v2 tag of exactly `totalSize` bytes (header + zero filler).
+std::vector<uint8_t> makeId3Tag(size_t totalSize) {
+  assert(totalSize >= 10);
+  std::vector<uint8_t> out = makeId3Header(totalSize - 10);
+  out.insert(out.end(), totalSize - 10, uint8_t(0));
+  assert(out.size() == totalSize);
+  return out;
+}
+
+void largeGarbage() {
+  StreamingMp3 d;
+  const std::vector<uint8_t> garbage(512 * 1024, uint8_t(0));  // no frame-sync bytes
+  size_t fed = 0;
+  bool rejected = false;
+  for (size_t off = 0; off < garbage.size(); off += 16384) {
+    const size_t n = std::min<size_t>(16384, garbage.size() - off);
+    if (!d.push(garbage.data() + off, n)) {
+      rejected = true;
+      break;
+    }
+    fed += n;
+  }
+  assert(rejected);
+  assert(fed >= 256 * 1024);        // the full pre-init search budget was allowed
+  assert(fed < garbage.size());    // bounded: stopped well before all input was buffered
+  assert(d.failed());
+  assert(!d.ready());
+  int16_t out[8] = {};
+  assert(d.read(out, 8) == 0);
+  assert(!d.push(garbage.data(), 16));  // stays failed
+  std::puts("largeGarbage: ok");
+}
+
+void oversizedId3() {
+  StreamingMp3 d;
+  const std::vector<uint8_t> header = makeId3Header(5 * 1024 * 1024);  // > 4 MiB cap
+  assert(!d.push(header.data(), header.size()));
+  assert(d.failed());
+  assert(!d.ready());
+  int16_t out[8] = {};
+  assert(d.read(out, 8) == 0);
+  assert(!d.push(header.data(), header.size()));  // stays failed
+  std::puts("oversizedId3: ok");
 }
 
 void tinyPrefix(const std::vector<uint8_t>& bytes) {
@@ -180,8 +237,35 @@ Decoded interleaved(const std::vector<uint8_t>& bytes) {
     if (fin) break;  // read returned 0 after finish(): drained
   }
   assert(d.read(buf.data(), 512) == 0);
+  assert(!d.failed());
   std::printf("interleaved: %zu frames, peak %d\n", got.frames, got.peak);
   return got;
+}
+
+// Offset past a leading ID3v2 tag (if any) so a synthetic tag replaces it
+// cleanly instead of stacking two ID3v2 headers back-to-back.
+size_t leadingId3End(const std::vector<uint8_t>& bytes) {
+  if (bytes.size() < 10 || std::memcmp(bytes.data(), "ID3", 3) != 0) return 0;
+  const size_t sz = (size_t(bytes[6] & 0x7F) << 21) | (size_t(bytes[7] & 0x7F) << 14) |
+                    (size_t(bytes[8] & 0x7F) << 7) | size_t(bytes[9] & 0x7F);
+  const size_t total = 10 + sz + ((bytes[5] & 0x10) ? 10 : 0);
+  return total <= bytes.size() ? total : 0;
+}
+
+// A valid MP3 behind a ~300 KiB synthetic ID3v2 tag (large embedded art
+// territory) still decodes: the tag is skipped, not searched as audio.
+void largeId3Tag(const std::vector<uint8_t>& bytes, const Decoded& plain) {
+  const size_t bodyOff = leadingId3End(bytes);
+  std::vector<uint8_t> prefixed = makeId3Tag(300 * 1024);
+  prefixed.insert(prefixed.end(), bytes.begin() + static_cast<std::ptrdiff_t>(bodyOff), bytes.end());
+  const Decoded got = interleaved(prefixed);  // asserts clean pushes, no failure
+  assert(got.frames > 0 && got.peak > 0);
+  const double drift =
+      std::abs(double(got.frames) - double(plain.frames)) / double(plain.frames);
+  std::printf("largeId3Tag: %zu frames (drift %.3f%%)\n", got.frames, drift * 100.0);
+  assert(drift < 0.01);
+  assert(got.peak > plain.peak / 2 && got.peak < plain.peak * 2);
+  std::puts("largeId3Tag: ok");
 }
 
 }  // namespace
@@ -189,6 +273,8 @@ Decoded interleaved(const std::vector<uint8_t>& bytes) {
 int main(int argc, char** argv) {
   defaults();
   garbage();
+  largeGarbage();
+  oversizedId3();
   std::vector<uint8_t> bytes;
   const std::string path = assetPath(argc, argv);
   if (!readFile(path, bytes)) {
@@ -201,6 +287,7 @@ int main(int argc, char** argv) {
   tinyPrefix(bytes);
   const Decoded a = pushAll(bytes);
   const Decoded b = interleaved(bytes);
+  largeId3Tag(bytes, b);
   assert(a.frames > 0 && a.peak > 0);
   assert(b.frames > 0 && b.peak > 0);
   // Byte-identical output across chunk sizes isn't realistic for a callback-mode

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <utility>
@@ -40,11 +41,17 @@ bool fillRandom(unsigned char* out, size_t len) {
 #endif
 }
 
-// Publish `contents` at `path` via path + ".tmp" + rename (the heartbeat
-// writer's pattern): readers atomically see the complete old or new file.
+// Publish `contents` at `path` via a unique temp in the same directory +
+// rename (the heartbeat writer's pattern): readers atomically see the
+// complete old or new file. The temp name carries pid + a per-process
+// sequence and is created O_EXCL, so a stale symlink/hardlink at the
+// predictable path + ".tmp" is neither followed nor truncated, and
+// concurrent writers cannot clobber each other's temp.
 bool writeFileAtomic(const std::string& path, const std::string& contents) {
-  const std::string tmp = path + ".tmp";
-  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+  static std::atomic<uint64_t> seq{0};
+  const std::string tmp = path + ".tmp." + std::to_string(::getpid()) + "." +
+                          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
   if (fd < 0) return false;
   bool ok = true;
   size_t off = 0;

@@ -328,6 +328,17 @@ static std::string httpGet(int port, const std::string& path) {
   return out;
 }
 
+// Send one raw HTTP request (verbatim) and read the whole response.
+static std::string rawHttp(int port, const std::string& request) {
+  const int fd = connectLoopback(port);
+  if (fd < 0) return {};
+  sendAllFd(fd, request);
+  std::string out;
+  readAll(fd, out);
+  ::close(fd);
+  return out;
+}
+
 static std::string soap(int port, const std::string& action, const std::string& inner) {
   const std::string service = "urn:schemas-upnp-org:service:AVTransport:1";
   const std::string body =
@@ -418,6 +429,7 @@ int main() {
   std::vector<DlnaStatus> statuses;
   std::mutex coverMu;
   std::vector<size_t> coverSizes;
+  std::vector<uint8_t> lastCover;
 
   sr::DlnaConfig cfg;
   cfg.friendlyName = "Test Radio";
@@ -432,10 +444,12 @@ int main() {
                      [&](const std::vector<uint8_t>& rgba) {
                        std::lock_guard<std::mutex> lk(coverMu);
                        coverSizes.push_back(rgba.size());
+                        lastCover = rgba;
                      });
   CHECK(src.start());
   CHECK(src.boundPort() > 0);
   CHECK(src.advertiseIp() == "127.0.0.1");
+  CHECK(src.cover().empty());
   const int port = src.boundPort();
 
   Consumer consumer(pipe);
@@ -482,6 +496,15 @@ int main() {
         if (s == sr::kIconBytes) return true;
       return false;
     }, 3000));
+    {
+      std::vector<uint8_t> seen;
+      {
+        std::lock_guard<std::mutex> lk(coverMu);
+        seen = lastCover;
+      }
+      CHECK(seen.size() == sr::kIconBytes);
+      CHECK(src.cover() == seen);  // cover() replays the fetched art
+    }
     CHECK(waitFor([&]() { return transportState() == "STOPPED"; }));
     CHECK(waitFor([&]() { return src.status().state == DlnaState::Idle; }));
   }
@@ -492,6 +515,7 @@ int main() {
     const std::string meta =
         didl("L16 Track", "Gated Artist", "", "", "http-get:*:audio/L16;rate=48000;channels=2:*");
     CHECK(has(setUri(port, base + "/track.l16", meta), "HTTP/1.1 200 OK"));
+    CHECK(waitFor([&]() { return src.cover().empty(); }));  // no-art URI clears the cache
     CHECK(has(soap(port, "Play", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
     const uint64_t frames0 = consumer.frames.load();
     std::this_thread::sleep_for(400ms);
@@ -527,6 +551,100 @@ int main() {
     const uint64_t stopped1 = consumer.frames.load();
     std::this_thread::sleep_for(200ms);
     CHECK(consumer.frames.load() == stopped1);
+  }
+
+  // Test 5: cover() snapshot repopulates after a no-art URI cleared it.
+  {
+    const std::string meta =
+        didl("Cover Again", "", "", base + "/cover.png", "http-get:*:audio/wav:*");
+    CHECK(has(setUri(port, base + "/track.wav", meta), "HTTP/1.1 200 OK"));
+    CHECK(waitFor([&]() { return src.cover().size() == sr::kIconBytes; }, 3000));
+    std::vector<uint8_t> seen;
+    {
+      std::lock_guard<std::mutex> lk(coverMu);
+      seen = lastCover;
+    }
+    CHECK(seen.size() == sr::kIconBytes);
+    CHECK(src.cover() == seen);
+    const std::string noArt =
+        didl("No Cover", "", "", "", "http-get:*:audio/wav:*");
+    CHECK(has(setUri(port, base + "/track.wav", noArt), "HTTP/1.1 200 OK"));
+    CHECK(waitFor([&]() { return src.cover().empty(); }));
+  }
+
+  // Test 5b: setCallbacks() atomically replays the current status + cover to
+  // the newly attached callbacks (synchronously, exactly once each), and live
+  // callbacks then go to the new recipients.
+  {
+    const std::string meta =
+        didl("Replay Track", "Replay Artist", "", base + "/cover.png",
+             "http-get:*:audio/L16;rate=48000;channels=2:*");
+    CHECK(has(setUri(port, base + "/long.l16", meta), "HTTP/1.1 200 OK"));
+    CHECK(has(soap(port, "Play", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
+    CHECK(waitFor([&]() { return src.cover().size() == sr::kIconBytes; }, 3000));
+    CHECK(has(soap(port, "Pause", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
+    CHECK(waitFor([&]() { return src.status().state == DlnaState::Paused; }));
+
+    std::mutex replayMu;
+    std::vector<DlnaStatus> replayStatuses;
+    std::vector<uint8_t> replayCover;
+    int replayCoverCalls = 0;
+    src.setCallbacks(
+        [&](const DlnaStatus& st) {
+          std::lock_guard<std::mutex> lk(replayMu);
+          replayStatuses.push_back(st);
+        },
+        [&](const std::vector<uint8_t>& rgba) {
+          std::lock_guard<std::mutex> lk(replayMu);
+          replayCover = rgba;
+          ++replayCoverCalls;
+        });
+    // Replay is synchronous: both must already have arrived, with no wait.
+    std::vector<uint8_t> replayedCover;
+    {
+      std::lock_guard<std::mutex> lk(replayMu);
+      CHECK(replayStatuses.size() == 1);
+      if (replayStatuses.size() == 1) {
+        CHECK(replayStatuses[0].state == DlnaState::Paused);
+        CHECK(replayStatuses[0].title == "Replay Track");
+        CHECK(replayStatuses[0].artist == "Replay Artist");
+      }
+      CHECK(replayCoverCalls == 1);
+      replayedCover = replayCover;
+    }
+    CHECK(replayedCover == src.cover());
+    CHECK(waitFor([&]() {
+      std::lock_guard<std::mutex> lk(replayMu);
+      return replayCover.size() == sr::kIconBytes;
+    }));
+    // Live delivery now reaches the new callbacks too.
+    CHECK(has(soap(port, "Stop", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
+    CHECK(waitFor([&]() {
+      std::lock_guard<std::mutex> lk(replayMu);
+      for (const auto& st : replayStatuses)
+        if (st.state == DlnaState::Idle) return true;
+      return false;
+    }));
+  }
+
+  // Test 6: malformed Content-Length values get a 400; spaces/tabs around a
+  // valid value are accepted.
+  {
+    const char* badValues[] = {"-1",         "+5",      "",        "12x",
+                               "1 2",        "200000",  "999999999999999999999999999999"};
+    for (const char* bad : badValues) {
+      const std::string req =
+          "POST /AVTransport/control HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          "Content-Type: text/xml\r\nContent-Length: " +
+          std::string(bad) + "\r\nConnection: close\r\n\r\n{}";
+      const std::string resp = rawHttp(port, req);
+      CHECK(has(resp, "400"));
+      CHECK(has(resp, "Bad Request"));
+    }
+    const std::string okResp = rawHttp(
+        port, "GET /desc.xml HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \t 0 \t\r\n"
+              "Connection: close\r\n\r\n");
+    CHECK(has(okResp, "HTTP/1.1 200 OK"));
   }
 
   {

@@ -99,6 +99,36 @@ int main() {
     CHECK(mtimeOf(path, m3) && m1 < m3);
   }
 
+  // A pre-existing symlink at the old predictable path + ".tmp" must not
+  // break the beat: the unique O_EXCL temp ignores it, the link target is
+  // left untouched, and the symlink itself stays in place.
+  {
+    const std::string beatPath = dir + "/heartbeat-symlink";
+    const std::string victim = dir + "/heartbeat-victim";
+    FILE* f = std::fopen(victim.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f) {
+      std::fputs("victim\n", f);
+      std::fclose(f);
+    }
+    CHECK(::symlink(victim.c_str(), (beatPath + ".tmp").c_str()) == 0);
+    std::vector<std::string> logs;
+    const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
+    uint64_t last = 0;
+    auto lastErr = std::chrono::steady_clock::time_point{};
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(writeHeartbeatIfAdvanced(beatPath, 1, last, lastErr, t0, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(writeHeartbeatIfAdvanced(beatPath, 2, last, lastErr, t0 + 1s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(readAll(beatPath) == "ok\n");
+    CHECK(readAll(victim) == "victim\n");  // never followed or truncated
+    CHECK(logs.empty());
+    struct stat st {};
+    CHECK(::lstat((beatPath + ".tmp").c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(::unlink(beatPath.c_str()) == 0);
+    CHECK(::unlink((beatPath + ".tmp").c_str()) == 0);
+    CHECK(::unlink(victim.c_str()) == 0);
+  }
+
   // ENOENT directory: error, no crash, logged once per 60 s (mock logger).
   {
     const std::string bad = dir + "/missing/heartbeat";

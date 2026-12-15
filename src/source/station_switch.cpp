@@ -3,6 +3,7 @@
 #include "station_switch.hpp"
 
 #include <cstdio>
+#include <exception>
 
 #include "../art/cover_art.hpp"
 #include "../art/no_artwork.hpp"
@@ -16,7 +17,16 @@ StationSwitch::StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipe
                              std::string spotifyCoverPath)
     : lib_(lib), files_(files), pipe_(pipe), outs_(std::move(outs)), display_(std::move(display)), gains_(gains),
       spotifyCoverPath_(std::move(spotifyCoverPath)) {
-  if (display_.folderPicture) artThread_ = std::thread(&StationSwitch::runArt, this);
+  if (display_.folderPicture) {
+    try {
+      artThread_ = std::thread(&StationSwitch::runArt, this);
+    } catch (const std::exception& e) {
+      // Degrade gracefully without the async cover lookup thread: artThread_
+      // stays default-constructed (not joinable), so ~StationSwitch() and
+      // every joinable() check on the other paths remain safe.
+      logf("station_switch: cannot start the art thread (%s): continuing without async cover lookup", e.what());
+    }
+  }
 }
 
 StationSwitch::~StationSwitch() {

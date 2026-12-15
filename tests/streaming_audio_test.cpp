@@ -255,6 +255,7 @@ void garbageFallback() {
   assert(d.format() == StreamFormat::Mp3);  // fell back after 16 bytes
   assert(drainAll(d).empty());
   assert(!d.ready());
+  assert(d.failed());  // sniffed garbage fed to MP3 fails, and propagates
   std::puts("garbageFallback: ok");
 }
 
@@ -555,6 +556,63 @@ void l16TrailingByte() {
   std::puts("l16: ok");
 }
 
+// A 10-byte ID3v2 header claiming `payloadSize` bytes of tag body.
+std::vector<uint8_t> makeId3Header(size_t payloadSize) {
+  std::vector<uint8_t> out = {'I', 'D', '3', 3, 0, 0, 0, 0, 0, 0};
+  out[6] = static_cast<uint8_t>((payloadSize >> 21) & 0x7F);
+  out[7] = static_cast<uint8_t>((payloadSize >> 14) & 0x7F);
+  out[8] = static_cast<uint8_t>((payloadSize >> 7) & 0x7F);
+  out[9] = static_cast<uint8_t>(payloadSize & 0x7F);
+  return out;
+}
+
+// A synthetic ID3v2 tag of exactly `totalSize` bytes (header + zero filler).
+std::vector<uint8_t> makeId3Tag(size_t totalSize) {
+  assert(totalSize >= 10);
+  std::vector<uint8_t> out = makeId3Header(totalSize - 10);
+  out.insert(out.end(), totalSize - 10, uint8_t(0));
+  return out;
+}
+
+void mp3FailurePropagation() {
+  // (i) Over-budget garbage fed as MP3 fails cleanly and propagates.
+  {
+    StreamingAudio d("audio/mpeg");
+    const std::vector<uint8_t> garbage(512 * 1024, uint8_t(0));  // no frame-sync bytes
+    size_t fed = 0;
+    for (size_t off = 0; off < garbage.size() && !d.failed();) {
+      const size_t n = std::min<size_t>(65536, garbage.size() - off);
+      d.push(garbage.data() + off, n);
+      fed += n;
+      off += n;
+    }
+    assert(d.failed());
+    assert(fed < garbage.size());  // bounded: rejected before all input was consumed
+    assert(!d.ready());
+    int16_t out[4] = {};
+    assert(d.read(out, 4) == 0);
+  }
+  // (ii) An oversized (>4 MiB) ID3v2 header, sniffed as MP3, fails at once.
+  {
+    StreamingAudio d;
+    const std::vector<uint8_t> header = makeId3Header(5 * 1024 * 1024);
+    d.push(header.data(), header.size());
+    assert(d.failed());
+    assert(!d.ready());
+  }
+  // Small garbage is under budget until finish(), then fails and propagates.
+  {
+    StreamingAudio d("audio/mpeg");
+    const char junk[] = "this is not mp3 at all, nope nope";
+    d.push(reinterpret_cast<const uint8_t*>(junk), sizeof(junk) - 1);
+    assert(!d.failed());
+    assert(drainAll(d).empty());
+    assert(d.failed());
+    assert(!d.ready());
+  }
+  std::puts("mp3FailurePropagation: ok");
+}
+
 struct Mp3Stats {
   std::size_t frames = 0;
   int peak = 0;
@@ -604,6 +662,29 @@ void mp3FileTest(const std::string& path) {
     d.finish();
     sniffed = drainMp3(d);
   }
+  // (iii) The same MP3 behind a ~300 KiB synthetic ID3v2 tag still decodes
+  // (replace any existing ID3v2 header so Xing/LAME gapless metadata stays intact).
+  Mp3Stats prefixed;
+  {
+    size_t bodyOff = 0;
+    if (bytes.size() >= 10 && std::memcmp(bytes.data(), "ID3", 3) == 0) {
+      const size_t sz = (size_t(bytes[6] & 0x7F) << 21) | (size_t(bytes[7] & 0x7F) << 14) |
+                        (size_t(bytes[8] & 0x7F) << 7) | size_t(bytes[9] & 0x7F);
+      const size_t total = 10 + sz + ((bytes[5] & 0x10) ? 10 : 0);
+      if (total <= bytes.size()) bodyOff = total;
+    }
+    std::vector<uint8_t> withTag = makeId3Tag(300 * 1024);
+    withTag.insert(withTag.end(), bytes.begin() + static_cast<std::ptrdiff_t>(bodyOff), bytes.end());
+    StreamingAudio d("audio/mpeg");
+    pushChunked(d, withTag, 65536);
+    assert(d.ready() && !d.failed() && d.rate() > 0);
+    d.finish();
+    assert(!d.failed());
+    prefixed = drainMp3(d);
+  }
+  assert(prefixed.frames > 0 && prefixed.peak > 0);
+  assert(std::abs(double(prefixed.frames) - double(hinted.frames)) / double(hinted.frames) <
+         0.01);
   assert(hinted.frames > 0 && hinted.peak > 0);
   assert(sniffed.frames > 0 && sniffed.peak > 0);
   const double drift =
@@ -617,6 +698,7 @@ void mp3FileTest(const std::string& path) {
 int main(int argc, char** argv) {
   hintSelection();
   garbageFallback();
+  mp3FailurePropagation();
   wav16Stereo();
   wav16Mono();
   wav24Stereo();

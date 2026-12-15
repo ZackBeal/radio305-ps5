@@ -26,15 +26,19 @@ int main() {
   const std::string uuid = "uuid:11111111-2222-3333-4444-555555555555";
   const std::string loc = "http://192.168.1.50:49200/desc.xml";
   const std::string mediaRenderer = "urn:schemas-upnp-org:device:MediaRenderer:1";
+  const std::string avTransport = "urn:schemas-upnp-org:service:AVTransport:1";
+  const std::string connectionManager = "urn:schemas-upnp-org:service:ConnectionManager:1";
+  const std::string renderingControl = "urn:schemas-upnp-org:service:RenderingControl:1";
+  const std::string services[3] = {avTransport, connectionManager, renderingControl};
   SsdpConfig cfg;
   cfg.uuid = uuid;
   cfg.friendlyName = "Radio 305";
   cfg.descriptionUrl = loc;
   const Ssdp ssdp(cfg);
 
-  // Alive: three packets, rootdevice first, exact wire format.
+  // Alive: six packets, rootdevice first, exact wire format.
   const auto alive = ssdp.alivePackets();
-  CHECK(alive.size() == 3);
+  CHECK(alive.size() == 6);
   CHECK(alive[0].body ==
         "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: " + loc +
             "\r\nNT: upnp:rootdevice\r\nNTS: ssdp:alive\r\nSERVER: Linux/5.0 UPnP/1.0 Radio305/0.1\r\nUSN: " + uuid +
@@ -45,10 +49,17 @@ int main() {
   CHECK(has(alive[2].body, "NT: " + mediaRenderer + "\r\n") &&
         has(alive[2].body, "USN: " + uuid + "::" + mediaRenderer + "\r\n") &&
         has(alive[2].body, "LOCATION: " + loc + "\r\n"));
+  // The three UPnP 1.0 services follow, each USN = uuid + "::" + serviceType.
+  for (size_t i = 0; i < 3; ++i) {
+    CHECK(has(alive[3 + i].body, "NT: " + services[i] + "\r\n") &&
+          has(alive[3 + i].body, "USN: " + uuid + "::" + services[i] + "\r\n") &&
+          has(alive[3 + i].body, "LOCATION: " + loc + "\r\n") &&
+          has(alive[3 + i].body, "NTS: ssdp:alive\r\n"));
+  }
 
   // Byebye: same NT/USN pairing, no CACHE-CONTROL/LOCATION/SERVER.
   const auto byebye = ssdp.byebyePackets();
-  CHECK(byebye.size() == 3);
+  CHECK(byebye.size() == 6);
   CHECK(byebye[2].body ==
         "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nNT: " + mediaRenderer +
             "\r\nNTS: ssdp:byebye\r\nUSN: " + uuid + "::" + mediaRenderer + "\r\n\r\n");
@@ -59,14 +70,22 @@ int main() {
   }
   CHECK(has(byebye[0].body, "NT: upnp:rootdevice\r\n") && has(byebye[0].body, "USN: " + uuid + "::upnp:rootdevice\r\n"));
   CHECK(has(byebye[1].body, "NT: " + uuid + "\r\n") && has(byebye[1].body, "USN: " + uuid + "\r\n"));
+  for (size_t i = 0; i < 3; ++i) {
+    CHECK(has(byebye[3 + i].body, "NT: " + services[i] + "\r\n") &&
+          has(byebye[3 + i].body, "USN: " + uuid + "::" + services[i] + "\r\n"));
+  }
 
   // M-SEARCH ssdp:all: one reply per advertised NT, ST = that NT.
   const auto all = ssdp.onSearch(search("ST: ssdp:all"));
-  CHECK(all.size() == 3);
+  CHECK(all.size() == 6);
   CHECK(has(all[0].body, "ST: upnp:rootdevice\r\n") && has(all[0].body, "USN: " + uuid + "::upnp:rootdevice\r\n"));
   CHECK(has(all[1].body, "ST: " + uuid + "\r\n") && has(all[1].body, "USN: " + uuid + "\r\n"));
   CHECK(has(all[2].body, "ST: " + mediaRenderer + "\r\n") &&
         has(all[2].body, "USN: " + uuid + "::" + mediaRenderer + "\r\n"));
+  for (size_t i = 0; i < 3; ++i) {
+    CHECK(has(all[3 + i].body, "ST: " + services[i] + "\r\n") &&
+          has(all[3 + i].body, "USN: " + uuid + "::" + services[i] + "\r\n"));
+  }
   for (const auto& p : all) {
     CHECK(has(p.body, "HTTP/1.1 200 OK\r\n") && has(p.body, "LOCATION: " + loc + "\r\n") &&
           has(p.body, "CACHE-CONTROL: max-age=1800\r\n") && has(p.body, "EXT:\r\n") &&
@@ -86,6 +105,18 @@ int main() {
   const auto self = ssdp.onSearch(search("ST: " + uuid));
   CHECK(self.size() == 1 && has(self[0].body, "ST: " + uuid + "\r\n") && has(self[0].body, "USN: " + uuid + "\r\n"));
 
+  // Exact ST match for each service type: one reply, ST = the service type
+  // and USN = uuid + "::" + serviceType.
+  for (const std::string& svc : services) {
+    const auto one = ssdp.onSearch(search("ST: " + svc));
+    CHECK(one.size() == 1);
+    if (one.size() == 1) {
+      CHECK(has(one[0].body, "ST: " + svc + "\r\n"));
+      CHECK(has(one[0].body, "USN: " + uuid + "::" + svc + "\r\n"));
+      CHECK(has(one[0].body, "LOCATION: " + loc + "\r\n"));
+    }
+  }
+
   // Not for us: wrong/missing/unquoted MAN, an ST we don't advertise, no ST,
   // a wrong first line, and garbage.
   CHECK(ssdp.onSearch(search("ST: ssdp:all", "MAN: \"ssdp:other\"\r\n")).empty());
@@ -99,7 +130,7 @@ int main() {
 
   // Header names are case-insensitive; values are trimmed.
   const auto lower = ssdp.onSearch(search("st: ssdp:all", "man:   \"ssdp:discover\"  \r\n"));
-  CHECK(lower.size() == 3);
+  CHECK(lower.size() == 6);
   const auto mixed = ssdp.onSearch(search("St:\tupnp:rootdevice"));
   CHECK(mixed.size() == 1 && has(mixed[0].body, "ST: upnp:rootdevice\r\n"));
 

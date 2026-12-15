@@ -13,6 +13,9 @@ constexpr const char* kServer = "Linux/5.0 UPnP/1.0 Radio305/0.1";
 constexpr const char* kMulticastHost = "239.255.255.250:1900";
 constexpr const char* kRootDevice = "upnp:rootdevice";
 constexpr const char* kMediaRenderer = "urn:schemas-upnp-org:device:MediaRenderer:1";
+constexpr const char* kAvTransport = "urn:schemas-upnp-org:service:AVTransport:1";
+constexpr const char* kConnectionManager = "urn:schemas-upnp-org:service:ConnectionManager:1";
+constexpr const char* kRenderingControl = "urn:schemas-upnp-org:service:RenderingControl:1";
 constexpr const char* kDiscovered = "\"ssdp:discover\"";
 
 // One advertised notification type and the USN that goes with it.
@@ -26,6 +29,9 @@ std::vector<NtUsn> advertised(const SsdpConfig& cfg) {
       {kRootDevice, cfg.uuid + "::" + kRootDevice},
       {cfg.uuid, cfg.uuid},
       {kMediaRenderer, cfg.uuid + "::" + kMediaRenderer},
+      {kAvTransport, cfg.uuid + "::" + kAvTransport},
+      {kConnectionManager, cfg.uuid + "::" + kConnectionManager},
+      {kRenderingControl, cfg.uuid + "::" + kRenderingControl},
   };
 }
 

@@ -66,6 +66,7 @@ class StreamingAudio {
   bool sniffing_ = true;
   bool finished_ = false;
   bool failed_ = false;
+  bool mp3Fed_ = false;  // any bytes fed to mp3_ (distinguishes empty finish)
   uint32_t rate_ = 0;      // WAV and L16; MP3 values come from mp3_ below
   uint32_t channels_ = 0;  // WAV and L16; MP3 values come from mp3_ below
 

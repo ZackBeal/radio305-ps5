@@ -37,6 +37,11 @@ class StreamingMp3 {
   // True once a complete MP3 frame header has been successfully parsed.
   bool ready() const;
 
+  // True after an unrecoverable failure: an oversized ID3v2 tag, the
+  // pre-init search budget exhausted without syncing a frame, allocation
+  // failure, or finish() with undecodable buffered bytes.
+  bool failed() const;
+
  private:
   // Use PIMPL to keep dr_mp3.h out of the header.
   struct Impl;

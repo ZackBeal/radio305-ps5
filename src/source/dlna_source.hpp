@@ -74,7 +74,15 @@ class DlnaSource final : public Controllable {
 
   int boundPort() const { return boundPort_.load(); }
   std::string advertiseIp() const;
+  // Atomically attaches callbacks and replays the current status (if not
+  // Idle) and cover (if any) to them, serialized against live callbacks via
+  // cbMu_ so no live invocation can interleave with the replay. The
+  // constructor's callbacks remain for tests / non-native callers.
+  void setCallbacks(StatusFn onStatus, CoverFn onCover);
   DlnaStatus status() const;
+  // Snapshot of the last decoded cover art (128x128 RGBA, empty if none), so
+  // a caller attaching late can replay an early cover just like status().
+  std::vector<uint8_t> cover() const;
 
  private:
   struct Listener final : sr::dlna::avtransport::Listener {
@@ -99,28 +107,35 @@ class DlnaSource final : public Controllable {
   void stopArt();        // signal + cancel fetcher + join (never under mu_)
   void startArtFetch(std::string url);
   DlnaStatus snapshotStatus() const;
-  // Sets status_ under mu_, returns the snapshot to notify with (call
-  // notifyStatus after releasing mu_).
+  // Sets status_ under mu_ (bumping statusSeq_ and writing it to seqOut),
+  // returns the snapshot to notify with (call notifyStatus after releasing mu_).
   DlnaStatus applyStatus(DlnaState state, const std::string& title, const std::string& artist,
-                         const std::string& album, const std::string& artUri);
-  void notifyStatus(const DlnaStatus& st);
-  void notifyCoverClear();
+                         const std::string& album, const std::string& artUri, uint64_t& seqOut);
+  void notifyStatus(const DlnaStatus& st, uint64_t seq);
+  void notifyCover(const std::vector<uint8_t>& rgba, uint64_t seq);
 
   DlnaConfig cfg_;
   PcmPipeline& pipe_;
+  std::mutex cbMu_;  // guards onStatus_/onCover_ and serializes their invocation
   StatusFn onStatus_;
   CoverFn onCover_;
+  uint64_t deliveredStatusSeq_ = 0;  // guarded by cbMu_
+  uint64_t deliveredCoverSeq_ = 0;   // guarded by cbMu_
   std::string uuid_;           // normalised "uuid:..." form
-  std::string advertiseIp_;    // detected in start()
+  mutable std::mutex advertiseMu_;  // guards advertiseIp_
+  std::string advertiseIp_;    // detected in start(), updated by ssdpLoop()
 
   Listener listener_;
   std::unique_ptr<sr::dlna::Renderer> renderer_;
   std::unique_ptr<sr::dlna::Ssdp> ssdp_;
 
-  mutable std::mutex mu_;      // guards status_, uri_, didlMeta_
+  mutable std::mutex mu_;      // guards status_, uri_, didlMeta_, cover_
   DlnaStatus status_;
   std::string uri_;
   sr::dlna::didl::TrackMeta didlMeta_;
+  std::vector<uint8_t> cover_;  // last decoded cover art RGBA (empty = none)
+  uint64_t statusSeq_ = 0;      // guarded by mu_
+  uint64_t coverSeq_ = 0;       // guarded by mu_
 
   std::atomic<bool> active_{false};
   std::atomic<bool> stopping_{false};

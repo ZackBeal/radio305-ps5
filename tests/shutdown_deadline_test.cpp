@@ -306,6 +306,39 @@ int main() {
     }
   }
 
+  // ---- pre-existing symlink at path + ".tmp" must not break publication ----
+  // The unique O_EXCL temp ignores the predictable name: beginRun/publishStopIntent
+  // still publish, the link target is left untouched.
+  {
+    char tmpl[] = "/tmp/opencode/shutdown_deadline_symlink_XXXXXX";
+    const char* dirC = ::mkdtemp(tmpl);
+    CHECK(dirC != nullptr);
+    if (dirC) {
+      const std::string dir = dirC;
+      const std::string pidPath = dir + "/pid";
+      const std::string intentPath = dir + "/stop-intent";
+      const std::string victim = dir + "/victim";
+      CHECK(writeAll(victim, "victim\n"));
+      CHECK(::symlink(victim.c_str(), (pidPath + ".tmp").c_str()) == 0);
+      CHECK(::symlink(victim.c_str(), (intentPath + ".tmp").c_str()) == 0);
+      RunIdentity run{};
+      CHECK(beginRun(pidPath, intentPath, run));
+      sr_stop_intent_t fromPid{};
+      CHECK(parseOk(readAll(pidPath), &fromPid) && sr_stop_intent_matches(&fromPid, &run));
+      CHECK(readAll(victim) == "victim\n");
+      struct stat st {};
+      CHECK(::lstat((pidPath + ".tmp").c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+      // Fresh link at the intent's predictable temp, then publish the intent
+      // (beginRun unlinked the first one as stale-temp cleanup).
+      CHECK(::symlink(victim.c_str(), (intentPath + ".tmp").c_str()) == 0);
+      CHECK(publishStopIntent(intentPath, run));
+      sr_stop_intent_t fromIntent{};
+      CHECK(parseOk(readAll(intentPath), &fromIntent) && sr_stop_intent_matches(&fromIntent, &run));
+      CHECK(readAll(victim) == "victim\n");
+      CHECK(::lstat((intentPath + ".tmp").c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+    }
+  }
+
   // ---- deadline in-process: arm/disarm/stop state machine ----
   {
     ShutdownDeadline d(150ms);
