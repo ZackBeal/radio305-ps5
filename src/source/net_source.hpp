@@ -48,7 +48,8 @@ class NetSource final : public Controllable {
   std::atomic<bool> muted{false};
 
  private:
-  void serve(int fd, PcmPipeline& pipe, const std::atomic<bool>& running);
+  // Returns true if superseded by a pending connection on ls, false on EOF/error/stop.
+  bool serve(int ls, int fd, PcmPipeline& pipe, const std::atomic<bool>& running);
   void handle(uint8_t type, std::vector<uint8_t>& body, PcmPipeline& pipe);
   void send(const char* line);
 

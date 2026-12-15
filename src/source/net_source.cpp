@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 #include <string>
 
@@ -19,20 +20,34 @@ namespace sr {
 
 namespace {
 
-// Reads exactly n bytes; false on EOF/error/stop. Polls so `running` is honoured.
-bool readFull(int fd, uint8_t* p, size_t n, const std::atomic<bool>& running) {
+enum class ReadStatus { Ok, Eof, Superseded };
+
+// Reads exactly n bytes; Eof on EOF/error/stop, Superseded when a new client is
+// pending on the listening socket (checked first, so a partial frame from the old
+// client is discarded cleanly and never mixed with the new client's). Polls so
+// `running` is honoured.
+ReadStatus readFull(int ls, int fd, uint8_t* p, size_t n, const std::atomic<bool>& running) {
   while (n > 0) {
-    pollfd pf{fd, POLLIN, 0};
-    const int pr = poll(&pf, 1, 250);
-    if (!running) return false;
+    pollfd pf[2] = {{ls, POLLIN, 0}, {fd, POLLIN, 0}};
+    const int pr = poll(pf, 2, 250);
+    if (!running) return ReadStatus::Eof;
     if (pr == 0) continue;
-    if (pr < 0) return false;
-    const ssize_t r = recv(fd, p, n, 0);
-    if (r <= 0) return false;
-    p += r;
-    n -= size_t(r);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return ReadStatus::Eof;
+    }
+    if (pf[0].revents & POLLIN) return ReadStatus::Superseded;
+    if (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return ReadStatus::Eof;
+    if (pf[1].revents & (POLLERR | POLLNVAL)) return ReadStatus::Eof;
+    if (pf[1].revents & (POLLIN | POLLHUP)) {
+      const ssize_t r = recv(fd, p, n, 0);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) return ReadStatus::Eof;
+      p += r;
+      n -= size_t(r);
+    }
   }
-  return true;
+  return ReadStatus::Ok;
 }
 
 std::vector<std::string> splitLines(const std::vector<uint8_t>& b) {
@@ -108,20 +123,28 @@ void NetSource::handle(uint8_t type, std::vector<uint8_t>& body, PcmPipeline& pi
   }
 }
 
-void NetSource::serve(int fd, PcmPipeline& pipe, const std::atomic<bool>& running) {
+bool NetSource::serve(int ls, int fd, PcmPipeline& pipe, const std::atomic<bool>& running) {
   std::vector<uint8_t> body;
   uint8_t hdr[5];
-  while (running && readFull(fd, hdr, 5, running)) {
+  while (running) {
+    const ReadStatus hs = readFull(ls, fd, hdr, 5, running);
+    if (hs == ReadStatus::Superseded) return true;
+    if (hs == ReadStatus::Eof) return false;
     uint32_t len;
     std::memcpy(&len, hdr + 1, 4);  // little-endian on both PS5 and x86
     if (len > kMaxFrame) {
       logf("net: frame too large (%u), dropping client", len);
-      return;
+      return false;
     }
     body.resize(len);
-    if (len && !readFull(fd, body.data(), len, running)) return;
+    if (len) {
+      const ReadStatus bs = readFull(ls, fd, body.data(), len, running);
+      if (bs == ReadStatus::Superseded) return true;
+      if (bs == ReadStatus::Eof) return false;
+    }
     handle(hdr[0], body, pipe);
   }
+  return false;
 }
 
 void NetSource::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
@@ -132,7 +155,7 @@ void NetSource::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
   a.sin_family = AF_INET;
   a.sin_port = htons(port_);
   if (ls < 0 || inet_pton(AF_INET, bindAddress_.c_str(), &a.sin_addr) != 1 ||
-      bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || listen(ls, 1) < 0) {
+      bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || listen(ls, 4) < 0) {
     logf("net: cannot listen on %s:%u", bindAddress_.c_str(), port_);
     if (ls >= 0) close(ls);
     return;
@@ -140,11 +163,20 @@ void NetSource::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
   logf("net: waiting for audio on %s:%u", bindAddress_.c_str(), port_);
   while (running) {
     pollfd pf{ls, POLLIN, 0};
-    if (poll(&pf, 1, 250) <= 0) continue;
+    const int pr = poll(&pf, 1, 250);
+    if ((pr < 0 && errno != EINTR) || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+      logf("net: listen socket error, stopping");
+      break;
+    }
+    if (pr <= 0) continue;
     sockaddr_in peer{};
     socklen_t pl = sizeof peer;
     const int fd = accept(ls, reinterpret_cast<sockaddr*>(&peer), &pl);
-    if (fd < 0) continue;
+    if (fd < 0) {
+      if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED)
+        poll(nullptr, 0, 50);
+      continue;
+    }
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     char ip[INET_ADDRSTRLEN] = "?";
     inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof ip);
@@ -155,14 +187,20 @@ void NetSource::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
     }
     carry_.clear();
     pipe.requestFlush();
-    serve(fd, pipe, running);
+    const bool superseded = serve(ls, fd, pipe, running);
     {
       std::lock_guard<std::mutex> lk(fdMx_);
       clientFd_ = -1;
     }
     close(fd);
-    logf("net: bridge disconnected (%llu frames dropped so far)",
-         static_cast<unsigned long long>(dropped_.load()));
+    carry_.clear();
+    if (superseded) {
+      logf("net: bridge superseded by a new connection (%llu frames dropped so far)",
+           static_cast<unsigned long long>(dropped_.load()));
+    } else {
+      logf("net: bridge disconnected (%llu frames dropped so far)",
+           static_cast<unsigned long long>(dropped_.load()));
+    }
   }
   close(ls);
 }
