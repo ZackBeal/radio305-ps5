@@ -123,7 +123,7 @@ std::string avTransportScpd() {
 }
 
 std::string connectionManagerScpd() {
-  return R"XML(<?xml version="1.0" encoding="utf-8"?>
+  std::string out = R"XML(<?xml version="1.0" encoding="utf-8"?>
 <scpd xmlns="urn:schemas-upnp-org:service-1-0">
 <specVersion><major>1</major><minor>0</minor></specVersion>
 <actionList>
@@ -149,7 +149,9 @@ std::string connectionManagerScpd() {
 </actionList>
 <serviceStateTable>
 <stateVariable sendEvents="no"><name>SourceProtocolInfo</name><dataType>string</dataType><defaultValue></defaultValue></stateVariable>
-<stateVariable sendEvents="no"><name>SinkProtocolInfo</name><dataType>string</dataType><defaultValue>http-get:*:audio/wav:*,http-get:*:audio/L16:*,http-get:*:audio/x-wav:*</defaultValue></stateVariable>
+<stateVariable sendEvents="no"><name>SinkProtocolInfo</name><dataType>string</dataType><defaultValue>)XML";
+  out += kSinkProtocolInfo;
+  out += R"XML(</defaultValue></stateVariable>
 <stateVariable sendEvents="yes"><name>CurrentConnectionIDs</name><dataType>string</dataType><defaultValue>0</defaultValue></stateVariable>
 <stateVariable sendEvents="no"><name>A_ARG_TYPE_InstanceID</name><dataType>ui4</dataType><defaultValue>0</defaultValue></stateVariable>
 <stateVariable sendEvents="no"><name>A_ARG_TYPE_ConnectionID</name><dataType>i4</dataType><defaultValue>0</defaultValue></stateVariable>
@@ -163,6 +165,7 @@ std::string connectionManagerScpd() {
 </serviceStateTable>
 </scpd>
 )XML";
+  return out;
 }
 
 std::string renderingControlScpd() {

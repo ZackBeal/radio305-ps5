@@ -39,6 +39,7 @@
 #include "game/game_kernel.hpp"
 #include "game/sig_values.hpp"
 #include "sink/native_sink.hpp"
+#include "source/dlna_source.hpp"
 #include "source/file_player.hpp"
 #include "source/music_library.hpp"
 #include "source/net_source.hpp"
@@ -341,9 +342,38 @@ int main(int argc, char** argv) {
     std::unique_ptr<sr::FilePlayer> files;
     std::unique_ptr<sr::OnlineCovers> covers;  // before sw: its art thread may still use it while sw stops
     std::unique_ptr<sr::StationSwitch> sw;
+    std::unique_ptr<sr::DlnaSource> dlna;
     std::thread filesThread;
     std::vector<sr::MetadataSink*> spotifyMeta = meta;
     const std::string lastChannel = std::string(sr::kDataDir) + "/last-channel.txt";
+    if (cfg.dlna) {
+      sr::DlnaConfig dc;
+      dc.friendlyName = cfg.dlnaName;
+      dc.httpPort = cfg.dlnaPort;
+      dc.bindAddress = cfg.dlnaBind;
+      dc.enableSsdp = true;
+      dlna = std::make_unique<sr::DlnaSource>(
+          dc, pipe,
+          [&stations, &meta, native](const sr::DlnaStatus& st) {
+            if (auto* s = stations.load()) {
+              sr::StationSwitch::DlnaInfo info;
+              info.playing = st.state == sr::DlnaState::Playing;
+              info.paused = st.state == sr::DlnaState::Paused;
+              info.title = st.title;
+              info.artist = st.artist;
+              s->onDlnaState(info);
+            } else if (!native && st.state == sr::DlnaState::Playing) {
+              for (auto* m : meta) m->onNowPlaying({st.title, st.artist, st.album, "", "dlna", 0});
+            }
+          },
+          [&stations](const std::vector<uint8_t>& rgba) {
+            if (auto* s = stations.load()) s->onDlnaCover(rgba);
+          });
+      if (!dlna->start()) {
+        sr::logf("dlna: failed to start on port %d; DLNA input disabled", cfg.dlnaPort);
+        dlna.reset();
+      }
+    }
     if (native) {
       const std::string coverPath = std::string(sr::kDataDir) + "/spotify-cover.rgba";
       std::string last;
@@ -358,12 +388,15 @@ int main(int argc, char** argv) {
       lib->setRootName(cfg.localName);
       if (!cfg.music) extraRoots.clear();
       lib->scan(cfg.music ? cfg.radioDir : std::string(), extraRoots, cfg.spotifyFolder, lastCover);
+      if (dlna) lib->addDlnaFolder("DLNA");
       int playable = 0;
       for (size_t k = 0; k < lib->folders().size(); ++k) {
         const auto& f = lib->folders()[k];
-        playable += f.isSpotify() || !f.tracks.empty();
+        playable += f.isSpotify() || f.isDlna() || !f.tracks.empty();
         sr::logf("radio: input %zu \"%s\": %s, picture %s", k, f.shown.c_str(),
-                 f.isSpotify() ? "Spotify" : (std::to_string(f.tracks.size()) + " songs").c_str(),
+                 f.isSpotify() ? "Spotify"
+                 : f.isDlna()  ? "DLNA"
+                               : (std::to_string(f.tracks.size()) + " songs").c_str(),
                  f.cover.empty() ? "none" : "yes");
       }
       sr::StationSwitch::Display show;
@@ -394,6 +427,9 @@ int main(int argc, char** argv) {
     }
     if (sw) {
       sw->setSpotify(spotify, &net.muted);
+      if (dlna) {
+        sw->setDlna(dlna.get(), [d = dlna.get()](bool on) { d->setActive(on); }, cfg.dlnaName);
+      }
       if (cfg.onlineCovers) {
         if (cfg.dns.empty()) {
           sr::logf("radio: online_covers=1 needs dns= in config.txt: no online covers");
@@ -414,21 +450,31 @@ int main(int argc, char** argv) {
         }
       }
       sw->setRememberPath(lastChannel);
-      sw->start(lib->startFolder(lastChannel));
       stations = sw.get();
+      if (dlna) {
+        const sr::DlnaStatus st = dlna->status();
+        if (st.state != sr::DlnaState::Idle) {
+          sw->onDlnaState({st.state == sr::DlnaState::Playing, st.state == sr::DlnaState::Paused,
+                           st.title, st.artist});
+        }
+      }
+      sw->start(lib->startFolder(lastChannel));
       target = sw.get();
     } else {
+      if (dlna) dlna->setActive(true);
       target = spotify;
     }
     net.run(pipe, g_running);
     g_running = false;
     target = nullptr;
     stations = nullptr;
-    // The sink's input thread may be inside a wheel command that uses sw / files / link right
+    // The sink's input thread may be inside a wheel command that uses sw / files / link / dlna right
     // now: stop it (and the game side) before they go away. stop() is idempotent.
     sink->stop();
+    if (dlna) dlna->stop();
     if (filesThread.joinable()) filesThread.join();
     link.reset();
+    dlna.reset();
   }
 
   target = nullptr;

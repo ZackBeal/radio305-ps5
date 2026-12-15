@@ -2,11 +2,21 @@
 // Copyright (C) 2026 ZackBeal
 #include "avtransport.hpp"
 
+#include <cstdio>
 #include <utility>
 #include <vector>
 
 namespace sr::dlna::avtransport {
 namespace {
+
+std::string formatHms(uint32_t totalSec) {
+  const unsigned h = totalSec / 3600u;
+  const unsigned m = (totalSec % 3600u) / 60u;
+  const unsigned s = totalSec % 60u;
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%02u:%02u:%02u", h, m, s);
+  return std::string(buf);
+}
 
 const char* stateName(TransportState state) {
   switch (state) {
@@ -40,6 +50,7 @@ Transport::HandleResult Transport::handle(const sr::dlna::soap::Request& req) {
   if (action == "SetAVTransportURI") {
     currentUri_ = req.arg("CurrentURI");
     currentMetadata_ = req.arg("CurrentURIMetaData");
+    relTimeSec_ = 0;
     if (listener_) listener_->onSetUri(currentUri_, currentMetadata_);
     return {sr::dlna::soap::buildResponse(req.id, {}), false};
   }
@@ -56,6 +67,7 @@ Transport::HandleResult Transport::handle(const sr::dlna::soap::Request& req) {
   if (action == "Stop") {
     // Keep currentUri_ / currentMetadata_: Stop does not clear the URI.
     state_ = TransportState::Stopped;
+    relTimeSec_ = 0;
     if (listener_) listener_->onStop();
     return {sr::dlna::soap::buildResponse(req.id, {}), false};
   }
@@ -68,13 +80,14 @@ Transport::HandleResult Transport::handle(const sr::dlna::soap::Request& req) {
     return {sr::dlna::soap::buildResponse(req.id, args), false};
   }
   if (action == "GetPositionInfo") {
+    const std::string rel = formatHms(relTimeSec_);
     const std::vector<std::pair<std::string, std::string>> args = {
         {"Track", "1"},
         {"TrackDuration", "00:00:00"},
         {"TrackMetaData", currentMetadata_},
         {"TrackURI", currentUri_},
-        {"RelTime", "00:00:00"},
-        {"AbsTime", "00:00:00"},
+        {"RelTime", rel},
+        {"AbsTime", rel},
         {"RelCount", "0"},
         {"AbsCount", "0"},
     };

@@ -22,6 +22,8 @@ namespace sr::dlna {
 struct FetchStatus {
   int code = 0;              // HTTP status code (0 on any failure)
   std::string contentType;   // from the Content-Type header (lowercase), may be empty
+  std::string contentTypeFull;  // trimmed raw Content-Type value, params kept
+                                // (e.g. "audio/L16;rate=44100;channels=2"), may be empty
   int64_t contentLength = -1; // from Content-Length if present, else -1
 };
 
@@ -44,8 +46,9 @@ class Transport {
   virtual void cancel() = 0;
 };
 
-// Default production transport: real POSIX socket, blocking, no timeout
-// configured (the caller sets it via the OS if needed).
+// Default production transport: real POSIX socket. Connect is non-blocking
+// with a 5 s poll bound so it stays cancelable; the connected socket is
+// blocking with 10 s send/recv timeouts.
 std::unique_ptr<Transport> makePosixTransport();
 
 class MediaFetcher {
@@ -59,7 +62,8 @@ class MediaFetcher {
   // status with sound framing (e.g. 404) is still ok=true -- the caller
   // decides what to do with the code. On any failure ok=false and error is
   // set and status.code is 0, except a cancel() after the headers were
-  // parsed, which keeps the parsed status.
+  // parsed, which keeps the parsed status. Transfer-Encoding: chunked
+  // bodies are decoded and streamed chunk payload by payload.
   struct Result {
     FetchStatus status;
     int64_t bytesReceived = 0;
@@ -67,6 +71,13 @@ class MediaFetcher {
     std::string error;
   };
   Result fetch(const std::string& url,
+               const std::function<bool(const uint8_t*, size_t)>& onChunk);
+  // As above, plus `onHeaders`: when non-empty it is invoked once after
+  // the headers are parsed and before any body chunk is delivered. If it
+  // returns false the fetch is a clean abort (ok=true, parsed status kept,
+  // 0 body bytes delivered, transport closed).
+  Result fetch(const std::string& url,
+               const std::function<bool(const FetchStatus&)>& onHeaders,
                const std::function<bool(const uint8_t*, size_t)>& onChunk);
   // Thread-safe. Cancels an in-flight fetch(); ok is false and error is "canceled".
   void cancel();

@@ -134,11 +134,15 @@ int main() {
   CHECK(has(badBody, "HTTP/1.1 500 Internal Server Error\r\n"));
   CHECK(has(badBody, "errorCode>501"));
 
-  // ConnectionManager stub: protocol info advertises WAV.
+  // ConnectionManager stub: protocol info advertises MP3, WAV and L16, using
+  // the same shared string as the SCPD default.
   const std::string protoInfo =
       renderer.handle(soapReq("/ConnectionManager/control", kCmService, "GetProtocolInfo"));
   CHECK(has(protoInfo, "HTTP/1.1 200 OK\r\n"));
+  CHECK(has(protoInfo, "audio/mpeg"));
   CHECK(has(protoInfo, "audio/wav"));
+  CHECK(has(protoInfo, "audio/L16"));
+  CHECK(has(protoInfo, sr::dlna::descriptors::kSinkProtocolInfo));
   CHECK(has(renderer.handle(soapReq("/ConnectionManager/control", kCmService,
                                     "GetCurrentConnectionIDs")),
             "<ConnectionIDs>0</ConnectionIDs>"));

@@ -14,6 +14,10 @@
 //   music=1                   your music folders (radio_dir, /mnt/usb0..7/radio) as more inputs after Spotify
 //   radio_dir=/data/radio305/music   its subfolders = inputs; the songs right in it = local_name
 //                             (/data/vi-patch/radio, if present, is still scanned as an extra root)
+//   dlna=1                    enable the DLNA MediaRenderer input (opt-in, default off)
+//   dlna_port=9205            HTTP/SOAP port for the DLNA renderer
+//   dlna_name=Radio 305       friendly name shown to DLNA apps
+//   dlna_bind=                optional IPv4 bind override (empty = auto-detect)
 //   spotify_folder=Spotify    Spotify's input name (a radio_dir/<name>/ folder can hold its station.txt)
 //   local_name=Local          the input made of the songs right in radio_dir
 //   wav=/data/radio305/test.wav  title=...  artist=...   (source=wav)
@@ -82,6 +86,10 @@ struct Config {
   std::string localName = "Local";
   float musicBoostDb = 0.0f;
   std::string dns;  // DNS server for cover downloads (the payload has no resolver)
+  bool dlna = false;                    // dlna=1: enable DLNA MediaRenderer input (opt-in, default off)
+  int dlnaPort = 9205;                  // dlna_port=9205: HTTP/SOAP port for DLNA renderer
+  std::string dlnaName = "Radio 305";   // dlna_name=Radio 305: friendly name shown to DLNA apps
+  std::string dlnaBind;                 // dlna_bind=: optional IPv4 override (empty = auto-detect)
 
   // Reads <kDataDir>/config.txt if present, then argv overrides; clamps what's out of range.
   static Config load(int argc, char** argv);

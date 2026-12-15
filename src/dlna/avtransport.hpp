@@ -5,6 +5,7 @@
 // requests, no sockets and no threads. Consumes sr::dlna::soap::Request and
 // produces response / fault envelopes via sr::dlna::soap::buildResponse and
 // buildFault.
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -42,6 +43,11 @@ class Transport {
   std::string currentUri() const;
   std::string currentMetadata() const;
 
+  // Player-driven state/progress updates (called on the same serialized thread
+  // as handle(), e.g. when a track reaches EOF so controllers auto-advance).
+  void setState(TransportState s) { state_ = s; }
+  void setRelTimeSeconds(uint32_t sec) { relTimeSec_ = sec; }
+
   // Handle a parsed SOAP request. Returns the full SOAP response envelope
   // (success) or fault envelope (on an unknown/invalid action). The caller
   // sets the HTTP status to 200 on success, 500 on fault.
@@ -57,6 +63,7 @@ class Transport {
   TransportState state_ = TransportState::Stopped;
   std::string currentUri_;
   std::string currentMetadata_;
+  uint32_t relTimeSec_ = 0;
   // thread safety: assume single-threaded for the PoC. The PoC caller
   // serializes handle() calls (see the note above Transport).
 };

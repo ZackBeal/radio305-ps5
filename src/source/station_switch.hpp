@@ -10,8 +10,13 @@
 // (name "Spotify (paused)" while paused), or, with nothing to play, a status line ("Starting...",
 // "Offline", "Not signed in", "Nothing playing" + how to connect) with the idle picture and no
 // Skip hint.
+//
+// The DLNA input (opt-in) follows the same shape through showDlna, fed by onDlnaState /
+// onDlnaCover from whoever feeds the renderer. This class stays decoupled from the DLNA
+// renderer itself: it only sees a controllable, an active flag and the state below.
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -40,6 +45,13 @@ class StationSwitch final : public Controllable {
     std::function<void(const std::vector<uint8_t>&)> folderPicture;
     std::function<void(bool)> setSkippable;  // false: nothing to skip (the Skip hint goes)
   };
+  // What the DLNA renderer is doing right now, as far as the wheel shows.
+  struct DlnaInfo {
+    bool playing = false;
+    bool paused = false;
+    std::string title;
+    std::string artist;
+  };
   StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipeline& pipe, std::vector<MetadataSink*> outs,
                 Display display, Gains gains, std::string spotifyCoverPath);
   ~StationSwitch();
@@ -58,6 +70,13 @@ class StationSwitch final : public Controllable {
   void setConnectHint(std::string h) { connectHint_ = std::move(h); }
   // Spotify's controls (SoloistLink or the bridge) and whether its audio is let through.
   void setSpotify(Controllable* c, std::atomic<bool>* netMuted);
+  // The DLNA renderer's controls and whether its input is the tuned one (setActive receives
+  // true exactly while a DLNA folder is current). deviceName is shown in "Cast to ...".
+  // Set before start(), like setSpotify.
+  void setDlna(Controllable* c, std::function<void(bool)> setActive, std::string deviceName = "Radio 305");
+  void onDlnaState(const DlnaInfo& info);                     // the renderer's playback state
+  void onDlnaCover(const std::vector<uint8_t>& rgba);          // its current picture (empty = none)
+  bool dlnaActive() const { return lib_.folders()[size_t(cur_)].isDlna(); }
   // Give this to the Spotify side instead of the real sinks.
   MetadataSink& spotifyMeta() { return spotifyMeta_; }
   // FilePlayer's track callback.
@@ -88,6 +107,7 @@ class StationSwitch final : public Controllable {
   };
   void enter(int k, bool announce);
   void showSpotify(bool force);  // mx_ held, the Spotify input on
+  void showDlna(bool force);     // mx_ held, the DLNA input on
   void runArt();  // the songs' embedded covers, off the audio threads (latest song wins)
 
   const MusicLibrary& lib_;
@@ -103,6 +123,11 @@ class StationSwitch final : public Controllable {
   std::mutex mx_;
   int cur_ = 0;
   Controllable* spotify_ = nullptr;
+  Controllable* dlna_ = nullptr;
+  std::function<void(bool)> dlnaSetActive_;
+  std::string dlnaDeviceName_ = "Radio 305";
+  DlnaInfo dlnaInfo_;
+  std::vector<uint8_t> dlnaCover_;
   std::atomic<bool>* netMuted_ = nullptr;
   bool userPaused_ = false;      // setPaused(true)
   bool spotifyPlaying_ = false;  // Soloist's last playback_state

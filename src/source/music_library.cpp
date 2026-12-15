@@ -150,6 +150,15 @@ void MusicLibrary::scan(const std::string& radioDir, const std::vector<std::stri
   if (folders_[0].cover.empty()) folders_[0].cover = spotifyCover;
 }
 
+void MusicLibrary::addDlnaFolder(const std::string& name) {
+  if (folders_.size() >= kMaxFolders) return;
+  folders_.push_back({});
+  MusicFolder& f = folders_.back();
+  f.name = name.empty() ? "DLNA" : name;
+  f.shown = f.name;
+  f.kind = FolderKind::Dlna;
+}
+
 size_t MusicLibrary::trackCount() const {
   size_t n = 0;
   for (const auto& f : folders_) n += f.tracks.size();
@@ -162,7 +171,8 @@ int MusicLibrary::startFolder(const std::string& lastFile) const {
     if (readFile(lastFile, last)) {
       last = last.substr(0, last.find_first_of("\r\n"));
       for (size_t i = 0; i < folders_.size(); ++i)
-        if (!last.empty() && folders_[i].shown == last && (folders_[i].isSpotify() || !folders_[i].tracks.empty()))
+        if (!last.empty() && folders_[i].shown == last &&
+            (folders_[i].isSpotify() || folders_[i].isDlna() || !folders_[i].tracks.empty()))
           return int(i);
     }
   }

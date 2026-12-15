@@ -43,6 +43,9 @@ class MusicLibrary {
   // The folder to start on: the one named in lastFile (its shown name, as StationSwitch writes
   // it), if it still exists and can play; else Spotify.
   int startFolder(const std::string& lastFile) const;
+  // Append the DLNA input (no tracks of its own; what plays comes from the renderer). An empty
+  // name shows as "DLNA". Ignored once kMaxFolders folders are present.
+  void addDlnaFolder(const std::string& name);
 
   const std::vector<MusicFolder>& folders() const { return folders_; }
   const RadioSettings& settings() const { return settings_; }

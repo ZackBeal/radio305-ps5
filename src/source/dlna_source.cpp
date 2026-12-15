@@ -1,0 +1,882 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
+#include "dlna_source.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#ifndef SR_PS5
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "../art/cover_art.hpp"
+#include "../audio/resampler.hpp"
+#include "../audio/streaming_audio.hpp"
+#include "../platform/platform.hpp"
+
+#ifdef SR_PS5
+extern "C" {
+int sceNetCtlInit(void);
+int sceNetCtlGetInfo(int code, void* info);  // code 14 = IP address char[16]
+}
+#endif
+
+namespace sr {
+namespace {
+
+constexpr int kSsdpPort = 1900;
+constexpr const char* kSsdpGroup = "239.255.255.250";
+constexpr size_t kMaxRequestBytes = 128 * 1024;
+constexpr size_t kMaxArtBytes = 2 * 1024 * 1024;
+
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+bool validIpv4(const std::string& s) {
+  in_addr a{};
+  return ::inet_pton(AF_INET, s.c_str(), &a) == 1 && a.s_addr != 0;
+}
+
+std::string detectLocalIpv4(const std::string& bindAddress) {
+  if (validIpv4(bindAddress)) return bindAddress;
+#ifdef SR_PS5
+  {
+    union {
+      char s[16];
+      unsigned char raw[512];
+    } info;
+    std::memset(&info, 0, sizeof info);
+    ::sceNetCtlInit();  // may report "already initialised": not an error here
+    if (::sceNetCtlGetInfo(14, &info) == 0) {
+      info.s[sizeof(info.s) - 1] = '\0';
+      if (validIpv4(info.s)) return std::string(info.s);
+    }
+  }
+#endif
+  // UDP-connect trick: no packet is ever sent, connect() just picks a route.
+  {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd >= 0) {
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_port = htons(kSsdpPort);
+      ::inet_pton(AF_INET, kSsdpGroup, &a.sin_addr);
+      if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0) {
+        sockaddr_in got{};
+        socklen_t len = sizeof got;
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&got), &len) == 0) {
+          char buf[INET_ADDRSTRLEN]{};
+          if (::inet_ntop(AF_INET, &got.sin_addr, buf, sizeof buf) != nullptr &&
+              validIpv4(buf)) {
+            ::close(fd);
+            return std::string(buf);
+          }
+        }
+      }
+      ::close(fd);
+    }
+  }
+#ifndef SR_PS5
+  {
+    ifaddrs* ifs = nullptr;
+    if (::getifaddrs(&ifs) == 0) {
+      std::string out;
+      for (ifaddrs* a = ifs; a != nullptr && out.empty(); a = a->ifa_next) {
+        if (a->ifa_addr == nullptr || a->ifa_addr->sa_family != AF_INET) continue;
+        if ((a->ifa_flags & IFF_UP) == 0 || (a->ifa_flags & IFF_RUNNING) == 0) continue;
+        if ((a->ifa_flags & IFF_LOOPBACK) != 0) continue;
+        char buf[INET_ADDRSTRLEN]{};
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(a->ifa_addr);
+        if (::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof buf) != nullptr &&
+            validIpv4(buf)) {
+          out = buf;
+        }
+      }
+      ::freeifaddrs(ifs);
+      if (!out.empty()) return out;
+    }
+  }
+#endif
+  return "127.0.0.1";
+}
+
+uint64_t fnv1a(const std::string& s, uint64_t seed) {
+  uint64_t h = 1469598103934665603ull ^ seed;
+  for (const unsigned char c : s) {
+    h ^= c;
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+// Deterministic RFC 4122 style UUID (version 4 / variant bits set for shape)
+// derived from the friendly name, so the renderer keeps its identity across
+// restarts without any stored state.
+std::string makeUuid(const std::string& friendlyName) {
+  uint8_t b[16]{};
+  const uint64_t h1 = fnv1a(friendlyName, 0);
+  const uint64_t h2 = fnv1a(friendlyName, 0x9e3779b97f4a7c15ull);
+  std::memcpy(b, &h1, 8);
+  std::memcpy(b + 8, &h2, 8);
+  b[6] = static_cast<uint8_t>((b[6] & 0x0f) | 0x40);  // version 4
+  b[8] = static_cast<uint8_t>((b[8] & 0x3f) | 0x80);  // variant 10xx
+  char buf[64];
+  std::snprintf(buf, sizeof buf,
+                "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
+                b[12], b[13], b[14], b[15]);
+  return std::string(buf);
+}
+
+std::string normaliseUuid(const std::string& uuid, const std::string& friendlyName) {
+  std::string id = uuid;
+  if (id.rfind("uuid:", 0) == 0) id.erase(0, 5);
+  if (id.empty()) id = makeUuid(friendlyName);
+  return "uuid:" + id;
+}
+
+int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Fallback display title from a media URL: path basename with the query (and
+// fragment) stripped and percent escapes (at least %20) decoded.
+std::string titleFromUrl(const std::string& url) {
+  std::string path = url;
+  const size_t scheme = path.find("://");
+  if (scheme != std::string::npos) {
+    const size_t slash = path.find('/', scheme + 3);
+    path = slash == std::string::npos ? std::string() : path.substr(slash);
+  }
+  const size_t cut = path.find_first_of("?#");
+  if (cut != std::string::npos) path.erase(cut);
+  const size_t slash = path.rfind('/');
+  std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+  std::string out;
+  for (size_t i = 0; i < base.size(); ++i) {
+    if (base[i] == '%' && i + 2 < base.size()) {
+      const int hi = hexVal(base[i + 1]);
+      const int lo = hexVal(base[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out += static_cast<char>(hi * 16 + lo);
+        i += 2;
+        continue;
+      }
+    }
+    out += base[i];
+  }
+  return out;
+}
+
+bool sendAll(int fd, const std::string& data, const std::atomic<bool>& stopping) {
+  size_t sent = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (sent < data.size() && !stopping.load()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    const int pr = ::poll(&pfd, 1, 200);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (pr == 0) continue;
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return false;
+    const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, kSendFlags);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    sent += static_cast<size_t>(n);
+  }
+  return sent == data.size();
+}
+
+// Pull one request off the socket: headers plus Content-Length body, capped
+// at 128 KiB. Polls in 200 ms slices with a 3 s idle budget and a 5 s total
+// deadline so neither a stalled/slow-loris client nor shutdown can wedge the
+// HTTP server thread.
+std::string readRequest(int fd, const std::atomic<bool>& stopping) {
+  std::string buf;
+  char chunk[4096];
+  const auto started = std::chrono::steady_clock::now();
+  auto lastActivity = started;
+  while (buf.size() < kMaxRequestBytes && !stopping.load()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - started >= std::chrono::seconds(5)) break;
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, 200);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) {
+      if (std::chrono::steady_clock::now() - lastActivity >= std::chrono::seconds(3)) break;
+      continue;
+    }
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+    const ssize_t n = ::recv(fd, chunk, sizeof chunk, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    lastActivity = std::chrono::steady_clock::now();
+    buf.append(chunk, static_cast<size_t>(n));
+    const size_t e1 = buf.find("\r\n\r\n");
+    const size_t e2 = buf.find("\n\n");
+    const size_t end = e1 != std::string::npos ? e1 + 4
+                       : e2 != std::string::npos ? e2 + 2
+                                                 : std::string::npos;
+    if (end == std::string::npos) continue;
+    size_t cl = 0;
+    const std::string hdrs = buf.substr(0, end);
+    for (size_t i = 0; i < hdrs.size();) {
+      const size_t lineEnd = hdrs.find('\n', i);
+      const std::string line =
+          hdrs.substr(i, lineEnd == std::string::npos ? std::string::npos : lineEnd - i);
+      i = lineEnd == std::string::npos ? hdrs.size() : lineEnd + 1;
+      const size_t colon = line.find(':');
+      if (colon == std::string::npos) continue;
+      std::string name = line.substr(0, colon);
+      for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      while (!name.empty() && (name.back() == ' ' || name.back() == '\t' ||
+                               name.back() == '\r'))
+        name.pop_back();
+      if (name == "content-length") {
+        cl = static_cast<size_t>(std::strtoul(line.c_str() + colon + 1, nullptr, 10));
+        break;
+      }
+    }
+    if (buf.size() >= end + cl) return buf;
+  }
+  return buf;
+}
+
+void sleepSlice(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+}  // namespace
+
+DlnaSource::DlnaSource(DlnaConfig cfg, PcmPipeline& pipe, StatusFn onStatus, CoverFn onCover)
+    : cfg_(std::move(cfg)),
+      pipe_(pipe),
+      onStatus_(std::move(onStatus)),
+      onCover_(std::move(onCover)),
+      uuid_(normaliseUuid(cfg_.uuid, cfg_.friendlyName)),
+      listener_(this) {
+  sr::dlna::RendererConfig rc;
+  rc.device.uuid = uuid_;
+  rc.device.friendlyName = cfg_.friendlyName;
+  renderer_ = std::make_unique<sr::dlna::Renderer>(rc, &listener_);
+}
+
+DlnaSource::~DlnaSource() { stop(); }
+
+bool DlnaSource::start() {
+  if (running_.exchange(true)) return true;
+  stopping_.store(false);
+  workerStop_.store(false);
+  soapPaused_.store(false);
+  advertiseIp_ = detectLocalIpv4(cfg_.bindAddress);
+
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    logf("dlna: socket failed: %s", std::strerror(errno));
+    running_.store(false);
+    return false;
+  }
+  const int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<uint16_t>(cfg_.httpPort));
+  if (validIpv4(cfg_.bindAddress)) {
+    ::inet_pton(AF_INET, cfg_.bindAddress.c_str(), &a.sin_addr);
+  } else {
+    if (!cfg_.bindAddress.empty())
+      logf("dlna: bindAddress \"%s\" is not an IPv4 address, binding any", cfg_.bindAddress.c_str());
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+  }
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+    logf("dlna: http bind :%d failed: %s", cfg_.httpPort, std::strerror(errno));
+    ::close(fd);
+    running_.store(false);
+    return false;
+  }
+  if (::listen(fd, 16) != 0) {
+    logf("dlna: http listen failed: %s", std::strerror(errno));
+    ::close(fd);
+    running_.store(false);
+    return false;
+  }
+  sockaddr_in got{};
+  socklen_t glen = sizeof got;
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&got), &glen) == 0)
+    boundPort_.store(ntohs(got.sin_port));
+  else
+    boundPort_.store(cfg_.httpPort);
+  listenFd_.store(fd);
+
+  if (cfg_.enableSsdp) {
+    sr::dlna::SsdpConfig sc;
+    sc.uuid = uuid_;
+    sc.friendlyName = cfg_.friendlyName;
+    sc.descriptionUrl = "http://" + advertiseIp_ + ":" + std::to_string(boundPort_.load()) +
+                        "/desc.xml";
+    sc.announceIntervalSec = 1800;
+    ssdp_ = std::make_unique<sr::dlna::Ssdp>(sc);
+  }
+  try {
+    httpThread_ = std::thread(&DlnaSource::httpLoop, this);
+    if (cfg_.enableSsdp) ssdpThread_ = std::thread(&DlnaSource::ssdpLoop, this);
+  } catch (const std::exception& e) {
+    logf("dlna: failed to start server thread: %s", e.what());
+    stop();
+    return false;
+  }
+  logf("dlna: %s at http://%s:%d/desc.xml", cfg_.friendlyName.c_str(), advertiseIp_.c_str(),
+       boundPort_.load());
+  return true;
+}
+
+void DlnaSource::stop() {
+  std::lock_guard<std::mutex> stopLock(stopMu_);
+  stopping_.store(true);
+  workerStop_.store(true);
+  artSeq_.fetch_add(1);
+  {
+    std::lock_guard<std::mutex> lk(fetcherMu_);
+    if (activeFetcher_ != nullptr) activeFetcher_->cancel();
+  }
+  {
+    std::lock_guard<std::mutex> lk(artFetcherMu_);
+    if (artFetcher_ != nullptr) artFetcher_->cancel();
+  }
+  stopArt();
+  stopPlayback();
+  if (httpThread_.joinable()) httpThread_.join();
+  // If httpThread_ never ran (e.g. thread creation threw), close listenFd_ here.
+  const int leftoverFd = listenFd_.exchange(-1);
+  if (leftoverFd >= 0) ::close(leftoverFd);
+  if (ssdpThread_.joinable()) ssdpThread_.join();
+  // A request that was mid-handle when stop() began may have spawned a late
+  // worker; join those too now that the HTTP thread is gone.
+  stopPlayback();
+  stopArt();
+  running_.store(false);
+}
+
+void DlnaSource::setActive(bool active) { active_.store(active); }
+
+void DlnaSource::setPaused(bool p) { localPaused_.store(p); }
+
+std::string DlnaSource::advertiseIp() const {
+  if (!advertiseIp_.empty()) return advertiseIp_;
+  return detectLocalIpv4(cfg_.bindAddress);
+}
+
+DlnaStatus DlnaSource::status() const { return snapshotStatus(); }
+
+DlnaStatus DlnaSource::snapshotStatus() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return status_;
+}
+
+DlnaStatus DlnaSource::applyStatus(DlnaState state, const std::string& title,
+                                   const std::string& artist, const std::string& album,
+                                   const std::string& artUri) {
+  std::lock_guard<std::mutex> lk(mu_);
+  status_.state = state;
+  status_.title = title;
+  status_.artist = artist;
+  status_.album = album;
+  status_.albumArtUri = artUri;
+  return status_;
+}
+
+void DlnaSource::notifyStatus(const DlnaStatus& st) {
+  if (!onStatus_) return;
+  try {
+    onStatus_(st);
+  } catch (...) {
+    logf("dlna: status callback threw");
+  }
+}
+
+void DlnaSource::notifyCoverClear() {
+  if (!onCover_) return;
+  try {
+    onCover_({});
+  } catch (...) {
+    logf("dlna: cover callback threw");
+  }
+}
+
+void DlnaSource::Listener::onSetUri(std::string_view uri, std::string_view metadata) {
+  if (self != nullptr) self->onSetUri(uri, metadata);
+}
+void DlnaSource::Listener::onPlay() {
+  if (self != nullptr) self->onPlay();
+}
+void DlnaSource::Listener::onPause() {
+  if (self != nullptr) self->onPause();
+}
+void DlnaSource::Listener::onStop() {
+  if (self != nullptr) self->onStop();
+}
+
+void DlnaSource::onSetUri(std::string_view uri, std::string_view metadata) {
+  stopPlayback();
+  stopArt();
+  const std::string url(uri);
+  sr::dlna::didl::TrackMeta meta = sr::dlna::didl::parse(metadata);
+  if (meta.title.empty()) meta.title = titleFromUrl(url);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    uri_ = url;
+    didlMeta_ = meta;
+  }
+  elapsedSec_.store(0);
+  soapPaused_.store(false);
+  endedGen_.store(0);
+  if (renderer_ != nullptr) {
+    renderer_->transport().setState(sr::dlna::avtransport::TransportState::Stopped);
+    renderer_->transport().setRelTimeSeconds(0);
+  }
+  const DlnaStatus upd =
+      applyStatus(DlnaState::Idle, meta.title, meta.artist, meta.album, meta.albumArtUri);
+  logf("dlna: SetAVTransportURI \"%s\" (%s)", url.c_str(), meta.title.c_str());
+  notifyStatus(upd);
+  if (meta.albumArtUri.rfind("http://", 0) == 0) {
+    startArtFetch(meta.albumArtUri);
+  } else {
+    notifyCoverClear();
+  }
+}
+
+void DlnaSource::onPlay() {
+  const uint64_t gen = playGen_.load();
+  // SOAP resume: worker still alive (paused, not ended) - just unpause it.
+  if (soapPaused_.load() && gen != 0 && endedGen_.load() != gen && !workerStop_.load()) {
+    soapPaused_.store(false);
+    const DlnaStatus cur = snapshotStatus();
+    const DlnaStatus upd =
+        applyStatus(DlnaState::Playing, cur.title, cur.artist, cur.album, cur.albumArtUri);
+    notifyStatus(upd);
+    return;
+  }
+  std::string url;
+  std::string protocolInfo;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    url = uri_;
+    protocolInfo = didlMeta_.protocolInfo;
+  }
+  if (url.empty()) {
+    logf("dlna: Play with no URI set, ignored");
+    return;
+  }
+  stopPlayback();
+  if (stopping_.load()) return;
+  const uint64_t newGen = playGen_.fetch_add(1) + 1;
+  endedGen_.store(0);
+  elapsedSec_.store(0);
+  soapPaused_.store(false);
+  workerStop_.store(false);
+  const DlnaStatus cur = snapshotStatus();
+  const DlnaStatus upd =
+      applyStatus(DlnaState::Playing, cur.title, cur.artist, cur.album, cur.albumArtUri);
+  if (active_.load()) pipe_.requestFlush();
+  notifyStatus(upd);
+  std::lock_guard<std::mutex> lk(playbackMu_);
+  try {
+    playbackThread_ = std::thread(&DlnaSource::runPlayback, this, url, protocolInfo, newGen);
+  } catch (const std::exception& e) {
+    logf("dlna: failed to start playback worker: %s", e.what());
+    workerStop_.store(true);
+    endedGen_.store(newGen);
+  }
+}
+
+void DlnaSource::onPause() {
+  soapPaused_.store(true);
+  const DlnaStatus cur = snapshotStatus();
+  const DlnaStatus upd =
+      applyStatus(DlnaState::Paused, cur.title, cur.artist, cur.album, cur.albumArtUri);
+  notifyStatus(upd);
+}
+
+void DlnaSource::onStop() {
+  stopPlayback();
+  elapsedSec_.store(0);
+  soapPaused_.store(false);
+  endedGen_.store(0);
+  const DlnaStatus cur = snapshotStatus();
+  const DlnaStatus upd =
+      applyStatus(DlnaState::Idle, cur.title, cur.artist, cur.album, cur.albumArtUri);
+  if (active_.load()) pipe_.requestFlush();
+  notifyStatus(upd);
+}
+
+void DlnaSource::stopPlayback() {
+  workerStop_.store(true);
+  {
+    std::lock_guard<std::mutex> lk(fetcherMu_);
+    if (activeFetcher_ != nullptr) activeFetcher_->cancel();
+  }
+  std::lock_guard<std::mutex> lk(playbackMu_);
+  if (playbackThread_.joinable()) playbackThread_.join();
+}
+
+void DlnaSource::stopArt() {
+  artSeq_.fetch_add(1);
+  {
+    std::lock_guard<std::mutex> lk(artFetcherMu_);
+    if (artFetcher_ != nullptr) artFetcher_->cancel();
+  }
+  std::lock_guard<std::mutex> lk(artMu_);
+  if (artThread_.joinable()) artThread_.join();
+}
+
+void DlnaSource::startArtFetch(std::string url) {
+  if (!onCover_) return;
+  stopArt();
+  const uint64_t seq = artSeq_.fetch_add(1) + 1;
+  std::lock_guard<std::mutex> lk(artMu_);
+  try {
+    artThread_ = std::thread(&DlnaSource::runArtFetch, this, std::move(url), seq);
+  } catch (const std::exception& e) {
+    logf("dlna: failed to start cover worker: %s", e.what());
+  }
+}
+
+void DlnaSource::runArtFetch(std::string url, uint64_t seq) {
+  sr::dlna::MediaFetcher fetcher(sr::dlna::makePosixTransport());
+  {
+    std::lock_guard<std::mutex> lk(artFetcherMu_);
+    if (seq != artSeq_.load() || stopping_.load()) return;
+    artFetcher_ = &fetcher;
+  }
+  std::vector<uint8_t> bytes;
+  bool badStatus = false;
+  bool tooBig = false;
+  const auto res = fetcher.fetch(
+      url,
+      [&](const sr::dlna::FetchStatus& st) {
+        if (st.code < 200 || st.code >= 300) {
+          badStatus = true;
+          return false;
+        }
+        return seq == artSeq_.load() && !stopping_.load();
+      },
+      [&](const uint8_t* p, size_t n) {
+        if (seq != artSeq_.load() || stopping_.load()) return false;
+        if (bytes.size() + n > kMaxArtBytes) {
+          tooBig = true;
+          return false;
+        }
+        bytes.insert(bytes.end(), p, p + n);
+        return true;
+      });
+  {
+    std::lock_guard<std::mutex> lk(artFetcherMu_);
+    if (artFetcher_ == &fetcher) artFetcher_ = nullptr;
+  }
+  if (seq != artSeq_.load() || stopping_.load()) return;
+  if (tooBig) {
+    logf("dlna: cover art too large, dropped");
+    return;
+  }
+  if (badStatus || !res.ok || res.status.code < 200 || res.status.code >= 300) {
+    if (!res.error.empty() && res.error != "canceled")
+      logf("dlna: cover fetch failed: %s (http %d)", res.error.c_str(), res.status.code);
+    return;
+  }
+  std::vector<uint8_t> rgba;
+  std::string err;
+  if (!decodeCover(bytes.data(), bytes.size(), rgba, err)) {
+    logf("dlna: cover decode failed: %s", err.c_str());
+    return;
+  }
+  if (seq != artSeq_.load() || stopping_.load() || !onCover_) return;
+  try {
+    onCover_(rgba);
+  } catch (...) {
+    logf("dlna: cover callback threw");
+  }
+}
+
+void DlnaSource::runPlayback(std::string url, std::string protocolInfo, uint64_t gen) {
+  sr::dlna::MediaFetcher fetcher(sr::dlna::makePosixTransport());
+  {
+    std::lock_guard<std::mutex> lk(fetcherMu_);
+    if (workerStop_.load() || stopping_.load()) return;
+    activeFetcher_ = &fetcher;
+  }
+  std::unique_ptr<StreamingAudio> dec;
+  std::unique_ptr<LinearResampler> resampler;
+  uint64_t totalOutFrames = 0;
+  std::vector<int16_t> pending;  // resampled 48 kHz stereo, not yet accepted by pipe_
+
+  const auto held = [this]() {
+    return soapPaused_.load() || localPaused_.load() || !active_.load();
+  };
+  const auto waitRunnable = [this, &held]() {
+    while (!workerStop_.load() && held()) sleepSlice(20);
+    return !workerStop_.load() && !stopping_.load();
+  };
+  // Push pending frames with backpressure. While paused/inactive we hold
+  // them (the fetch is blocked inside onChunk, so the stream keeps its
+  // place) instead of writing to the pipe or dropping them.
+  const auto drainPending = [&]() {
+    while (!pending.empty()) {
+      if (workerStop_.load() || stopping_.load()) return false;
+      if (held()) {
+        if (!waitRunnable()) return false;
+        continue;
+      }
+      const size_t bytes = pending.size() * sizeof(int16_t);
+      const size_t took = pipe_.pushInput(reinterpret_cast<const uint8_t*>(pending.data()), bytes);
+      if (took > 0) {
+        size_t samples = took / sizeof(int16_t);
+        if (samples > pending.size()) samples = pending.size();
+        pending.erase(pending.begin(), pending.begin() + static_cast<long>(samples));
+        totalOutFrames += samples / 2;
+        elapsedSec_.store(static_cast<uint32_t>(totalOutFrames / kRate));
+      }
+      if (took < bytes) sleepSlice(5);
+    }
+    return !workerStop_.load() && !stopping_.load();
+  };
+  const auto drainDecoded = [&]() {
+    if (!dec) return true;
+    std::vector<int16_t> inBuf(2048 * 2);
+    while (!workerStop_.load() && !stopping_.load()) {
+      const size_t got = dec->read(inBuf.data(), 2048);
+      if (got == 0) break;
+      if (dec->rate() == 0 || dec->rate() == kRate) {
+        pending.insert(pending.end(), inBuf.begin(), inBuf.begin() + static_cast<long>(got * 2));
+      } else {
+        if (!resampler)
+          resampler = std::make_unique<LinearResampler>(dec->rate(), kRate);
+        std::vector<int16_t> chunkOut;
+        size_t off = 0;
+        while (off < got) {
+          const size_t inLeft = got - off;
+          std::vector<int16_t> outBuf((inLeft * kRate / dec->rate() + 8) * 2);
+          size_t used = 0;
+          const size_t made = resampler->process(inBuf.data() + off * 2, inLeft, outBuf.data(),
+                                                 outBuf.size() / 2, &used);
+          chunkOut.insert(chunkOut.end(), outBuf.begin(),
+                          outBuf.begin() + static_cast<long>(made * 2));
+          if (used == 0) break;  // resampler holds the tail frame for the next call
+          off += used;
+        }
+        pending.insert(pending.end(), chunkOut.begin(), chunkOut.end());
+      }
+      if (!drainPending()) return false;
+      if (dec->failed()) return false;
+    }
+    return !workerStop_.load() && !stopping_.load();
+  };
+
+  const auto res = fetcher.fetch(
+      url,
+      [&](const sr::dlna::FetchStatus& st) {
+        if (workerStop_.load() || stopping_.load()) return false;
+        if (st.code < 200 || st.code >= 300) {
+          logf("dlna: media http %d for %s", st.code, url.c_str());
+          return false;
+        }
+        dec = std::make_unique<StreamingAudio>(st.contentTypeFull, protocolInfo);
+        return true;
+      },
+      [&](const uint8_t* p, size_t n) {
+        if (workerStop_.load() || stopping_.load()) return false;
+        if (!waitRunnable()) return false;
+        if (!dec) {
+          logf("dlna: media chunk before headers for %s", url.c_str());
+          return false;
+        }
+        dec->push(p, n);
+        if (dec->failed()) {
+          logf("dlna: decode failed for %s", url.c_str());
+          return false;
+        }
+        return drainDecoded();
+      });
+  {
+    std::lock_guard<std::mutex> lk(fetcherMu_);
+    if (activeFetcher_ == &fetcher) activeFetcher_ = nullptr;
+  }
+
+  const bool stopped = workerStop_.load() || stopping_.load();
+  const bool okStatus = res.status.code >= 200 && res.status.code < 300;
+  if (!stopped && res.ok && okStatus && dec && !dec->failed()) {
+    dec->finish();
+    drainDecoded();
+    if (dec->failed()) logf("dlna: decode failed at end of %s", url.c_str());
+  } else if (!stopped) {
+    if (!res.ok && res.error != "canceled")
+      logf("dlna: fetch %s failed: %s (http %d)", url.c_str(), res.error.c_str(),
+           res.status.code);
+    else if (!okStatus && res.status.code != 0)
+      logf("dlna: fetch %s http %d", url.c_str(), res.status.code);
+  }
+  if (!stopped) {
+    endedGen_.store(gen);
+    if (playGen_.load() == gen) {
+      const DlnaStatus cur = snapshotStatus();
+      const DlnaStatus upd =
+          applyStatus(DlnaState::Idle, cur.title, cur.artist, cur.album, cur.albumArtUri);
+      notifyStatus(upd);
+    }
+  }
+}
+
+void DlnaSource::httpLoop() {
+  const int fd = listenFd_.load();
+  if (fd < 0) return;
+  while (!stopping_.load()) {
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int r = ::poll(&pfd, 1, 200);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (r == 0 || (pfd.revents & POLLIN) == 0) continue;
+    const int c = ::accept(fd, nullptr, nullptr);
+    if (c < 0) continue;
+    timeval tv{};
+    tv.tv_sec = 3;
+    ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ::setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    const std::string raw = readRequest(c, stopping_);
+    std::string resp;
+    const auto parsed = sr::dlna::http::parseRequest(raw);
+    if (!parsed) {
+      resp = sr::dlna::http::buildResponse(400, "Bad Request", {}, "");
+    } else if (renderer_ == nullptr) {
+      resp = sr::dlna::http::internalError();
+    } else {
+      // Player-driven state sync (HTTP thread owns the renderer): a natural
+      // EOF shows as STOPPED so controllers auto-advance.
+      const uint64_t pg = playGen_.load();
+      if (pg != 0 && endedGen_.load() == pg)
+        renderer_->transport().setState(sr::dlna::avtransport::TransportState::Stopped);
+      renderer_->transport().setRelTimeSeconds(elapsedSec_.load());
+      resp = renderer_->handle(parsed->req);
+    }
+    if (!resp.empty()) sendAll(c, resp, stopping_);
+    ::close(c);
+  }
+  ::close(fd);
+  int expected = fd;
+  listenFd_.compare_exchange_strong(expected, -1);
+}
+
+void DlnaSource::ssdpLoop() {
+  if (ssdp_ == nullptr) return;
+  const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (s < 0) {
+    logf("dlna: ssdp socket failed: %s (continuing without discovery)", std::strerror(errno));
+    return;
+  }
+  const int one = 1;
+  ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef SO_REUSEPORT
+  ::setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);  // best effort
+#endif
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_ANY);
+  a.sin_port = htons(kSsdpPort);
+  if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+    logf("dlna: ssdp bind :1900 failed: %s (continuing without discovery)",
+         std::strerror(errno));
+    ::close(s);
+    return;
+  }
+  ip_mreq mr{};
+  ::inet_pton(AF_INET, kSsdpGroup, &mr.imr_multiaddr);
+  in_addr iface{};
+  if (::inet_pton(AF_INET, advertiseIp_.c_str(), &iface) == 1) {
+    mr.imr_interface = iface;
+    ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof iface);  // best effort
+  } else {
+    mr.imr_interface.s_addr = htonl(INADDR_ANY);
+  }
+  if (::setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr) != 0)
+    logf("dlna: ssdp IP_ADD_MEMBERSHIP failed: %s", std::strerror(errno));
+  const unsigned char ttl = 4;
+  ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
+  const unsigned char loop = 1;
+  ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+
+  sockaddr_in mcast{};
+  mcast.sin_family = AF_INET;
+  mcast.sin_port = htons(kSsdpPort);
+  ::inet_pton(AF_INET, kSsdpGroup, &mcast.sin_addr);
+  const auto sendTo = [s](const std::vector<sr::dlna::SsdpPacket>& pkts, const sockaddr_in& to) {
+    for (const auto& p : pkts)
+      ::sendto(s, p.body.data(), p.body.size(), 0, reinterpret_cast<const sockaddr*>(&to),
+               sizeof to);
+  };
+
+  sendTo(ssdp_->alivePackets(), mcast);
+  for (int i = 0; i < 4 && !stopping_.load(); ++i) sleepSlice(50);
+  if (!stopping_.load()) sendTo(ssdp_->alivePackets(), mcast);
+  auto lastAlive = std::chrono::steady_clock::now();
+
+  while (!stopping_.load()) {
+    pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = POLLIN;
+    const int r = ::poll(&pfd, 1, 200);
+    if (r > 0 && (pfd.revents & POLLIN) != 0) {
+      char buf[2048];
+      sockaddr_in from{};
+      socklen_t fl = sizeof from;
+      const ssize_t n = ::recvfrom(s, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+      if (n > 0) {
+        for (const auto& reply : ssdp_->onSearch(std::string_view(buf, static_cast<size_t>(n))))
+          sendTo({reply}, from);
+      }
+    }
+    if (std::chrono::steady_clock::now() - lastAlive >= std::chrono::minutes(15)) {
+      sendTo(ssdp_->alivePackets(), mcast);
+      lastAlive = std::chrono::steady_clock::now();
+    }
+  }
+  sendTo(ssdp_->byebyePackets(), mcast);
+  ::close(s);
+}
+
+}  // namespace sr

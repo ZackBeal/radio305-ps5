@@ -70,8 +70,8 @@ SoapResult handleConnectionManager(const soap::Request& req) {
   if (action == "GetProtocolInfo") {
     return {soap::buildResponse(req.id,
                                  {{"Source", ""},
-                                  {"Sink", "http-get:*:audio/wav:*,http-get:*:audio/L16:*,"
-                                           "http-get:*:audio/x-wav:*"}}),
+                                  {"Sink", descriptors::kSinkProtocolInfo
+                                           }}),
             false};
   }
   if (action == "GetCurrentConnectionIDs") {

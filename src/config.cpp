@@ -57,6 +57,10 @@ bool Config::set(const std::string& key, const std::string& v) {
       }
     }
   }
+  else if (key == "dlna") dlna = v == "1";
+  else if (key == "dlna_port") dlnaPort = std::atoi(v.c_str());
+  else if (key == "dlna_name") dlnaName = v;
+  else if (key == "dlna_bind") dlnaBind = v;
   else if (key == "radio_dir") radioDir = v;
   else if (key == "spotify_folder") spotifyFolder = v;
   else if (key == "local_name") localName = v;
@@ -103,10 +107,19 @@ void Config::clamp() {
   fit(boostDb, -24.0f, 18.0f, "boost_db");
   fit(musicBoostDb, -24.0f, 18.0f, "music_boost_db");
   fit(netPort, 1, 65535, "net_port");
+  fit(dlnaPort, 1, 65535, "dlna_port");
+  if (dlnaName.empty()) dlnaName = "Radio 305";
   in_addr addr{};
   if (inet_pton(AF_INET, netBind.c_str(), &addr) != 1) {
     logf("config: net_bind='%s' is not an IPv4 address: using 127.0.0.1", netBind.c_str());
     netBind = "127.0.0.1";
+  }
+  if (!dlnaBind.empty()) {
+    in_addr dlnaAddr{};
+    if (inet_pton(AF_INET, dlnaBind.c_str(), &dlnaAddr) != 1) {
+      logf("config: dlna_bind='%s' is not an IPv4 address: clearing it (auto-detect)", dlnaBind.c_str());
+      dlnaBind.clear();
+    }
   }
 }
 

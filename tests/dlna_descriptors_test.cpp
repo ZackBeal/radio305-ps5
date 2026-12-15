@@ -87,13 +87,16 @@ int main() {
   CHECK(contains(av, "<name>TransportState</name>"));
   CHECK(contains(av, "<defaultValue>00:00:00</defaultValue>"));
 
-  // ConnectionManager subset: PoC advertises WAV/PCM sinks only
+  // ConnectionManager subset: MP3, WAV and L16 sinks are all advertised,
+  // exactly as the shared kSinkProtocolInfo string spells them.
   CHECK(contains(cm, "<name>GetProtocolInfo</name>"));
   CHECK(contains(cm, "<name>GetCurrentConnectionIDs</name>"));
   CHECK(contains(cm, "<name>GetCurrentConnectionInfo</name>"));
+  CHECK(contains(cm, "audio/mpeg"));
   CHECK(contains(cm, "audio/wav"));
-  CHECK(contains(cm, "<defaultValue>http-get:*:audio/wav:*,http-get:*:audio/L16:*,"
-                       "http-get:*:audio/x-wav:*</defaultValue>"));
+  CHECK(contains(cm, "audio/L16"));
+  CHECK(contains(cm, std::string("<defaultValue>") + kSinkProtocolInfo +
+                         "</defaultValue>"));
 
   // RenderingControl subset
   CHECK(contains(rc, "<name>GetVolume</name>"));

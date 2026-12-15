@@ -13,6 +13,11 @@ soloist_ws=127.0.0.1:9090
 music=1
 radio_dir=/data/radio305/music
 local_name=Local
+# Optional DLNA MediaRenderer input (opt-in, default off): cast MP3/WAV/L16 from LAN apps.
+# dlna=1
+# dlna_port=9205
+# dlna_name=Radio 305
+# dlna_bind=
 
 # ---- where it plays: our own mixer and station in the game ----
 sink=native

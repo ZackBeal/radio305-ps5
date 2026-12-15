@@ -10,6 +10,13 @@
 
 namespace sr::dlna::descriptors {
 
+// Advertised sink formats, shared by the ConnectionManager SCPD default and
+// the GetProtocolInfo answer so the two cannot drift apart.
+inline constexpr const char* kSinkProtocolInfo =
+    "http-get:*:audio/mpeg:*,http-get:*:audio/mp3:*,http-get:*:audio/wav:*,"
+    "http-get:*:audio/x-wav:*,http-get:*:audio/L16;rate=44100;channels=2:*,"
+    "http-get:*:audio/L16;rate=48000;channels=2:*,http-get:*:audio/L16:*";
+
 struct DeviceInfo {
   std::string uuid;  // "uuid:..." or a bare UUID -- the prefix is normalised
   std::string friendlyName;

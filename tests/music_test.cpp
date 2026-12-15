@@ -179,20 +179,43 @@ static void testLibrary(const std::string& r) {
 struct RecMeta : MetadataSink {
   std::mutex mx;
   std::vector<NowPlaying> np;
+  std::vector<bool> playback;
+  std::vector<uint8_t> lastCover;
   int covers = 0;
   void onNowPlaying(const NowPlaying& n) override {
     std::lock_guard<std::mutex> lk(mx);
     np.push_back(n);
   }
-  void onCoverArt(const std::vector<uint8_t>&) override { ++covers; }
+  void onPlaybackState(bool playing) override {
+    std::lock_guard<std::mutex> lk(mx);
+    playback.push_back(playing);
+  }
+  void onCoverArt(const std::vector<uint8_t>& rgba) override {
+    std::lock_guard<std::mutex> lk(mx);
+    ++covers;
+    lastCover = rgba;
+  }
   NowPlaying last() {
     std::lock_guard<std::mutex> lk(mx);
     return np.empty() ? NowPlaying{} : np.back();
   }
+  size_t npCount() {
+    std::lock_guard<std::mutex> lk(mx);
+    return np.size();
+  }
+  bool lastPlayback() {
+    std::lock_guard<std::mutex> lk(mx);
+    return !playback.empty() && playback.back();
+  }
+  std::vector<uint8_t> coverBytes() {
+    std::lock_guard<std::mutex> lk(mx);
+    return lastCover;
+  }
 };
 struct RecSpotify : Controllable {
-  std::atomic<int> nexts{0}, pauses{0}, plays{0};
+  std::atomic<int> nexts{0}, prevs{0}, pauses{0}, plays{0};
   void next() override { ++nexts; }
+  void previous() override { ++prevs; }
   void setPaused(bool p) override { ++(p ? pauses : plays); }
 };
 
@@ -348,6 +371,183 @@ static void testSpotifyStates(const std::string& r) {
   CHECK(out.last().title == "Nothing playing" && idlePics == 4 && !skippable && otherPics == 0);
 }
 
+// The DLNA folder: appended after the scan, named (or "DLNA" by default), remembered by
+// startFolder like any other input, and capped at kMaxFolders like the rest.
+static void testDlnaLibrary(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});
+  CHECK(lib.folders().size() == 3);
+  if (lib.folders().size() != 3) return;
+  lib.addDlnaFolder("DLNA");
+  CHECK(lib.folders().size() == 4 && lib.folders()[3].isDlna() && lib.folders()[3].kind == FolderKind::Dlna);
+  CHECK(lib.folders()[3].name == "DLNA" && lib.folders()[3].shown == "DLNA" && lib.folders()[3].tracks.empty());
+  lib.addDlnaFolder("");  // an empty name shows as "DLNA"
+  CHECK(lib.folders().size() == 5 && lib.folders()[4].isDlna() && lib.folders()[4].name == "DLNA" &&
+        lib.folders()[4].shown == "DLNA");
+  lib.addDlnaFolder("Living Room");
+  CHECK(lib.folders().size() == 6 && lib.folders()[5].isDlna() && lib.folders()[5].shown == "Living Room");
+  const std::string last = r + "/last-channel-dlna.txt";
+  writeText(last, "DLNA\n");  // restored from the remembered channel, like the others
+  CHECK(lib.startFolder(last) == 3);
+  writeText(last, "Living Room\n");
+  CHECK(lib.startFolder(last) == 5);
+  writeText(last, "Gone\n");
+  CHECK(lib.startFolder(last) == 0);
+  std::remove(last.c_str());
+  for (int i = 0; lib.folders().size() < MusicLibrary::kMaxFolders; ++i)
+    lib.addDlnaFolder("Extra " + std::to_string(i));
+  const size_t full = lib.folders().size();
+  lib.addDlnaFolder("One Too Many");  // past the cap: left out
+  CHECK(full == MusicLibrary::kMaxFolders && lib.folders().size() == full);
+}
+
+// The DLNA input in the switch: Spotify -> Local -> DLNA -> Spotify by L2+R2, the waiting
+// and playing lines, its cover, "(paused)", no-op skips, and deactivation + flush on the
+// way out. (No FilePlayer thread: folder tracks are announced by hand where that matters.)
+static void testDlnaSwitch() {
+  char tmpl[] = "/tmp/sr_dlna_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/a.mp3");  // songs right in radio/: the Local input
+
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  lib.addDlnaFolder("DLNA");       // 2 DLNA (before FilePlayer sizes its places)
+  CHECK(lib.folders().size() == 3 && lib.folders()[2].isDlna());
+  if (lib.folders().size() != 3) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, dlnaOn{false};
+  std::atomic<int> dlnaActiveCalls{0};
+  std::string name;
+  float boost = 99.0f;
+  int idlePics = 0, otherPics = 0;
+  bool skippable = true;
+  std::vector<uint8_t> lastFolderPic;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setBoostDb = [&](float b) { boost = b; };
+  d.folderPicture = [&](const std::vector<uint8_t>& p) {
+    ++(p == idlePicture() ? idlePics : otherPics);
+    lastFolderPic = p;
+  };
+  d.setSkippable = [&](bool on) { skippable = on; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f}, "");
+  RecSpotify sp, dl;
+  const std::string mem = r + "/last-channel.txt";
+  sw.setRememberPath(mem);
+  sw.setSpotify(&sp, &muted);
+  sw.setDlna(&dl, [&](bool on) { dlnaOn = on; ++dlnaActiveCalls; });  // device name defaults to "Radio 305"
+  CHECK(!dlnaOn && dlnaActiveCalls == 1 && !sw.dlnaActive());         // told at once: not the tuned input
+  sw.start(0);
+  CHECK(sw.folder() == 0 && sw.spotifyActive() && !sw.dlnaActive() && !muted && boost == 6.0f);
+  sw.spotifyMeta().onNowPlaying({"Spotify Song", "Spotify Artist", "", "", "spotify:track:1", 0});
+  sw.spotifyMeta().onPlaybackState(true);
+  CHECK(out.last().title == "Spotify Song" && out.lastPlayback());
+
+  // Spotify -> Local: Spotify pauses, the net is muted, DLNA stays off, the music gain applies.
+  sw.nextFolder();
+  CHECK(sw.folder() == 1 && sp.pauses == 1 && muted && !dlnaOn && boost == -2.0f);
+  CHECK(lib.startFolder(mem) == 1);
+
+  // Local -> DLNA: the renderer is activated, the net muted, "Waiting for cast" with no Skip.
+  const int idleBeforeDlna = idlePics;
+  const uint64_t flushBeforeDlna = pipe.flushGeneration();
+  sw.nextFolder();
+  CHECK(sw.folder() == 2 && sw.dlnaActive() && dlnaOn && muted && boost == -2.0f);
+  CHECK(pipe.flushGeneration() > flushBeforeDlna);
+  CHECK(name == "DLNA" && out.last().title == "Waiting for cast" && out.last().artist == "Cast to \"Radio 305\"");
+  CHECK(!skippable && idlePics == idleBeforeDlna + 1 && lastFolderPic == idlePicture());
+  CHECK(lib.startFolder(mem) == 2);
+  CHECK(dl.plays == 1);  // entering applied the (unpaused) wheel pause state to the renderer
+
+  // A cover cast before any state is stored, not shown; file tracks never show on DLNA.
+  const int coversBefore = out.covers;
+  const std::vector<uint8_t> castCover{1, 2, 3, 4};
+  sw.onDlnaCover(castCover);
+  CHECK(out.covers == coversBefore);
+  sw.onFileTrack({"File Song", "File Artist", "", "", "/x/a.mp3", 0});
+  CHECK(out.last().title == "Waiting for cast");
+
+  // Playing: title and artist show, the stored cover goes out; the same state again resends nothing.
+  sw.onDlnaState({true, false, "Cast Title", "Cast Artist"});
+  CHECK(out.last().title == "Cast Title" && out.last().artist == "Cast Artist" && out.lastPlayback() && !skippable);
+  CHECK(name == "DLNA" && out.covers == coversBefore + 1 && out.coverBytes() == castCover);
+  const size_t npBefore = out.npCount();
+  sw.onDlnaState({true, false, "Cast Title", "Cast Artist"});
+  CHECK(out.npCount() == npBefore && out.covers == coversBefore + 1);
+
+  // An empty cover while playing brings the fallback picture back; a new one goes straight out.
+  const int idleBeforeFallback = idlePics;
+  sw.onDlnaCover({});
+  CHECK(idlePics == idleBeforeFallback + 1 && lastFolderPic == idlePicture() && out.covers == coversBefore + 1);
+  const std::vector<uint8_t> castCover2{9, 8, 7};
+  sw.onDlnaCover(castCover2);
+  CHECK(out.covers == coversBefore + 2 && out.coverBytes() == castCover2);
+
+  // Next/previous are no-ops on DLNA: neither the renderer nor Spotify (nor the files) is told.
+  const int dlNexts = dl.nexts, dlPrevs = dl.prevs, spNexts = sp.nexts, spPrevs = sp.prevs;
+  sw.next();
+  sw.previous();
+  CHECK(dl.nexts == dlNexts && dl.prevs == dlPrevs && sp.nexts == spNexts && sp.prevs == spPrevs);
+  CHECK(out.last().title == "Cast Title");
+
+  // Paused, by the renderer or by the wheel, names it "(paused)" and reaches the renderer.
+  sw.onDlnaState({false, true, "Cast Title", "Cast Artist"});
+  CHECK(name == "DLNA (paused)" && !out.lastPlayback());
+  const int dlPauses = dl.pauses, dlPlays = dl.plays;
+  sw.setPaused(true);
+  CHECK(dl.pauses == dlPauses + 1 && name == "DLNA (paused)");
+  sw.onDlnaState({true, false, "Cast Title", "Cast Artist"});  // playing, but the wheel paused it
+  CHECK(name == "DLNA (paused)" && out.lastPlayback());
+  sw.setPaused(false);
+  CHECK(dl.plays == dlPlays + 1 && name == "DLNA");
+
+  // DLNA -> Spotify completes the cycle: deactivated, flushed, Spotify resumed and unmuted.
+  const uint64_t flushBeforeAway = pipe.flushGeneration();
+  const int spPlays = sp.plays;
+  sw.nextFolder();
+  CHECK(sw.folder() == 0 && !sw.dlnaActive() && !dlnaOn && !muted && boost == 6.0f);
+  CHECK(pipe.flushGeneration() > flushBeforeAway && sp.plays == spPlays + 1);
+  CHECK(out.last().title == "Spotify Song" && lib.startFolder(mem) == 0);
+
+  // A state reported while away is cached, not shown; file tracks show again on a Files folder.
+  sw.onDlnaState({true, false, "Away Title", "Away Artist"});
+  CHECK(out.last().title == "Spotify Song");
+  sw.nextFolder();  // Spotify -> Local
+  CHECK(sw.folder() == 1 && sp.pauses == 2);
+  sw.onFileTrack({"File Song", "File Artist", "", "", "", 0});
+  CHECK(out.last().title == "File Song");
+  sw.nextFolder();  // Local -> DLNA: the cached cast shows at once
+  CHECK(sw.folder() == 2 && dlnaOn && out.last().title == "Away Title" && out.last().artist == "Away Artist");
+
+  // Switching DLNA -> a music folder deactivates the renderer and flushes.
+  const uint64_t flushBeforeFiles = pipe.flushGeneration();
+  sw.selectFolder(1);
+  CHECK(sw.folder() == 1 && !dlnaOn && !sw.dlnaActive() && muted && boost == -2.0f);
+  CHECK(pipe.flushGeneration() > flushBeforeFiles && lib.startFolder(mem) == 1);
+
+  // Back on DLNA, going idle clears its cover (the fallback picture returns, no art is sent),
+  // and a playing cast with no title shows as "DLNA stream".
+  sw.selectFolder(2);
+  CHECK(sw.folder() == 2 && dlnaOn && out.last().title == "Away Title");
+  const int idleBeforeIdle = idlePics, coversBeforeIdle = out.covers;
+  sw.onDlnaState({false, false, "", ""});
+  CHECK(out.last().title == "Waiting for cast" && name == "DLNA" && !out.lastPlayback());
+  CHECK(idlePics == idleBeforeIdle + 1 && out.covers == coversBeforeIdle);
+  sw.onDlnaState({true, false, "", "Someone"});
+  CHECK(out.last().title == "DLNA stream" && out.last().artist == "Someone");
+  CHECK(otherPics == 0);  // every fallback picture above was the idle one
+
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
 int main(int argc, char** argv) {
   g_assets = argc > 1 ? argv[1] : "tests/assets/music";
   testDecoders();
@@ -356,6 +556,8 @@ int main(int argc, char** argv) {
   testLibrary(r);
   testSwitch(r);
   testSpotifyStates(r);
+  testDlnaLibrary(r);
+  testDlnaSwitch();
   std::system(("rm -rf '" + r.substr(0, r.rfind('/')) + "'").c_str());
   if (g_fail) {
     std::fprintf(stderr, "%d check(s) failed\n", g_fail);

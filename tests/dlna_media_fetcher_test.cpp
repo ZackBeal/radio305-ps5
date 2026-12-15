@@ -161,18 +161,228 @@ int main() {
     CHECK(raw->connectCalls == 0);
   }
 
-  // Chunked transfer encoding bails before any body byte is delivered.
+  // Chunked decoding: multiple chunks streamed to the callback.
   {
     auto fake = std::make_unique<FakeTransport>();
     fake->response =
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: audio/wav\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: audio/wav\r\n\r\n"
+        "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    FakeTransport* raw = fake.get();
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    const auto r = fetcher.fetch("http://example.com/file.wav", collector(got));
+    CHECK(r.ok);
+    CHECK(r.status.code == 200);
+    CHECK(r.status.contentType == "audio/wav");
+    CHECK(got == "hello world");
+    CHECK(r.bytesReceived == 11);
+    CHECK(raw->closeCalls == 1);
+  }
+
+  // Chunk extensions are ignored and trailers run to a blank line.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "3;foo=bar\r\nabc\r\n2;x=y;z\r\nde\r\n0;done=yes\r\nX-Trailer: 1\r\nAnother: two\r\n\r\n";
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    const auto r = fetcher.fetch("http://example.com/file.wav", collector(got));
+    CHECK(r.ok);
+    CHECK(got == "abcde");
+    CHECK(r.bytesReceived == 5);
+  }
+
+  // 1-byte chunks with 1-byte recv() splits: size lines, payload, CRLF
+  // terminators and trailers all arrive piecemeal.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\nT: x\r\n\r\n";
+    fake->recvLimit = 1;
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    const auto r = fetcher.fetch("http://example.com/file.wav", collector(got));
+    CHECK(r.ok);
+    CHECK(got == "abc");
+    CHECK(r.bytesReceived == 3);
+  }
+
+  // LF-only chunk framing is accepted too.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response = "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n3\nabc\n0\n\n";
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    const auto r = fetcher.fetch("http://example.com/file.wav", collector(got));
+    CHECK(r.ok);
+    CHECK(got == "abc");
+  }
+
+  // A malformed chunk-size line is a bad chunked encoding.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\nabc\r\n0\r\n\r\n";
     MediaFetcher fetcher(std::move(fake));
     std::string got;
     const auto r = fetcher.fetch("http://example.com/file.wav", collector(got));
     CHECK(!r.ok);
-    CHECK(has(r.error, "chunked"));
+    CHECK(has(r.error, "bad chunked"));
     CHECK(r.status.code == 0);
     CHECK(got.empty());
+  }
+
+  // Truncated chunk payload (EOF before the promised bytes): pieces
+  // already delivered stay delivered.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    const auto r = fetcher.fetch("http://example.com/file.wav", collector(got));
+    CHECK(!r.ok);
+    CHECK(has(r.error, "EOF"));
+    CHECK(r.status.code == 0);
+    CHECK(got == "abc");
+    CHECK(r.bytesReceived == 3);
+  }
+
+  // Truncated second chunk: the first chunk was already delivered.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n5\r\nxy";
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    const auto r = fetcher.fetch("http://example.com/file.wav", collector(got));
+    CHECK(!r.ok);
+    CHECK(has(r.error, "EOF"));
+    CHECK(got == "abcxy");
+    CHECK(r.bytesReceived == 5);
+  }
+
+  // Clean abort from onChunk inside a chunked body: ok stays true and
+  // reading stops where the callback stopped.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
+    fake->recvLimit = 2;
+    FakeTransport* raw = fake.get();
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    const auto r = fetcher.fetch("http://example.com/file.wav",
+                                 [&got](const uint8_t* p, size_t n) {
+                                   got.append(reinterpret_cast<const char*>(p), n);
+                                   return false;
+                                 });
+    CHECK(r.ok);
+    CHECK(!got.empty());
+    CHECK(got.size() < 6);
+    CHECK(r.bytesReceived == static_cast<int64_t>(got.size()));
+    CHECK(raw->closeCalls == 1);
+  }
+
+  // cancel() mid-chunk: parsed status survives, the rest never arrives.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: audio/mpeg\r\n\r\n"
+        "10\r\n0123456789abcdef\r\n0\r\n\r\n";
+    fake->recvLimit = 2;
+    FakeTransport* raw = fake.get();
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    int chunks = 0;
+    const auto r = fetcher.fetch("http://example.com/stream.mp3",
+      [&](const uint8_t* p, size_t n) {
+        got.append(reinterpret_cast<const char*>(p), n);
+        if (++chunks == 3) {
+          raw->canceled = true;  // simulate another thread
+          fetcher.cancel();
+        }
+        return true;
+      });
+    CHECK(!r.ok);
+    CHECK(r.error == "canceled");
+    CHECK(r.status.code == 200);
+    CHECK(got.size() < 16);
+    CHECK(r.bytesReceived == static_cast<int64_t>(got.size()));
+  }
+
+  // Content-Type params survive in contentTypeFull while contentType is
+  // the stripped lowercase media type.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Type: audio/L16;rate=44100;channels=2\r\n\r\nabc";
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    const auto r = fetcher.fetch("http://example.com/raw.wav", collector(got));
+    CHECK(r.ok);
+    CHECK(r.status.contentType == "audio/l16");
+    CHECK(r.status.contentTypeFull == "audio/L16;rate=44100;channels=2");
+    CHECK(got == "abc");
+  }
+
+  // onHeaders runs once, after parsing and before any body byte, and
+  // returning true lets the (chunked) body stream as usual.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: audio/wav\r\n\r\n"
+        "5\r\nhello\r\n0\r\n\r\n";
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    bool headersCalled = false;
+    size_t gotAtHeaders = 999;
+    int codeAtHeaders = 0;
+    std::string typeAtHeaders;
+    const auto r = fetcher.fetch("http://example.com/file.wav",
+      [&](const FetchStatus& st) {
+        headersCalled = true;
+        gotAtHeaders = got.size();
+        codeAtHeaders = st.code;
+        typeAtHeaders = st.contentType;
+        return true;
+      },
+      collector(got));
+    CHECK(r.ok);
+    CHECK(headersCalled);
+    CHECK(gotAtHeaders == 0);
+    CHECK(codeAtHeaders == 200);
+    CHECK(typeAtHeaders == "audio/wav");
+    CHECK(got == "hello");
+  }
+
+  // onHeaders returning false is a clean abort: status kept, ok true,
+  // transport closed, no body byte delivered.
+  {
+    auto fake = std::make_unique<FakeTransport>();
+    fake->response =
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: audio/wav\r\n\r\n0123456789";
+    FakeTransport* raw = fake.get();
+    MediaFetcher fetcher(std::move(fake));
+    std::string got;
+    int headerCalls = 0;
+    const auto r = fetcher.fetch("http://example.com/file.wav",
+      [&](const FetchStatus& st) {
+        ++headerCalls;
+        CHECK(st.code == 200);
+        CHECK(st.contentLength == 10);
+        return false;
+      },
+      collector(got));
+    CHECK(r.ok);
+    CHECK(headerCalls == 1);
+    CHECK(r.status.code == 200);
+    CHECK(r.status.contentType == "audio/wav");
+    CHECK(r.bytesReceived == 0);
+    CHECK(got.empty());
+    CHECK(raw->closeCalls == 1);
   }
 
   // The callback aborting mid-body stops the reading: ok stays true and

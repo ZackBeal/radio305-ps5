@@ -53,13 +53,24 @@ add_executable(radio305-core
   src/source/decoders_impl.c
   src/source/music_library.cpp
   src/source/file_player.cpp
+  src/source/dlna_source.cpp
   src/source/station_switch.cpp
   src/source/embedded_art.cpp
+  src/dlna/avtransport.cpp
+  src/dlna/descriptors.cpp
+  src/dlna/didl.cpp
+  src/dlna/http.cpp
+  src/dlna/media_fetcher.cpp
+  src/dlna/renderer.cpp
+  src/dlna/soap.cpp
+  src/dlna/ssdp.cpp
   src/art/cover_art.cpp
   src/art/bc7.cpp
   src/art/no_artwork.cpp
   src/art/online_cover.cpp
   src/audio/pcm_pipeline.cpp
+  src/audio/streaming_mp3.cpp
+  src/audio/streaming_audio.cpp
   src/sink/sinks.cpp
   src/platform/platform.cpp
   src/game/ps5_game_memory.cpp
@@ -255,6 +266,27 @@ add_executable(dlna_media_fetcher_test tests/dlna_media_fetcher_test.cpp src/dln
 target_include_directories(dlna_media_fetcher_test PRIVATE src)
 target_link_libraries(dlna_media_fetcher_test PRIVATE Threads::Threads)
 add_test(NAME dlna_media_fetcher COMMAND dlna_media_fetcher_test)
+
+add_executable(dlna_didl_test tests/dlna_didl_test.cpp src/dlna/didl.cpp)
+target_include_directories(dlna_didl_test PRIVATE src)
+add_test(NAME dlna_didl COMMAND dlna_didl_test)
+
+add_executable(streaming_audio_test tests/streaming_audio_test.cpp
+  src/audio/streaming_audio.cpp src/audio/streaming_mp3.cpp src/source/decoders_impl.c)
+target_include_directories(streaming_audio_test PRIVATE src)
+add_test(NAME streaming_audio COMMAND streaming_audio_test ${CMAKE_SOURCE_DIR}/tests/assets/music)
+
+add_executable(dlna_source_test tests/dlna_source_test.cpp
+  src/source/dlna_source.cpp
+  src/dlna/renderer.cpp src/dlna/avtransport.cpp src/dlna/soap.cpp
+  src/dlna/http.cpp src/dlna/descriptors.cpp src/dlna/ssdp.cpp
+  src/dlna/didl.cpp src/dlna/media_fetcher.cpp
+  src/audio/streaming_audio.cpp src/audio/streaming_mp3.cpp src/audio/pcm_pipeline.cpp
+  src/source/decoders_impl.c
+  src/art/cover_art.cpp src/platform/platform.cpp)
+target_include_directories(dlna_source_test PRIVATE src)
+target_link_libraries(dlna_source_test PRIVATE Threads::Threads)
+add_test(NAME dlna_source COMMAND dlna_source_test)
 
 add_executable(mdns_test tests/mdns_test.cpp src/mdns/mdns.cpp)
 target_include_directories(mdns_test PRIVATE src)
