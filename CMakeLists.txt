@@ -256,6 +256,18 @@ target_include_directories(dlna_media_fetcher_test PRIVATE src)
 target_link_libraries(dlna_media_fetcher_test PRIVATE Threads::Threads)
 add_test(NAME dlna_media_fetcher COMMAND dlna_media_fetcher_test)
 
+add_executable(mdns_test tests/mdns_test.cpp src/mdns/mdns.cpp)
+target_include_directories(mdns_test PRIVATE src)
+add_test(NAME mdns COMMAND mdns_test)
+
+add_executable(airplay_rtsp_test tests/airplay_rtsp_test.cpp src/airplay/rtsp.cpp)
+target_include_directories(airplay_rtsp_test PRIVATE src)
+add_test(NAME airplay_rtsp COMMAND airplay_rtsp_test)
+
+add_executable(airplay_rtp_test tests/airplay_rtp_test.cpp src/airplay/rtp.cpp)
+target_include_directories(airplay_rtp_test PRIVATE src)
+add_test(NAME airplay_rtp COMMAND airplay_rtp_test)
+
 # Host-only DLNA PoC runner (docs/explore/next-sources.md).
 add_executable(dlna-poc tools/dlna-poc/main.cpp
   src/dlna/renderer.cpp src/dlna/avtransport.cpp src/dlna/soap.cpp
