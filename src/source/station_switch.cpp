@@ -2,6 +2,8 @@
 // Copyright (C) 2026 ZackBeal
 #include "station_switch.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 
@@ -65,7 +67,7 @@ void StationSwitch::runArt() {
         std::lock_guard<std::mutex> la(artMx_);
         latest = seq == artSeq_;
       }
-      if (latest && folder == cur_ && lib_.folders()[size_t(cur_)].kind == FolderKind::Files)
+      if (latest && cur_ >= 0 && folder == cur_ && lib_.folders()[size_t(cur_)].kind == FolderKind::Files)
         display_.folderPicture(have ? rgba : lib_.folders()[size_t(cur_)].cover);  // no cover of its own: the folder's
     }
     l.lock();
@@ -76,7 +78,7 @@ void StationSwitch::setSpotify(Controllable* c, std::atomic<bool>* netMuted) {
   std::lock_guard<std::mutex> lk(mx_);
   spotify_ = c;
   netMuted_ = netMuted;
-  if (netMuted_) *netMuted_ = !lib_.folders()[size_t(cur_)].isSpotify();
+  if (netMuted_) *netMuted_ = cur_ < 0 || !lib_.folders()[size_t(cur_)].isSpotify();  // silent idle stays muted
 }
 
 void StationSwitch::setDlna(Controllable* c, std::function<void(bool)> setActive, std::string deviceName) {
@@ -86,7 +88,7 @@ void StationSwitch::setDlna(Controllable* c, std::function<void(bool)> setActive
   dlnaDeviceName_ = deviceName.empty() ? "Radio 305" : std::move(deviceName);
   // Called under mx_ like the display callbacks: the renderer's setActive only records the
   // flag (an atomic on its side), so it cannot re-enter here.
-  if (dlnaSetActive_) dlnaSetActive_(lib_.folders()[size_t(cur_)].isDlna());
+  if (dlnaSetActive_) dlnaSetActive_(cur_ >= 0 && lib_.folders()[size_t(cur_)].isDlna());
 }
 
 // ---- Spotify side: cached always, shown only while folder 0 is tuned ----
@@ -95,12 +97,12 @@ void StationSwitch::SpotifyMeta::onNowPlaying(const NowPlaying& np) {
   s_.spotifyNp_ = np;
   s_.haveSpotifyNp_ = true;
   if (np.title.empty()) s_.spotifyCover_.clear();  // nothing loaded: its cover goes with it
-  if (s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
+  if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onPlaybackState(bool playing) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.spotifyPlaying_ = playing;
-  if (s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) {
+  if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) {
     for (auto* m : s_.outs_) m->onPlaybackState(playing);
     s_.showSpotify(false);
   }
@@ -108,12 +110,12 @@ void StationSwitch::SpotifyMeta::onPlaybackState(bool playing) {
 void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.link_ = link;
-  if (s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
+  if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onCoverArt(const std::vector<uint8_t>& rgba) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.spotifyCover_ = rgba;
-  if (s_.lib_.folders()[size_t(s_.cur_)].isSpotify() && s_.link_ == SourceLink::Ready && !s_.spotifyNp_.title.empty()) {
+  if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify() && s_.link_ == SourceLink::Ready && !s_.spotifyNp_.title.empty()) {
     for (auto* m : s_.outs_) m->onCoverArt(rgba);
     s_.shownPic_ = 2;
   }
@@ -130,7 +132,7 @@ void StationSwitch::onDlnaState(const DlnaInfo& info) {
   std::lock_guard<std::mutex> lk(mx_);
   dlnaInfo_ = info;
   if (!info.playing && !info.paused) dlnaCover_.clear();  // idle again: its picture goes with it
-  if (lib_.folders()[size_t(cur_)].isDlna()) {
+  if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isDlna()) {
     for (auto* m : outs_) m->onPlaybackState(info.playing && !info.paused);
     showDlna(false);
   }
@@ -139,14 +141,15 @@ void StationSwitch::onDlnaState(const DlnaInfo& info) {
 void StationSwitch::onDlnaCover(const std::vector<uint8_t>& rgba) {
   std::lock_guard<std::mutex> lk(mx_);
   dlnaCover_ = rgba;
-  if (lib_.folders()[size_t(cur_)].isDlna() && (dlnaInfo_.playing || dlnaInfo_.paused) && !rgba.empty()) {
+  if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isDlna() && (dlnaInfo_.playing || dlnaInfo_.paused) && !rgba.empty()) {
     for (auto* m : outs_) m->onCoverArt(rgba);
     shownPic_ = 2;
   }
-  if (lib_.folders()[size_t(cur_)].isDlna() && rgba.empty()) showDlna(true);  // back to the fallback picture
+  if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isDlna() && rgba.empty()) showDlna(true);  // back to the fallback picture
 }
 
 void StationSwitch::showSpotify(bool force) {
+  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to show
   const MusicFolder& f = lib_.folders()[size_t(cur_)];
   std::string name = f.shown;
   NowPlaying np;
@@ -189,6 +192,7 @@ void StationSwitch::showSpotify(bool force) {
 }
 
 void StationSwitch::showDlna(bool force) {
+  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to show
   const MusicFolder& f = lib_.folders()[size_t(cur_)];
   std::string name = f.shown;
   NowPlaying np;
@@ -221,7 +225,7 @@ void StationSwitch::showDlna(bool force) {
 
 void StationSwitch::onFileTrack(const NowPlaying& np) {
   std::lock_guard<std::mutex> lk(mx_);
-  if (lib_.folders()[size_t(cur_)].kind != FolderKind::Files) return;
+  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size() || lib_.folders()[size_t(cur_)].kind != FolderKind::Files) return;
   for (auto* m : outs_) m->onNowPlaying(np);
   if (artThread_.joinable() && !np.trackId.empty()) {  // the song's own cover (trackId = its path)
     {
@@ -233,9 +237,93 @@ void StationSwitch::onFileTrack(const NowPlaying& np) {
 }
 
 // ---- switching ----
+bool StationSwitch::kindEnabledLocked(FolderKind kind) const {
+  return size_t(kind) < 3 && enabled_[size_t(kind)];
+}
+
+bool StationSwitch::folderEligibleLocked(size_t i) const {
+  if (i >= lib_.folders().size()) return false;
+  const MusicFolder& f = lib_.folders()[i];
+  if (!kindEnabledLocked(f.kind)) return false;
+  if (f.kind == FolderKind::Files) return !f.tracks.empty();
+  // Spotify shows its status lines even with nothing playing, and a DLNA folder counts
+  // while its kind is enabled: entering it activates the renderer (when one is bound)
+  // and "Waiting for cast" is its idle display, so it needs no tracks of its own.
+  return true;
+}
+
+int StationSwitch::firstEligibleLocked() const {
+  for (size_t i = 0; i < lib_.folders().size(); ++i)
+    if (folderEligibleLocked(i)) return int(i);
+  return -1;
+}
+
+int StationSwitch::nextEligibleLocked() const {
+  const int n = int(lib_.folders().size());
+  if (n == 0) return -1;
+  if (cur_ < 0) return firstEligibleLocked();  // silent idle: the first eligible folder
+  for (int i = 1; i < n; ++i) {
+    const int c = (cur_ + i) % n;
+    if (folderEligibleLocked(size_t(c))) return c;
+  }
+  return -1;
+}
+
+void StationSwitch::enterIdleLocked() {
+  // Stop whichever input is being left, then silence everything: this is the clean
+  // state when no input is enabled (or none has anything to play).
+  if (cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isSpotify() && spotifyPlaying_ &&
+      spotify_) {
+    spotify_->setPaused(true);
+    resumeSpotify_ = true;  // picking Spotify again resumes it, as selectFolder does
+  }
+  files_.activate(-1);  // stop the file player (also the Files way out)
+  if (dlnaSetActive_) dlnaSetActive_(false);
+  if (netMuted_) *netMuted_ = true;
+  pipe_.requestFlush();  // the old folder's buffered audio must not play under the idle label
+  cur_ = -1;
+  allDisabled_ = true;
+  if (display_.setBoostDb) display_.setBoostDb(gains_.musicDb);
+  if (display_.setName) display_.setName("Radio 305");
+  shownName_ = "Radio 305";
+  if (display_.setSkippable) display_.setSkippable(false);
+  NowPlaying np;
+  np.title = "All inputs off";
+  for (auto* m : outs_) m->onNowPlaying(np);
+  for (auto* m : outs_) m->onPlaybackState(false);
+  shownText_ = np.title + "\n" + np.artist;
+  if (display_.folderPicture) display_.folderPicture(idlePicture());
+  shownPic_ = 1;
+}
+
+void StationSwitch::switchLocked(int k) {
+  if (k < 0 || size_t(k) >= lib_.folders().size()) return;
+  const bool wasSpotify =
+      cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isSpotify();
+  const std::string from =
+      cur_ >= 0 && size_t(cur_) < lib_.folders().size() ? lib_.folders()[size_t(cur_)].shown : "";
+  logf("radio: folder %d \"%s\" -> %d \"%s\"", cur_, from.c_str(), k, lib_.folders()[size_t(k)].shown.c_str());
+  if (wasSpotify && spotifyPlaying_ && spotify_) {  // pause Spotify while another input plays
+    spotify_->setPaused(true);
+    resumeSpotify_ = true;
+  }
+  pipe_.requestFlush();  // the old folder's buffered audio must not play under the new name
+  enter(k, true);
+  if (!rememberPath_.empty())
+    if (FILE* f = std::fopen(rememberPath_.c_str(), "wb")) {
+      std::fprintf(f, "%s\n", lib_.folders()[size_t(k)].shown.c_str());
+      std::fclose(f);
+    }
+}
+
 void StationSwitch::enter(int k, bool announce) {
+  if (k < 0 || size_t(k) >= lib_.folders().size()) {
+    enterIdleLocked();
+    return;
+  }
   const MusicFolder& f = lib_.folders()[size_t(k)];
   cur_ = k;
+  allDisabled_ = false;
   if (display_.setBoostDb) display_.setBoostDb(f.isSpotify() ? gains_.spotifyDb : gains_.musicDb);
   if (f.isSpotify()) {
     files_.activate(-1);
@@ -272,45 +360,94 @@ void StationSwitch::enter(int k, bool announce) {
 void StationSwitch::start(int k) {
   std::lock_guard<std::mutex> lk(mx_);
   if (k < 0 || size_t(k) >= lib_.folders().size()) k = 0;
-  enter(k, true);
+  if (folderEligibleLocked(size_t(k))) {
+    enter(k, true);  // the requested folder (no Spotify pause/flush, as before)
+    return;
+  }
+  const int first = firstEligibleLocked();  // requested folder off or empty: first that can play
+  if (first >= 0)
+    enter(first, true);
+  else
+    enterIdleLocked();  // nothing eligible: clean silent idle
 }
 
-void StationSwitch::selectFolder(int k) {
+void StationSwitch::setGains(float spotifyDb, float musicDb) {
   std::lock_guard<std::mutex> lk(mx_);
-  if (k < 0 || size_t(k) >= lib_.folders().size() || k == cur_) return;
-  const bool wasSpotify = lib_.folders()[size_t(cur_)].isSpotify();
-  logf("radio: folder %d \"%s\" -> %d \"%s\"", cur_, lib_.folders()[size_t(cur_)].shown.c_str(), k,
-       lib_.folders()[size_t(k)].shown.c_str());
-  if (wasSpotify && spotifyPlaying_ && spotify_) {  // pause Spotify while a music folder plays
-    spotify_->setPaused(true);
-    resumeSpotify_ = true;
-  }
-  pipe_.requestFlush();  // the old folder's buffered audio must not play under the new name
-  enter(k, true);
-  if (!rememberPath_.empty())
-    if (FILE* f = std::fopen(rememberPath_.c_str(), "wb")) {
-      std::fprintf(f, "%s\n", lib_.folders()[size_t(k)].shown.c_str());
-      std::fclose(f);
-    }
+  if (!std::isnan(spotifyDb)) gains_.spotifyDb = std::clamp(spotifyDb, -24.0f, 18.0f);
+  if (!std::isnan(musicDb)) gains_.musicDb = std::clamp(musicDb, -24.0f, 18.0f);
+  // Apply the active input's gain at once (the display forwards it to the leveler).
+  if (display_.setBoostDb && cur_ >= 0 && size_t(cur_) < lib_.folders().size())
+    display_.setBoostDb(lib_.folders()[size_t(cur_)].isSpotify() ? gains_.spotifyDb : gains_.musicDb);
+}
+
+size_t StationSwitch::activeFolder() const {
+  std::lock_guard<std::mutex> lk(mx_);
+  return cur_ < 0 ? size_t(-1) : size_t(cur_);  // silent idle: no folder is active
+}
+
+bool StationSwitch::selectFolder(size_t index) {
+  std::lock_guard<std::mutex> lk(mx_);
+  if (index >= lib_.folders().size()) return false;
+  const int k = int(index);
+  if (k == cur_) return true;
+  if (!folderEligibleLocked(index)) return false;  // disabled input or an empty Files folder
+  switchLocked(k);
+  return true;
 }
 
 void StationSwitch::nextFolder() {
-  int k = -1;
-  {
-    std::lock_guard<std::mutex> lk(mx_);
-    const int n = int(lib_.folders().size());
-    for (int i = 1; i < n && k < 0; ++i) {
-      const int c = (cur_ + i) % n;
-      const MusicFolder& f = lib_.folders()[size_t(c)];
-      if (f.isSpotify() || f.isDlna() || !f.tracks.empty()) k = c;
-    }
+  std::lock_guard<std::mutex> lk(mx_);
+  const int k = nextEligibleLocked();  // skips disabled inputs and empty Files folders
+  if (k >= 0)
+    switchLocked(k);
+  else if (cur_ < 0)
+    enterIdleLocked();  // already silent idle: stay there, label intact
+  else
+    logf("radio: L2+R2: no other channel to switch to");
+}
+
+bool StationSwitch::inputEnabled(FolderKind kind) const {
+  std::lock_guard<std::mutex> lk(mx_);
+  return kindEnabledLocked(kind);
+}
+
+size_t StationSwitch::enabledFolderCount() const {
+  std::lock_guard<std::mutex> lk(mx_);
+  size_t n = 0;
+  for (size_t i = 0; i < lib_.folders().size(); ++i)
+    if (folderEligibleLocked(i)) ++n;
+  return n;
+}
+
+void StationSwitch::setInputEnabled(FolderKind kind, bool on) {
+  std::lock_guard<std::mutex> lk(mx_);
+  if (size_t(kind) >= 3) return;
+  enabled_[size_t(kind)] = on;
+  if (cur_ < 0) {
+    if (!on) return;  // silent idle and staying that way
+    // Re-enabling from silent idle: enter the first eligible folder of this kind at once.
+    for (size_t i = 0; i < lib_.folders().size(); ++i)
+      if (lib_.folders()[i].kind == kind && folderEligibleLocked(i)) {
+        switchLocked(int(i));
+        break;
+      }
+    return;  // no folder of this kind can play: stay silently idle
   }
-  if (k >= 0) selectFolder(k);
-  else logf("radio: L2+R2: no other channel to switch to");
+  if (on) return;  // enabling another input never yanks the listener off the current one
+  if (lib_.folders()[size_t(cur_)].kind != kind) return;  // leaving a different input: unaffected
+  // The active input was disabled: enter() on the next eligible folder stops the old
+  // input (Spotify paused in switchLocked, DLNA deactivated, files deactivated there),
+  // or there is none left and silent idle stops it instead.
+  const int k = nextEligibleLocked();
+  if (k >= 0)
+    switchLocked(k);
+  else
+    enterIdleLocked();
 }
 
 void StationSwitch::next() {
   std::lock_guard<std::mutex> lk(mx_);
+  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to skip in
   if (lib_.folders()[size_t(cur_)].isSpotify()) {
     if (spotify_) spotify_->next();
   } else if (!lib_.folders()[size_t(cur_)].isDlna()) {  // DLNA: transport is the casting app's
@@ -319,6 +456,7 @@ void StationSwitch::next() {
 }
 void StationSwitch::previous() {
   std::lock_guard<std::mutex> lk(mx_);
+  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to skip in
   if (lib_.folders()[size_t(cur_)].isSpotify()) {
     if (spotify_) spotify_->previous();
   } else if (!lib_.folders()[size_t(cur_)].isDlna()) {
@@ -327,7 +465,8 @@ void StationSwitch::previous() {
 }
 void StationSwitch::setPaused(bool p) {
   std::lock_guard<std::mutex> lk(mx_);
-  userPaused_ = p;
+  userPaused_ = p;  // remembered even in silent idle, and applied when an input is entered
+  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;
   if (lib_.folders()[size_t(cur_)].isSpotify()) {
     if (spotify_) spotify_->setPaused(p);
   } else if (lib_.folders()[size_t(cur_)].isDlna()) {

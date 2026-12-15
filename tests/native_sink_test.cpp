@@ -361,6 +361,83 @@ int main() {
     s13.uninstall();
     CHECK(g13.get<uint64_t>(B + VT) == B + GEN);
   }
+  {  // live setters: volume/hint getters, and setLiveLabel/setWheelIcon toggled while running:
+     // the sink thread applies each change in step() (WheelRefresh recreated or dropped, the
+     // icon restored or re-triggered) without a restart. The takeover waits in this fake game
+     // (no text store), so no icon is built; the getters and the steps are what is checked.
+    FakeKernel k31;
+    FakeGame g31(k31);
+    setupGame(g31, k31);
+    const std::string liveSigs = takeoverSigs + tunedSig + textVtableSig +
+        "script_events=0xa0000\nradio_mgr.ui=0xb0000\nradio_mgr.ui_count=0xb0008\n"
+        "icon_index.buckets=0xb0010\nicon_index.counts=0xb0018\nicon_index.pages=0xb0020\n"
+        "icon_slots=0xb0028\nicon_texture_vtable=0xa3b7d20\n";
+    NativeSink s31(g31, k31, sigs(liveSigs));
+    fakeTime(s31);
+    s31.setTakeover(true);
+    CHECK(s31.liveLabel() == int(WheelRefresh::Mode::On) && s31.wheelIcon() && s31.volume() == 100 && s31.hint());
+    s31.setVolume(73);
+    CHECK(s31.volume() == 73);
+    s31.setVolume(999);
+    CHECK(s31.volume() == 100);
+    s31.setHint(false);
+    CHECK(!s31.hint());
+    s31.setHint(true);
+    CHECK(s31.hint());
+    s31.setLiveLabel(WheelRefresh::Mode::Off);
+    s31.setWheelIcon(false);
+    CHECK(s31.liveLabel() == int(WheelRefresh::Mode::Off) && !s31.wheelIcon());
+    PcmPipeline p31(48000, {48000, 2});
+    CHECK(s31.prepare(p31));  // icon/live-label sigs resolve even starting Off
+    s31.step(4000);
+    s31.step(4003.1);
+    CHECK(s31.installed());
+    s31.setLiveLabel(WheelRefresh::Mode::Watch);
+    CHECK(s31.liveLabel() == int(WheelRefresh::Mode::Watch));
+    s31.step(4003.2);
+    s31.setLiveLabel(WheelRefresh::Mode::On);
+    s31.step(4003.3);
+    s31.setLiveLabel(WheelRefresh::Mode::Off);
+    s31.step(4003.4);
+    CHECK(s31.liveLabel() == int(WheelRefresh::Mode::Off));
+    s31.setWheelIcon(true);
+    CHECK(s31.wheelIcon());
+    s31.step(4003.5);
+    s31.setWheelIcon(false);
+    CHECK(!s31.wheelIcon());
+    s31.step(4003.6);
+    s31.setIcon(true);  // the original setter spelling, same switch
+    CHECK(s31.wheelIcon());
+    s31.step(4003.7);
+    CHECK(s31.takeoverStatus() == StationTakeover::Status::Waiting);
+    s31.uninstall();
+    CHECK(g31.get<uint64_t>(B + VT) == B + GEN);
+  }
+  {  // missing icon/live-label signatures: still installs and takes over (they are optional),
+     // and toggling them on steps harmlessly (nothing is built without the signatures)
+    FakeKernel k32;
+    FakeGame g32(k32);
+    setupGame(g32, k32);
+    NativeSink s32(g32, k32, sigs(takeoverSigs + tunedSig + textVtableSig));
+    fakeTime(s32);
+    s32.setTakeover(true);
+    s32.setWheelIcon(true);
+    s32.setLiveLabel(WheelRefresh::Mode::On);
+    PcmPipeline p32(48000, {48000, 2});
+    CHECK(s32.prepare(p32));
+    s32.step(4100);
+    s32.step(4103.1);
+    CHECK(s32.installed());
+    s32.setWheelIcon(false);
+    s32.step(4103.2);
+    s32.setWheelIcon(true);
+    s32.setLiveLabel(WheelRefresh::Mode::Off);
+    s32.step(4103.3);
+    s32.setLiveLabel(WheelRefresh::Mode::On);
+    s32.step(4103.4);
+    s32.uninstall();
+    CHECK(g32.get<uint64_t>(B + VT) == B + GEN);
+  }
   // Something else is mapped at our address: never touched; the next slot instead, and a later
   // run finds our block there (by its tag), not the other mapping.
   {

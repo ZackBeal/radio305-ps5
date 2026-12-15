@@ -44,6 +44,7 @@
 //   live_label=1              the open wheel shows a new song at once; watch = log only; 0 = off
 //   song_line=0               1 = use the game's song line when the station has a title text
 //                             (experimental: v1 shows only the first song; leave it at 0)
+//   settings_menu=1           the 'Radio 305' section in Pause -> Settings -> Audio; 0 = off
 //
 // Album art and network
 //   dns=192.0.2.1             DNS server for cover downloads (the payload has no resolver of its
@@ -55,6 +56,8 @@
 //   cover_source=deezer       deezer (the most played version) or musicbrainz (towards the original album)
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace sr {
 
@@ -71,6 +74,7 @@ struct Config {
   std::string netBind = "127.0.0.1";
   std::string soloistWs = "127.0.0.1:9090";  // Soloist's --ws API (empty = none, e.g. a PC bridge)
   bool music = true;
+  bool spotify = true;  // Spotify input enabled, default on
   std::string sigs = "/data/radio305/gta6-sigs.txt";  // sigscan export of the game's addresses
   bool sigsUnchecked = false;
   bool wheelHint = true;
@@ -80,6 +84,7 @@ struct Config {
   std::string coverSource = "deezer";   // cover_source=deezer|musicbrainz
   int liveLabel = 2;                    // live_label=1 (2 = on, the default) | watch (1: log only) | 0
   bool songLine = false;                // song_line=0|1; fall back to the name text during gaps
+  bool settingsMenu = true;             // settings_menu=0: no 'Radio 305' section in Pause -> Settings -> Audio
   uint32_t radioStation = 0xFD094486u;  // the hidden station taken over (Thrillbilly)
   std::string radioDir = "/data/radio305/music";
   std::string spotifyFolder = "Spotify";
@@ -96,5 +101,13 @@ struct Config {
   bool set(const std::string& key, const std::string& value);
   void clamp();
 };
+
+// Atomically applies key=value updates to the config file at path: existing
+// comments, blank lines, unknown keys, ordering and line endings are preserved,
+// updated keys are rewritten in place (every occurrence), missing keys are
+// appended. Unknown/invalid updates and symlink targets are refused without
+// modifying the file; on failure *err (if given) holds a message.
+bool updateConfigFile(const std::string& path, const std::vector<std::pair<std::string, std::string>>& updates,
+                      std::string* err = nullptr);
 
 }  // namespace sr

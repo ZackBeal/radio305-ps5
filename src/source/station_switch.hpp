@@ -76,17 +76,38 @@ class StationSwitch final : public Controllable {
   void setDlna(Controllable* c, std::function<void(bool)> setActive, std::string deviceName = "Radio 305");
   void onDlnaState(const DlnaInfo& info);                     // the renderer's playback state
   void onDlnaCover(const std::vector<uint8_t>& rgba);          // its current picture (empty = none)
-  bool dlnaActive() const { return lib_.folders()[size_t(cur_)].isDlna(); }
+  bool dlnaActive() const {
+    std::lock_guard<std::mutex> lk(mx_);
+    return cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isDlna();
+  }
   // Give this to the Spotify side instead of the real sinks.
   MetadataSink& spotifyMeta() { return spotifyMeta_; }
   // FilePlayer's track callback.
   void onFileTrack(const NowPlaying& np);
 
-  void start(int k);         // the folder to start on (no Spotify pause/flush)
-  void selectFolder(int k);  // switch to folder k
-  void nextFolder();         // L2+R2: the next channel that can play (wraps; empty folders skipped)
-  int folder() const { return cur_; }
-  bool spotifyActive() const { return lib_.folders()[size_t(cur_)].isSpotify(); }
+  void start(int k);  // the folder to start on (no Spotify pause/flush)
+  // Switch to folder index: false if out of bounds, its input is disabled, or it is an
+  // empty Files folder (as nextFolder skips them); true if selected, or already active.
+  bool selectFolder(size_t index);
+  void nextFolder();  // L2+R2: the next channel that can play (wraps; empty folders skipped)
+  // Live per-input toggles (Files / Spotify / Dlna), by FolderKind. Disabling the active
+  // input switches to the next eligible folder, or to silent idle when none is left;
+  // enabling a kind while silent-idle enters its first eligible folder at once.
+  void setInputEnabled(FolderKind kind, bool on);
+  bool inputEnabled(FolderKind kind) const;
+  size_t enabledFolderCount() const;  // folders that could be entered right now
+  // The make-up gains (live-changeable): each clamped to [-24, 18] dB; the active input's
+  // gain is applied at once.
+  void setGains(float spotifyDb, float musicDb);
+  size_t activeFolder() const;
+  int folder() const {
+    std::lock_guard<std::mutex> lk(mx_);
+    return cur_;
+  }
+  bool spotifyActive() const {
+    std::lock_guard<std::mutex> lk(mx_);
+    return cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isSpotify();
+  }
 
   // Controllable: the wheel's next / previous, and pause
   void next() override;
@@ -108,6 +129,12 @@ class StationSwitch final : public Controllable {
   void enter(int k, bool announce);
   void showSpotify(bool force);  // mx_ held, the Spotify input on
   void showDlna(bool force);     // mx_ held, the DLNA input on
+  bool kindEnabledLocked(FolderKind kind) const;          // mx_ held
+  bool folderEligibleLocked(size_t i) const;              // mx_ held: kind on and able to play
+  int firstEligibleLocked() const;                        // mx_ held: -1 when none is eligible
+  int nextEligibleLocked() const;                         // mx_ held: next after cur_ (first when idle)
+  void enterIdleLocked();                                 // mx_ held: silent idle, cur_ = -1
+  void switchLocked(int k);                               // mx_ held: k eligible, enter it (pause/flush/remember)
   void runArt();  // the songs' embedded covers, off the audio threads (latest song wins)
 
   const MusicLibrary& lib_;
@@ -120,8 +147,10 @@ class StationSwitch final : public Controllable {
   std::string spotifyCoverPath_;
   SpotifyMeta spotifyMeta_{*this};
 
-  std::mutex mx_;
-  int cur_ = 0;
+  mutable std::mutex mx_;
+  int cur_ = 0;  // -1 = silent idle (allDisabled_, no folder entered)
+  bool enabled_[3] = {true, true, true};  // by FolderKind (Files, Spotify, Dlna), under mx_
+  bool allDisabled_ = false;              // cur_ < 0: every input is off or has nothing to play
   Controllable* spotify_ = nullptr;
   Controllable* dlna_ = nullptr;
   std::function<void(bool)> dlnaSetActive_;

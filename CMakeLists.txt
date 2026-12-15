@@ -85,6 +85,7 @@ add_executable(radio305-core
   src/game/station_takeover.cpp
   src/game/wheel_refresh.cpp
   src/game/station_icon.cpp
+  src/game/settings_menu.cpp
 )
 target_include_directories(radio305-core PRIVATE src)
 target_compile_definitions(radio305-core PRIVATE SR_VERSION="${SR_VERSION}")
@@ -142,7 +143,7 @@ set_tests_properties(net_source PROPERTIES TIMEOUT 30)
 add_executable(native_sink_test tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
   src/game/track_info.cpp src/game/song_line.cpp
-  src/game/station_icon.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
+  src/game/station_icon.cpp src/game/settings_menu.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
   src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
 target_include_directories(native_sink_test PRIVATE src)
 target_link_libraries(native_sink_test PRIVATE Threads::Threads)
@@ -165,6 +166,10 @@ add_test(NAME proc_supervise COMMAND proc_supervise_test)
 add_executable(no_track_test tests/no_track_test.cpp src/game/no_track.cpp)
 target_include_directories(no_track_test PRIVATE src)
 add_test(NAME no_track COMMAND no_track_test)
+
+add_executable(settings_menu_test tests/settings_menu_test.cpp src/game/settings_menu.cpp src/platform/platform.cpp)
+target_include_directories(settings_menu_test PRIVATE src)
+add_test(NAME settings_menu COMMAND settings_menu_test)
 
 add_executable(station_takeover_test tests/station_takeover_test.cpp src/game/station_takeover.cpp src/game/no_track.cpp
   src/game/text_store.cpp src/game/track_info.cpp src/game/song_line.cpp src/platform/platform.cpp)
@@ -208,6 +213,10 @@ add_test(NAME mixer COMMAND mixer_test)
 add_executable(trigger_gesture_test tests/trigger_gesture_test.cpp)
 target_include_directories(trigger_gesture_test PRIVATE src)
 add_test(NAME trigger_gesture COMMAND trigger_gesture_test)
+
+add_executable(config_test tests/config_test.cpp src/config.cpp src/platform/platform.cpp)
+target_include_directories(config_test PRIVATE src)
+add_test(NAME config COMMAND config_test)
 
 add_executable(bc7_test tests/bc7_test.cpp src/art/bc7.cpp src/art/cover_art.cpp src/platform/platform.cpp)
 target_include_directories(bc7_test PRIVATE src)

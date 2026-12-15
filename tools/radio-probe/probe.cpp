@@ -1851,6 +1851,191 @@ void bootMap(sr::GameMemory& m) {
   toast(result == B ? "Radio probe block test done: block OK" : "Radio probe block test done: no block");
 }
 
+// ---- settings row pool watch (mode "settingsprobe", strictly read only) ----
+// probe-arg.txt: "<pool_rva_hex> [duration_sec]"; without a pool RVA the
+// settings_row_pool signature is used. probe-delay.txt: optional start delay.
+void settingsProbe(sr::GameMemory& m) {
+  long delay_long = 0;
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-delay.txt", "r")) {
+    char line[128] = {};
+    if (std::fgets(line, sizeof line, f)) {
+      errno = 0;
+      char* end = nullptr;
+      const long parsed = std::strtol(line, &end, 10);
+      if (end != line && errno != ERANGE) delay_long = parsed;
+    }
+    std::fclose(f);
+  }
+  if (delay_long < 0) delay_long = 0;
+  if (delay_long > 120) delay_long = 120;
+  const int delay_sec = int(delay_long);
+
+  uint64_t poolRva = 0;
+  long duration_long = 45;
+  if (FILE* f = std::fopen(PROBE_DIR "/probe-arg.txt", "r")) {
+    char line[128] = {};
+    if (std::fgets(line, sizeof line, f)) {
+      errno = 0;
+      char* end = nullptr;
+      const unsigned long long parsedRva = std::strtoull(line, &end, 16);
+      if (end != line && errno != ERANGE) {
+        poolRva = uint64_t(parsedRva);
+        errno = 0;
+        char* endDuration = nullptr;
+        const long parsedDuration = std::strtol(end, &endDuration, 10);
+        if (endDuration != end && errno != ERANGE) duration_long = parsedDuration;
+      }
+    }
+    std::fclose(f);
+  }
+  if (duration_long < 5) duration_long = 5;
+  if (duration_long > 300) duration_long = 300;
+  const int duration_sec = int(duration_long);
+
+  uint32_t min_used = 0, max_used = 0, last_cap = 0;
+  int snapshots = 0;
+  if (!poolRva && !need("settings_row_pool", poolRva)) {
+    L("settingsprobe: no pool RVA in probe-arg.txt and no settings_row_pool signature");
+    L("settingsprobe: summary min_used=%u max_used=%u last_cap=%u snapshots=%d", (unsigned)min_used,
+      (unsigned)max_used, (unsigned)last_cap, snapshots);
+    toast("Radio probe: settingsprobe done");
+    return;
+  }
+  if (poolRva > 0x20000000ULL) {
+    L("settingsprobe: pool RVA %#llx out of range (max %#llx)", (unsigned long long)poolRva,
+      (unsigned long long)0x20000000ULL);
+    return;
+  }
+  const uint64_t poolGlobalVa = kBase + poolRva;
+  L("settingsprobe: pool global %#llx duration %d s", (unsigned long long)poolGlobalVa, duration_sec);
+  if (delay_sec > 0) {
+    L("settingsprobe: waiting %d s before polling", delay_sec);
+    sleepS(double(delay_sec));
+    if (quit()) {
+      L("settingsprobe: summary min_used=%u max_used=%u last_cap=%u snapshots=%d", (unsigned)min_used,
+        (unsigned)max_used, (unsigned)last_cap, snapshots);
+      return;
+    }
+  }
+  toast("Radio probe: settingsprobe running");
+
+  bool seen = false;
+  bool haveLog = false;
+  uint64_t lastPoolPtr = 0;
+  uint32_t lastCapacity = 0, lastUsed = 0;
+  bool haveSnapshot = false;
+  uint64_t snapshotPoolPtr = 0, snapshotBase = 0;
+  uint32_t snapshotCapacity = 0, snapshotUsed = 0;
+  const double t0 = now();
+  while (!quit() && now() - t0 < double(duration_sec)) {
+    uint64_t poolPtr = 0;
+    rd(m, poolGlobalVa, poolPtr);
+    uint8_t hdr[48] = {};
+    const bool hdrOk = poolPtr != 0 && m.read(poolPtr, hdr, sizeof hdr);
+    uint64_t base = 0, freeHead = 0;
+    uint32_t stride = 0, capacity = 0, used = 0, flags = 0;
+    if (hdrOk) {
+      std::memcpy(&base, hdr + 0x00, sizeof base);
+      std::memcpy(&stride, hdr + 0x08, sizeof stride);
+      std::memcpy(&capacity, hdr + 0x0C, sizeof capacity);
+      std::memcpy(&used, hdr + 0x10, sizeof used);
+      std::memcpy(&freeHead, hdr + 0x18, sizeof freeHead);
+      std::memcpy(&flags, hdr + 0x28, sizeof flags);
+      if (!seen || used < min_used) min_used = used;
+      if (!seen || used > max_used) max_used = used;
+      seen = true;
+      last_cap = capacity;
+    }
+    if (!haveLog || poolPtr != lastPoolPtr || capacity != lastCapacity || used != lastUsed) {
+      if (poolPtr != 0 && !hdrOk) {
+        L("settingsprobe: t=%.1fs pool=%#llx header unreadable", now() - t0, (unsigned long long)poolPtr);
+      } else {
+        L("settingsprobe: t=%.1fs pool=%#llx base=%#llx stride=%#x cap=%u used=%u freeHead=%#llx flags=%#x",
+          now() - t0, (unsigned long long)poolPtr, (unsigned long long)base, (unsigned)stride, (unsigned)capacity,
+          (unsigned)used, (unsigned long long)freeHead, (unsigned)flags);
+      }
+      lastPoolPtr = poolPtr, lastCapacity = capacity, lastUsed = used, haveLog = true;
+    }
+    const uint64_t span = uint64_t(capacity) * uint64_t(stride);
+    if (snapshots < 6 && used > 0 &&
+        (!haveSnapshot || poolPtr != snapshotPoolPtr || base != snapshotBase || capacity != snapshotCapacity ||
+         used != snapshotUsed) &&
+        stride == 0x90 && capacity > 0 && capacity <= 512 && used <= capacity && base >= 0x10000 &&
+        base <= UINT64_MAX - span) {
+      std::vector<uint8_t> isFree(capacity, 0);
+      const uint64_t poolEnd = base + span;
+      uint64_t freePtr = freeHead;
+      uint32_t walked = 0;
+      const char* breakReason = "ok";
+      for (uint32_t step = 0; step < capacity && freePtr != 0; ++step) {
+        if (quit()) {
+          breakReason = "quit";
+          break;
+        }
+        if (freePtr < base || freePtr >= poolEnd) {
+          breakReason = "oob";
+          break;
+        }
+        if ((freePtr - base) % stride != 0) {
+          breakReason = "misaligned";
+          break;
+        }
+        const uint32_t idx = uint32_t((freePtr - base) / stride);
+        if (idx >= capacity) {
+          breakReason = "oob";
+          break;
+        }
+        if (isFree[idx]) {
+          breakReason = "cycle";
+          break;
+        }
+        uint64_t next = 0;
+        if (!rd(m, freePtr, next)) {
+          breakReason = "read-fail";
+          break;
+        }
+        isFree[idx] = 1;
+        ++walked;
+        freePtr = next;
+      }
+      if (std::strcmp(breakReason, "ok") == 0 && freePtr != 0) breakReason = "limit";
+      L("settingsprobe: snapshot %d free-list walked %u vs expected %u (capacity-used, cap=%u used=%u) reason=%s",
+        snapshots + 1, (unsigned)walked, (unsigned)(capacity - used), (unsigned)capacity, (unsigned)used,
+        breakReason);
+      const bool mismatch = walked != capacity - used;
+      const uint32_t slotLimit = mismatch ? 8 : 64;
+      if (mismatch) {
+        L("settingsprobe: snapshot %d free-list mismatch: dumping at most %u sample slots", snapshots + 1,
+          (unsigned)slotLimit);
+      }
+      uint32_t logged = 0;
+      for (uint32_t i = 0; i < capacity && logged < slotLimit && !quit(); ++i) {
+        if (isFree[i]) continue;
+        const uint64_t slotVa = base + uint64_t(i) * uint64_t(stride);
+        uint64_t q[18] = {};
+        if (slotVa + sizeof(q) > poolEnd) continue;
+        if (!m.read(slotVa, q, sizeof q)) continue;
+        L("  slot[%u] @ %#llx: +00=%016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx", (unsigned)i,
+          (unsigned long long)slotVa, (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2],
+          (unsigned long long)q[3], (unsigned long long)q[4], (unsigned long long)q[5], (unsigned long long)q[6],
+          (unsigned long long)q[7], (unsigned long long)q[8]);
+        L("  slot[%u] +48=%016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx", (unsigned)i,
+          (unsigned long long)q[9], (unsigned long long)q[10], (unsigned long long)q[11], (unsigned long long)q[12],
+          (unsigned long long)q[13], (unsigned long long)q[14], (unsigned long long)q[15], (unsigned long long)q[16],
+          (unsigned long long)q[17]);
+        ++logged;
+      }
+      ++snapshots;
+      snapshotPoolPtr = poolPtr, snapshotBase = base, snapshotCapacity = capacity, snapshotUsed = used,
+      haveSnapshot = true;
+    }
+    sleepS(0.5);
+  }
+  L("settingsprobe: summary min_used=%u max_used=%u last_cap=%u snapshots=%d", (unsigned)min_used, (unsigned)max_used,
+    (unsigned)last_cap, snapshots);
+  toast("Radio probe: settingsprobe done");
+}
+
 }  // namespace
 
 int main() {
@@ -1916,6 +2101,12 @@ int main() {
   }
   if (!std::strcmp(mode, "trackinfo")) {
     trackInfo(*mem);
+    L("done");
+    if (g_log) std::fclose(g_log);
+    return 0;
+  }
+  if (!std::strcmp(mode, "settingsprobe")) {
+    settingsProbe(*mem);
     L("done");
     if (g_log) std::fclose(g_log);
     return 0;

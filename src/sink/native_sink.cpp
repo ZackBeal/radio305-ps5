@@ -132,23 +132,54 @@ bool NativeSink::resolve() {
           return false;
         }))
       songLineOn_ = false;
-    if (iconOn_) {
+    // The icon (and live-label) signatures are optional and always resolved, whatever the
+    // current settings, so both can be switched on live later: a missing value only disables
+    // that feature (logged here), never the takeover.
+    {
       const struct {
         const char* n;
         uint64_t* v;
       } ic[] = {{"radio_mgr.ui", &a_.ui},           {"radio_mgr.ui_count", &a_.uiCount}, {"icon_index.buckets", &a_.iconBuckets},
                 {"icon_index.counts", &a_.iconCounts}, {"icon_index.pages", &a_.iconPages}, {"icon_slots", &a_.iconSlots},
                 {"icon_texture_vtable", &a_.iconVt}};
+      bool iconOk = true;
       for (const auto& x : ic)
-        if (iconOn_ && !sigs_.get(x.n, *x.v)) {
+        if (!sigs_.get(x.n, *x.v)) {
           logf("native: signature value '%s' missing: no album art on the wheel icon", x.n);
-          iconOn_ = false;
+          iconOk = false;
         }
+      iconSigsOk_.store(iconOk);
     }
-    if (liveLabel_ != WheelRefresh::Mode::Off && !sigs_.get("script_events", a_.events)) {
+    // The settings menu signatures are optional too, and always resolved, whatever the
+    // current settings, so the menu can be switched on live later: a missing value only
+    // disables the menu (logged here), never the takeover. text_object_vtable (in tk[]
+    // above, already required) is the last address the menu needs beyond these.
+    {
+      const struct {
+        const char* n;
+        uint64_t* v;
+      } sm[] = {{"settings.text_lookup", &a_.setTextLookup}, {"settings.tab_hash_off", &a_.setTabHashOff},
+                {"settings.tab_populate", &a_.setTabPopulate}, {"settings.tab_enum_fn", &a_.setTabEnumFn},
+                {"settings.add_row", &a_.setAddRow},           {"settings.row_pool", &a_.setRowPool},
+                {"settings.commit_ret", &a_.setCommitRet},     {"settings.row_vtable", &a_.setRowVtable},
+                {"settings.attr_category", &a_.setAttrCategory}, {"settings.attr_section", &a_.setAttrSection},
+                {"settings.attr_title", &a_.setAttrTitle},     {"settings.attr_desc", &a_.setAttrDesc},
+                {"settings.attr_sort", &a_.setAttrSort},       {"settings.attr_widget", &a_.setAttrWidget},
+                {"settings.attr_umin", &a_.setAttrUmin},       {"settings.attr_umax", &a_.setAttrUmax},
+                {"settings.attr_ustep", &a_.setAttrUstep},     {"settings.attr_smin", &a_.setAttrSmin},
+                {"settings.attr_smax", &a_.setAttrSmax},       {"settings.attr_sstep", &a_.setAttrSstep},
+                {"settings.attr_nosave", &a_.setAttrNosave}};
+      bool settingsOk = true;
+      for (const auto& x : sm)
+        if (!sigs_.get(x.n, *x.v)) {
+          logf("native: signature value '%s' missing: no Pause -> Settings menu", x.n);
+          settingsOk = false;
+        }
+      settingsSigsOk_.store(settingsOk);
+    }
+    a_.events = 0;
+    if (!sigs_.get("script_events", a_.events))
       logf("native: signature value 'script_events' missing: no live label (the wheel shows a new song when reopened)");
-      liveLabel_ = WheelRefresh::Mode::Off;
-    }
   }
   // Each window must fit wholly inside its padding: the bss tail page after the bss end, or (only
   // for the audited image, cross-checked by its GOT entries and a checked signature file) the
@@ -379,6 +410,24 @@ void NativeSink::checkHintFile(double now) {
   logf("native: wheel hint %s", stamp >= 0 ? ("from " + std::string(kHintFile) + ": \"" + lines[0] + "\"").c_str() : "back to the built-in one");
 }
 
+// Sink thread only (via step()/stepTakeover): a setLiveLabel change takes effect here, where
+// wr_ is owned. Off drops it; Watch/On rebuild it, but only with its signature resolved.
+void NativeSink::applyLiveLabel() {
+  int want = liveLabel_.load();
+  if (want < 0 || want > int(WheelRefresh::Mode::On)) want = int(WheelRefresh::Mode::Off);
+  if (want == appliedLiveLabel_) return;
+  appliedLiveLabel_ = want;
+  wr_.reset();
+  if (want == int(WheelRefresh::Mode::Off)) return;
+  if (!a_.events) {
+    logf("native: live label: 'script_events' signature missing: no live label");
+    return;
+  }
+  wr_ = std::make_unique<WheelRefresh>(
+      mem_, WheelRefresh::Addrs{kModuleBase + a_.events, kModuleBase + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
+      WheelRefresh::Mode(want));
+}
+
 void NativeSink::stepTakeover(double now) {
   if (!tk_) {
     TakeoverAddrs t;
@@ -398,10 +447,11 @@ void NativeSink::stepTakeover(double now) {
     tkTextGen_ = 0, tkWhy_ = nullptr;
     wr_.reset();
     icon_.reset();
-    if (liveLabel_ != WheelRefresh::Mode::Off)
-      wr_ = std::make_unique<WheelRefresh>(
-          mem_, WheelRefresh::Addrs{kModuleBase + a_.events, kModuleBase + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
-          liveLabel_);
+    appliedLiveLabel_ = -1;  // a new game session gets a fresh WheelRefresh below
+    appliedIconOn_ = -1;
+    applyLiveLabel();
+  } else {
+    applyLiveLabel();  // a live setLiveLabel change (also picked up from step())
   }
   if (onInput_ && hint_) checkHintFile(now);
   {
@@ -504,6 +554,10 @@ void NativeSink::uninstall() {
   if (!block_) return;
   if (icon_ && mem_.attached() && mem_.pid() == pid_) icon_->restore();
   icon_.reset();
+  if (settingsMenu_) {
+    if (mem_.attached() && mem_.pid() == pid_) settingsMenu_->remove(true);
+    settingsMenu_.reset();
+  }
   if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
   tk_.reset();
   if (mem_.attached() && mem_.pid() == pid_) {
@@ -547,8 +601,12 @@ void NativeSink::step(double now) {
     block_ = 0;
   }
   if (!block_) {
+    // A new game process (or no block yet): the old process died, so its hooks are gone
+    // with it; reset() without remove() (nothing left to undo in that process).
     tk_.reset();  // a new block (or game) gets a new takeover; its saved state is in the block
     icon_.reset();
+    settingsMenu_.reset();
+    settingsRetryAt_ = 0, settingsRefused_ = false, settingsRetryLogged_ = false;
     if (now >= nextTry_) {
       nextTry_ = now + 3;
       if (!install(now)) mem_.attach();  // a closed game can keep "reading" zeros: look it up again
@@ -596,7 +654,8 @@ void NativeSink::step(double now) {
     }
     lastCalls_ = calls, lastTick_ = tick;
   }
-  if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now);
+  if (takeover_) applyLiveLabel();  // a setLiveLabel change, on this (the sink) thread
+  if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now), stepSettings(now);
   if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
     nextStats_ = now + 5;
     MixerState ms{};
@@ -678,9 +737,26 @@ void NativeSink::queueArt(const std::vector<uint8_t>& rgba) {
   artCv_.notify_one();
 }
 
+// Sink thread only (via step()/stepIcon): a setIcon/setWheelIcon change takes effect here,
+// where icon_ is owned. On->Off puts the station's own icon back; Off->On bumps the art
+// generation so the cached picture (art_, encoded by artThread_ even while off) is pushed again.
+void NativeSink::applyWheelIcon() {
+  const int want = iconOn_.load() ? 1 : 0;
+  if (want == appliedIconOn_) return;
+  const bool wasOn = appliedIconOn_ == 1;
+  appliedIconOn_ = want;
+  if (!want) {
+    if (icon_) icon_->restore();
+    icon_.reset();
+  } else if (!wasOn) {
+    ++artGen_;
+  }
+}
+
 // Sink thread: the icon follows the takeover (same game session, same block).
 void NativeSink::stepIcon(double now) {
-  if (!iconOn_ || tkStatus_ != StationTakeover::Status::Active) return;
+  applyWheelIcon();
+  if (!iconOn_.load() || !iconSigsOk_.load() || tkStatus_ != StationTakeover::Status::Active) return;
   if (!icon_) {
     icon_ = std::make_unique<StationIcon>(
         mem_,
@@ -698,6 +774,95 @@ void NativeSink::stepIcon(double now) {
   icon_->step(now, wasOpen_);
   if (icon_->why() != iconWhy_ && icon_->why()) logf("native: icon: %s", icon_->why());
   iconWhy_ = icon_->why();
+}
+
+// Sink thread: the Pause -> Settings rows (SettingsMenu), after the icon. The configured
+// readLive and options are copied out under settingsMu_ first, so that lock is never held
+// across a GameMemory call or readLive: install()/step() and readLive all run unlocked
+// here. A changed row is only queued here (merged per field under settingsWorkMu_);
+// onChanged itself runs on settingsThread_, never on this thread.
+void NativeSink::stepSettings(double now) {
+  if (!settingsMenuOn_.load()) {
+    if (settingsMenu_ && settingsMenu_->status() == SettingsMenu::Status::Active) settingsMenu_->remove(true);
+    settingsMenu_.reset();
+    return;
+  }
+  if (!settingsSigsOk_.load() || !block_) return;
+  SettingsMenuOptions opts;
+  SettingsValues initial;
+  std::function<SettingsValues()> readLive;
+  {
+    std::lock_guard<std::mutex> l(settingsMu_);
+    if (!settingsConfigured_) return;
+    readLive = settingsReadLive_;
+    if (!settingsMenu_) opts = settingsOpts_, initial = settingsInitial_;
+  }
+  if (!settingsMenu_) {
+    if (settingsRefused_ || now < settingsRetryAt_) return;
+    SettingsAddrs sa;
+    sa.textLookup = kModuleBase + a_.setTextLookup;
+    sa.tabHashOff = a_.setTabHashOff;  // an offset inside the settings manager, not an RVA
+    sa.tabPopulate = kModuleBase + a_.setTabPopulate;
+    sa.tabEnumFn = kModuleBase + a_.setTabEnumFn;
+    sa.addRow = kModuleBase + a_.setAddRow;
+    sa.rowPool = kModuleBase + a_.setRowPool;
+    sa.commitRet = kModuleBase + a_.setCommitRet;
+    sa.rowVtable = kModuleBase + a_.setRowVtable;
+    sa.textObjectVtable = kModuleBase + a_.textVtable;
+    sa.attrGlobals[SR_ATTR_CATEGORY] = kModuleBase + a_.setAttrCategory;
+    sa.attrGlobals[SR_ATTR_SECTION] = kModuleBase + a_.setAttrSection;
+    sa.attrGlobals[SR_ATTR_TITLE] = kModuleBase + a_.setAttrTitle;
+    sa.attrGlobals[SR_ATTR_DESC] = kModuleBase + a_.setAttrDesc;
+    sa.attrGlobals[SR_ATTR_SORT] = kModuleBase + a_.setAttrSort;
+    sa.attrGlobals[SR_ATTR_WIDGET] = kModuleBase + a_.setAttrWidget;
+    sa.attrGlobals[SR_ATTR_UMIN] = kModuleBase + a_.setAttrUmin;
+    sa.attrGlobals[SR_ATTR_UMAX] = kModuleBase + a_.setAttrUmax;
+    sa.attrGlobals[SR_ATTR_USTEP] = kModuleBase + a_.setAttrUstep;
+    sa.attrGlobals[SR_ATTR_SMIN] = kModuleBase + a_.setAttrSmin;
+    sa.attrGlobals[SR_ATTR_SMAX] = kModuleBase + a_.setAttrSmax;
+    sa.attrGlobals[SR_ATTR_SSTEP] = kModuleBase + a_.setAttrSstep;
+    sa.attrGlobals[SR_ATTR_NOSAVE] = kModuleBase + a_.setAttrNosave;
+    settingsMenu_ = std::make_unique<SettingsMenu>(mem_, block_, sa, initial, opts);
+    settingsMenu_->install();
+    if (settingsMenu_->status() == SettingsMenu::Status::Active) {
+      logf("native: settings menu installed (Audio tab, Radio 305 section; chained tab=%d text=%d)",
+           settingsMenu_->chainedTabPopulate() ? 1 : 0, settingsMenu_->chainedTextLookup() ? 1 : 0);
+    } else if (settingsMenu_->status() == SettingsMenu::Status::Refused) {
+      logf("native: settings menu refused: %s", settingsMenu_->lastError());
+      settingsMenu_.reset();
+      settingsRefused_ = true;
+      return;
+    } else {  // Retryable (or still idle): the game is not ready for the menu yet.
+      if (!settingsRetryLogged_) {
+        logf("native: settings menu not ready yet: %s (retrying)", settingsMenu_->lastError());
+        settingsRetryLogged_ = true;
+      }
+      settingsMenu_.reset();
+      settingsRetryAt_ = now + 2.0;
+      return;
+    }
+  }
+  if (settingsMenu_ && settingsMenu_->status() == SettingsMenu::Status::Active && readLive) {
+    SettingsValues live = readLive();
+    SettingsValues changed = live;
+    uint32_t mask = 0;
+    if (!settingsMenu_->step(now, live, changed, &mask) || !mask) return;
+    {
+      std::lock_guard<std::mutex> l(settingsWorkMu_);
+      if (mask & SettingsMenu::kChangedVolume) pendingSettingsVals_.volume = changed.volume;
+      if (mask & SettingsMenu::kChangedBoostDb) pendingSettingsVals_.boostDb = changed.boostDb;
+      if (mask & SettingsMenu::kChangedMusicBoostDb) pendingSettingsVals_.musicBoostDb = changed.musicBoostDb;
+      if (mask & SettingsMenu::kChangedSpotifyInput) pendingSettingsVals_.spotifyInput = changed.spotifyInput;
+      if (mask & SettingsMenu::kChangedLocalInput) pendingSettingsVals_.localInput = changed.localInput;
+      if (mask & SettingsMenu::kChangedDlnaInput) pendingSettingsVals_.dlnaInput = changed.dlnaInput;
+      if (mask & SettingsMenu::kChangedWheelIcon) pendingSettingsVals_.wheelIcon = changed.wheelIcon;
+      if (mask & SettingsMenu::kChangedWheelHint) pendingSettingsVals_.wheelHint = changed.wheelHint;
+      if (mask & SettingsMenu::kChangedLiveLabel) pendingSettingsVals_.liveLabel = changed.liveLabel;
+      if (mask & SettingsMenu::kChangedCoverSource) pendingSettingsVals_.coverSource = changed.coverSource;
+      pendingSettingsMask_ |= mask;
+    }
+    settingsWorkCv_.notify_one();
+  }
 }
 
 bool NativeSink::prepare(PcmPipeline& pipe) {
@@ -728,7 +893,32 @@ bool NativeSink::start(PcmPipeline& pipe) {
           }
         }
       });
-    if (takeover_ && iconOn_)
+    {
+      std::lock_guard<std::mutex> l(settingsWorkMu_);
+      settingsStop_ = false;
+      pendingSettingsMask_ = 0;
+    }
+    if (takeover_)  // settings changes are applied here, never on the sink thread (config fsync)
+      settingsThread_ = std::thread([this] {  // queued by stepSettings on the sink thread
+        std::unique_lock<std::mutex> l(settingsWorkMu_);
+        while (true) {
+          settingsWorkCv_.wait(l, [this] { return settingsStop_ || pendingSettingsMask_ != 0; });
+          if (pendingSettingsMask_ == 0 && settingsStop_) break;
+          SettingsValues vals;
+          uint32_t mask = pendingSettingsMask_;
+          pendingSettingsMask_ = 0;
+          std::swap(vals, pendingSettingsVals_);
+          std::function<void(const SettingsValues&, uint32_t)> onChanged;
+          {
+            std::lock_guard<std::mutex> sl(settingsMu_);
+            onChanged = settingsOnChanged_;
+          }
+          l.unlock();
+          if (onChanged) onChanged(vals, mask);
+          l.lock();
+        }
+      });
+    if (takeover_)  // always with the takeover, even if the icon starts off: toggling it on live must work
       artThread_ = std::thread([this] {  // cover -> 256x256 -> BC7 in the game's layout, never on the sink thread
         std::unique_lock<std::mutex> l(artMu_);
         while (running_) {
@@ -779,7 +969,17 @@ void NativeSink::stop() {
   }
   artCv_.notify_all();
   if (artThread_.joinable()) artThread_.join();
+  // Join the sink thread before stopping the settings worker: stepSettings()
+  // runs only there, so once it is joined pendingSettingsMask_ cannot grow any
+  // more. Only then set settingsStop_, so the settings loop drains any edit
+  // queued just before running_ cleared instead of losing it.
   if (thread_.joinable()) thread_.join();
+  {
+    std::lock_guard<std::mutex> l(settingsWorkMu_);
+    settingsStop_ = true;
+  }
+  settingsWorkCv_.notify_all();
+  if (settingsThread_.joinable()) settingsThread_.join();
 }
 
 }  // namespace sr

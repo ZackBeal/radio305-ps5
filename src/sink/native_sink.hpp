@@ -33,6 +33,7 @@
 #include "../game/block_mapper.hpp"
 #include "../game/game_kernel.hpp"
 #include "../game/game_memory.hpp"
+#include "../game/settings_menu.hpp"
 #include "../game/sig_values.hpp"
 #include "../game/station_icon.hpp"
 #include "../game/station_takeover.hpp"
@@ -73,6 +74,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   bool handlesOffAir() const override { return true; }
 
   void setVolume(int v) { volume_ = v < 0 ? 0 : v > 100 ? 100 : v; gainDirty_ = true; }
+  int volume() const { return volume_.load(); }
   void setBoostDb(float db) { leveler_.setBoostDb(db); }
   // Our station takeover (unlock, name + song text, no game song line, triggers, icon). Set
   // before start().
@@ -88,6 +90,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
   // The trigger hint line (the game's button glyphs) under the song; off = plain text only.
   void setHint(bool on) { hint_ = on; ++textGen_; }
+  bool hint() const { return hint_.load(); }
   // The hint line: L2 / R2 skip; L2+R2 together = the next input (Spotify, music folders).
   static constexpr const char* kHintSkip = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip";
   static constexpr const char* kHintInputs = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   Both: Input";
@@ -96,15 +99,39 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // picked up within a second, shown at once in an open wheel (live label).
   static constexpr const char* kHintFile = "/data/radio305/wheel-hint.txt";
   // Rebuild the open wheel's label when our text changes (WheelRefresh): Off, Watch (log only), On.
-  void setLiveLabel(WheelRefresh::Mode m) { liveLabel_ = m; }
+  // Any thread; the sink thread recreates/resets its WheelRefresh when the value changes.
+  void setLiveLabel(WheelRefresh::Mode m) { liveLabel_.store(int(m)); }
+  void setLiveLabel(int m) { liveLabel_.store(m); }  // 0 Off, 1 Watch, 2 On (as liveLabel() returns)
+  int liveLabel() const { return liveLabel_.load(); }
   // Album art on our station's wheel icon (StationIcon); off = the station's own icon.
-  void setIcon(bool on) { iconOn_ = on; }
+  void setIcon(bool on) { iconOn_.store(on); }
+  void setWheelIcon(bool on) { iconOn_.store(on); }
+  bool wheelIcon() const { return iconOn_.load(); }
+  // The Pause -> Settings -> Audio rows (SettingsMenu); set before start() for the on/off.
+  void setSettingsMenu(bool on) { settingsMenuOn_.store(on); }
+  // Live values for the settings menu: any thread, after start() once the sources it reads
+  // exist. readLive runs on the sink thread for each poll; onChanged runs on the settings
+  // worker thread (never the sink thread) with the SettingsMenu::kChanged* mask of the
+  // fields that changed, so it may touch the sources and the config file directly.
+  void setSettingsConfig(SettingsMenuOptions opts, SettingsValues initial,
+                         std::function<SettingsValues()> readLive,
+                         std::function<void(const SettingsValues&, uint32_t)> onChanged) {
+    std::lock_guard<std::mutex> l(settingsMu_);
+    settingsOpts_ = std::move(opts);
+    settingsInitial_ = initial;
+    settingsReadLive_ = std::move(readLive);
+    settingsOnChanged_ = std::move(onChanged);
+    settingsConfigured_ = true;
+  }
   // MetadataSink: the album art (128x128 RGBA) for the icon (takeover only). Any thread.
   void onCoverArt(const std::vector<uint8_t>& rgba) override;
   // A music folder's (or song's) picture, 128x128 RGBA; empty = our "no artwork" picture. Any thread.
   void setFolderPicture(const std::vector<uint8_t>& rgba);
   // Channels behind the station (> 1 adds the L2+R2 hint to the station's text).
   void setChannelCount(int n) { channels_ = n; ++textGen_; }
+  // Whether more than one input is enabled (> 1 adds the L2+R2 hint). Any thread: channels_
+  // and textGen_ are atomic, so the settings worker may call this directly.
+  void setMultiInput(bool on) { channels_ = on ? 2 : 1; ++textGen_; }
   // Whether the input has something to skip (Spotify with nothing playing hasn't): the hint
   // then only offers the input switch, or nothing with a single input.
   void setSkippable(bool on) {
@@ -163,6 +190,11 @@ class NativeSink final : public PcmSink, public MetadataSink {
     uint64_t pad0 = 0, padHeld = 0, cbVtable = 0;                                                         // input
     uint64_t events = 0;  // live label (optional)
     uint64_t ui = 0, uiCount = 0, iconBuckets = 0, iconCounts = 0, iconPages = 0, iconSlots = 0, iconVt = 0;  // icon (optional)
+    uint64_t setTextLookup = 0, setTabHashOff = 0, setTabPopulate = 0, setTabEnumFn = 0;                      // settings menu (optional)
+    uint64_t setAddRow = 0, setRowPool = 0, setCommitRet = 0, setRowVtable = 0;
+    uint64_t setAttrCategory = 0, setAttrSection = 0, setAttrTitle = 0, setAttrDesc = 0;
+    uint64_t setAttrSort = 0, setAttrWidget = 0, setAttrUmin = 0, setAttrUmax = 0;
+    uint64_t setAttrUstep = 0, setAttrSmin = 0, setAttrSmax = 0, setAttrSstep = 0, setAttrNosave = 0;
   };
   void stepTakeover(double now);
   void pollInput(double now);
@@ -210,12 +242,18 @@ class NativeSink final : public PcmSink, public MetadataSink {
   std::string hintOverride_[2];  // guarded by textMu_
   double nextHintCheck_ = 0;
   long long hintStamp_ = -1;
-  WheelRefresh::Mode liveLabel_ = WheelRefresh::Mode::On;
+  std::atomic<int> liveLabel_{int(WheelRefresh::Mode::On)};
+  int appliedLiveLabel_ = -1;  // sink thread: the mode wr_ was built for (-1 = none yet)
+  void applyLiveLabel();       // sink thread: recreate/reset wr_ after a setLiveLabel change
   std::unique_ptr<WheelRefresh> wr_;
   // icon: pictures are encoded on artThread_ (BC7, 256x256), handed to icon_ on the sink thread
   void stepIcon(double now);
+  void stepSettings(double now);
+  void applyWheelIcon();  // sink thread: restore/re-trigger after a setIcon/setWheelIcon change
   void queueArt(const std::vector<uint8_t>& rgba);
-  bool iconOn_ = true;
+  std::atomic<bool> iconOn_{true};
+  int appliedIconOn_ = -1;  // sink thread: iconOn_ as last applied (-1 = none yet)
+  std::atomic<bool> iconSigsOk_{false};  // icon signatures were present at resolve()
   std::unique_ptr<StationIcon> icon_;
   const char* iconWhy_ = nullptr;
   std::thread artThread_;
@@ -228,6 +266,26 @@ class NativeSink final : public PcmSink, public MetadataSink {
   uint64_t iconGen_ = 0;
   uint64_t pendGen_ = 0;  // the text generation waiting to settle, since pendSince_
   double pendSince_ = 0;
+  // settings menu: configured from any thread (settingsMu_), created/stepped on the sink
+  // thread; changed rows are queued (settingsWorkMu_) and applied by settingsThread_
+  std::atomic<bool> settingsMenuOn_{true};
+  std::atomic<bool> settingsSigsOk_{false};  // all settings signatures were present at resolve()
+  std::mutex settingsMu_;
+  bool settingsConfigured_ = false;                                  // settingsMu_
+  SettingsMenuOptions settingsOpts_;                                 // settingsMu_
+  SettingsValues settingsInitial_;                                   // settingsMu_
+  std::function<SettingsValues()> settingsReadLive_;                 // settingsMu_
+  std::function<void(const SettingsValues&, uint32_t)> settingsOnChanged_;  // settingsMu_
+  std::unique_ptr<SettingsMenu> settingsMenu_;                       // sink thread
+  double settingsRetryAt_ = 0;                                       // sink thread
+  bool settingsRefused_ = false;                                     // sink thread
+  bool settingsRetryLogged_ = false;                                 // sink thread
+  std::thread settingsThread_;
+  std::mutex settingsWorkMu_;
+  std::condition_variable settingsWorkCv_;
+  SettingsValues pendingSettingsVals_;  // guarded by settingsWorkMu_
+  uint32_t pendingSettingsMask_ = 0;    // guarded by settingsWorkMu_
+  bool settingsStop_ = false;           // guarded by settingsWorkMu_
   std::thread inputThread_;
   std::mutex inputMu_;
   std::condition_variable inputCv_;

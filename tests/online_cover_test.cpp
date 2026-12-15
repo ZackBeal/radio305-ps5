@@ -126,6 +126,93 @@ int main() {
     CHECK(!d.find("X", "Y", img) && asked.size() == n + 4);  // strict, then loose; remembered
     CHECK(!d.find("X", "Y", img) && asked.size() == n + 4);
   }
+  // setSource/source: the source is changeable live, and find() follows it (its own cache
+  // namespace and service), without rebuilding the OnlineCovers.
+  {
+    OnlineCovers sw(fetch, dir);  // Deezer by default
+    CHECK(sw.source() == OnlineCovers::Source::Deezer);
+    sw.setSource(OnlineCovers::Source::MusicBrainz);
+    CHECK(sw.source() == OnlineCovers::Source::MusicBrainz);
+    web[OnlineCovers::searchUrl("Switch", "Song", true)] = {200, none};
+    web[OnlineCovers::searchUrl("Switch", "Song", false)] = {200, none};
+    size_t n = asked.size();
+    CHECK(!sw.find("Switch", "Song", img) && asked.size() == n + 2);  // MusicBrainz: strict, then loose
+    CHECK(asked[n].find("musicbrainz.org") != std::string::npos);
+    sw.setSource(OnlineCovers::Source::Deezer);
+    CHECK(sw.source() == OnlineCovers::Source::Deezer);
+    web[OnlineCovers::deezerUrl("Switch", "Song", true)] = {200, R"({"data":[],"total":0})"};
+    web[OnlineCovers::deezerUrl("Switch", "Song", false)] = {200, R"({"data":[],"total":0})"};
+    n = asked.size();
+    CHECK(!sw.find("Switch", "Song", img) && asked.size() == n + 2);  // Deezer again (a different cache name)
+    CHECK(asked[n].find("api.deezer.com") != std::string::npos);
+    CHECK(!sw.find("Switch", "Song", img) && asked.size() == n + 2);  // cached
+    // Switching source after an offline failure clears the retry pause: the
+    // new source is tried at once instead of waiting out the old one's pause.
+    online = false;
+    n = asked.size();
+    CHECK(!sw.find("Retry", "Song", img) && asked.size() == n + 1);  // Deezer offline: one try, then paused
+    online = true;
+    web[OnlineCovers::searchUrl("Retry", "Song", true)] = {200, none};
+    web[OnlineCovers::searchUrl("Retry", "Song", false)] = {200, none};
+    sw.setSource(OnlineCovers::Source::MusicBrainz);
+    CHECK(sw.source() == OnlineCovers::Source::MusicBrainz);
+    CHECK(!sw.find("Retry", "Song", img) && asked.size() == n + 3);  // retried at once: strict, then loose
+    CHECK(asked[n + 1].find("musicbrainz.org") != std::string::npos);
+    CHECK(!sw.find("Retry", "Song", img) && asked.size() == n + 3);  // the MusicBrainz miss is cached
+    // Re-setting the same source keeps the pause; switching away clears it again.
+    online = false;
+    CHECK(!sw.find("Retry2", "Song", img) && asked.size() == n + 4);  // MusicBrainz offline
+    online = true;
+    sw.setSource(OnlineCovers::Source::MusicBrainz);
+    CHECK(sw.source() == OnlineCovers::Source::MusicBrainz);
+    CHECK(!sw.find("Retry2", "Song", img) && asked.size() == n + 4);  // still paused: not asked
+    web[OnlineCovers::deezerUrl("Retry2", "Song", true)] = {200, R"({"data":[],"total":0})"};
+    web[OnlineCovers::deezerUrl("Retry2", "Song", false)] = {200, R"({"data":[],"total":0})"};
+    sw.setSource(OnlineCovers::Source::Deezer);
+    CHECK(sw.source() == OnlineCovers::Source::Deezer);
+    CHECK(!sw.find("Retry2", "Song", img) && asked.size() == n + 6);  // Deezer tried at once: strict, then loose
+  }
+  // Source::None: find() returns false at once, before cache or network, even though the fake
+  // fetcher (and the Deezer cache for ABBA) would succeed; switching live works both ways.
+  {
+    CHECK(static_cast<int>(OnlineCovers::Source::None) == 0);
+    CHECK(static_cast<int>(OnlineCovers::Source::Deezer) == 1);
+    CHECK(static_cast<int>(OnlineCovers::Source::MusicBrainz) == 2);
+    CHECK(std::string(OnlineCovers::sourceName(OnlineCovers::Source::None)) == "none");
+    CHECK(std::string(OnlineCovers::sourceName(OnlineCovers::Source::Deezer)) == "deezer");
+    CHECK(std::string(OnlineCovers::sourceName(OnlineCovers::Source::MusicBrainz)) == "musicbrainz");
+    CHECK(OnlineCovers::cacheName("A", "T", OnlineCovers::Source::None) !=
+          OnlineCovers::cacheName("A", "T", OnlineCovers::Source::Deezer));
+    CHECK(OnlineCovers::cacheName("A", "T", OnlineCovers::Source::None) !=
+          OnlineCovers::cacheName("A", "T", OnlineCovers::Source::MusicBrainz));
+    OnlineCovers off(fetch, dir, OnlineCovers::Source::None);
+    CHECK(off.source() == OnlineCovers::Source::None);
+    size_t n = asked.size();
+    CHECK(!off.find("ABBA", "Dancing Queen", img) && img.empty() && asked.size() == n);
+    const std::string dz2 =
+        R"({"data":[{"artist":{"name":"NoneTest"},"album":{"cover_medium":"https:\/\/cdn-images.dzcdn.net\/images\/cover\/ccc\/250x250-000000-80-0-0.jpg"}}]})";
+    web[OnlineCovers::deezerUrl("NoneTest", "Song", true)] = {200, dz2};
+    web["https://cdn-images.dzcdn.net/images/cover/ccc/250x250-000000-80-0-0.jpg"] = {200, "ON"};
+    off.setSource(OnlineCovers::Source::Deezer);
+    CHECK(off.source() == OnlineCovers::Source::Deezer);
+    n = asked.size();
+    CHECK(off.find("NoneTest", "Song", img) && std::string(img.begin(), img.end()) == "ON" && asked.size() == n + 2);
+    off.setSource(OnlineCovers::Source::None);
+    CHECK(off.source() == OnlineCovers::Source::None);
+    n = asked.size();
+    CHECK(!off.find("NoneTest", "Song", img) && img.empty() && asked.size() == n);  // cached, but None wins
+    web[OnlineCovers::searchUrl("NoneTest", "Song", true)] = {200, none};
+    web[OnlineCovers::searchUrl("NoneTest", "Song", false)] = {200, none};
+    off.setSource(OnlineCovers::Source::MusicBrainz);
+    CHECK(off.source() == OnlineCovers::Source::MusicBrainz);
+    n = asked.size();
+    CHECK(!off.find("NoneTest", "Song", img) && asked.size() == n + 2);  // MusicBrainz: strict, then loose
+    CHECK(asked[n].find("musicbrainz.org") != std::string::npos);
+    off.setSource(OnlineCovers::Source::None);
+    CHECK(off.source() == OnlineCovers::Source::None);
+    n = asked.size();
+    CHECK(!off.find("NoneTest", "Song", img) && img.empty() && asked.size() == n);
+  }
   std::system(("rm -rf " + dir).c_str());
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
   return g_fail ? 1 : 0;

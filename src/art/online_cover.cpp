@@ -38,6 +38,25 @@ std::string lower(std::string s) {
 double nowS() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 }  // namespace
 
+void OnlineCovers::setSource(Source s) {
+  std::lock_guard<std::mutex> l(mu_);
+  if (s == source_.load(std::memory_order_acquire)) return;
+  source_.store(s, std::memory_order_release);
+  retryAt_ = {};
+}
+
+const char* OnlineCovers::sourceName(Source s) {
+  switch (s) {
+    case Source::Deezer:
+      return "deezer";
+    case Source::MusicBrainz:
+      return "musicbrainz";
+    case Source::None:
+      return "none";
+  }
+  return "none";
+}
+
 std::string OnlineCovers::searchUrl(const std::string& artist, const std::string& title, bool strict) {
   std::string q = "recording:\"" + lucene(title) + "\"";
   if (!artist.empty()) q += " AND artist:\"" + lucene(artist) + "\"";
@@ -134,7 +153,8 @@ std::string OnlineCovers::cacheName(const std::string& artist, const std::string
   uint64_t h = 1469598103934665603ull;  // FNV-1a over "artist\ntitle", lower case
   for (unsigned char c : lower(artist) + "\n" + lower(title)) h = (h ^ c) * 1099511628211ull;
   char b[24];
-  std::snprintf(b, sizeof b, src == Source::Deezer ? "%016llx.dz" : "%016llx.v2", static_cast<unsigned long long>(h));
+  const char* suffix = src == Source::Deezer ? ".dz" : src == Source::MusicBrainz ? ".v2" : ".none";
+  std::snprintf(b, sizeof b, "%016llx%s", static_cast<unsigned long long>(h), suffix);
   return b;
 }
 
@@ -161,17 +181,24 @@ std::string OnlineCovers::deezerCover(const std::string& text, const std::string
 
 bool OnlineCovers::find(const std::string& artist, const std::string& title, std::vector<uint8_t>& image) {
   image.clear();
+  const Source src = source();
+  if (src == Source::None) return false;
   if (title.empty() || !fetch_) return false;
-  const std::string path = dir_ + "/" + cacheName(artist, title, source_);
+  double retryAt;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    retryAt = retryAt_;
+  }
+  const std::string path = dir_ + "/" + cacheName(artist, title, src);
   std::string cached;
   if (readFile(path, cached)) {  // looked up before (empty file = nothing found)
     image.assign(cached.begin(), cached.end());
     return !image.empty();
   }
   // the network failed lately (offline, or unreachable from here): no long retries per song
-  if (nowS() < retryAt_) return false;
+  if (nowS() < retryAt) return false;
   bool answered = true;
-  const bool ok = source_ == Source::Deezer ? findDeezer(artist, title, image, answered)
+  const bool ok = src == Source::Deezer ? findDeezer(artist, title, image, answered)
                                             : findMusicBrainz(artist, title, image, answered);
   if (!ok) return false;  // offline (a pause is set) or an odd answer: not remembered
   if (image.empty() && !answered) return false;  // an odd answer: not remembered, asked again next time
@@ -191,15 +218,26 @@ bool OnlineCovers::findMusicBrainz(const std::string& artist, const std::string&
   int status = 0;
   double now = nowS();
   auto offline = [&](const char* what) {
-    retryAt_ = now + 600;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      retryAt_ = now + 600;
+    }
     logf("music: online covers: %s didn't answer (status %d); next try in 10 minutes", what, status);
     return false;
   };
   // the original release first (strict search); compilations etc. only if it finds nothing with a cover
   for (int strict = 1; strict >= 0 && image.empty(); --strict) {
     now = nowS();
-    if (now - lastSearch_ < 1.1) std::this_thread::sleep_for(std::chrono::duration<double>(1.1 - (now - lastSearch_)));
-    lastSearch_ = now = nowS();
+    double last;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      last = lastSearch_;
+    }
+    if (now - last < 1.1) std::this_thread::sleep_for(std::chrono::duration<double>(1.1 - (now - last)));
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      lastSearch_ = now = nowS();
+    }
     status = 0;
     const auto body = fetch_(searchUrl(artist, title, strict != 0), &status);  // (503 = MusicBrainz throttling)
     if (body.empty()) return offline("MusicBrainz");
@@ -219,7 +257,10 @@ bool OnlineCovers::findDeezer(const std::string& artist, const std::string& titl
   int status = 0;
   const double now = nowS();
   auto offline = [&](const char* what) {
-    retryAt_ = now + 600;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      retryAt_ = now + 600;
+    }
     logf("music: online covers: %s didn't answer (status %d); next try in 10 minutes", what, status);
     return false;
   };

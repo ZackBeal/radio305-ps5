@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -600,6 +601,196 @@ static void testDlnaSwitch() {
   std::system(("rm -rf '" + root + "'").c_str());
 }
 
+// Live per-input toggles: disabling the active input (Spotify, then Files, then DLNA)
+// switches to the next eligible folder or, with none left, to silent idle (cur_ = -1:
+// muted, deactivated, "Radio 305" / "All inputs off", no Skip); enabling a kind while
+// idle enters its first eligible folder at once; nextFolder and selectFolder skip
+// disabled inputs; enabledFolderCount counts the folders that could be entered. (No
+// FilePlayer thread: activate(-1) is what stops it, and the idle transport calls below
+// must be harmless no-ops.)
+static void testInputEnabled(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local, 2 Chill
+  CHECK(lib.addDlnaFolder("DLNA"));  // 3 DLNA
+  CHECK(lib.folders().size() == 4);
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, dlnaOn{false};
+  std::string name;
+  int idlePics = 0;
+  bool skippable = true;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.folderPicture = [&](const std::vector<uint8_t>& p) {
+    if (p == idlePicture()) ++idlePics;
+  };
+  d.setSkippable = [&](bool on) { skippable = on; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f}, "");
+  RecSpotify sp, dl;
+  sw.setSpotify(&sp, &muted);
+  sw.setDlna(&dl, [&](bool on) { dlnaOn = on; });
+  sw.start(0);
+  sw.spotifyMeta().onNowPlaying({"Spotify Song", "Spotify Artist", "", "", "spotify:track:1", 0});
+  sw.spotifyMeta().onPlaybackState(true);
+  CHECK(sw.folder() == 0 && sw.spotifyActive() && !muted);
+  CHECK(sw.inputEnabled(FolderKind::Files) && sw.inputEnabled(FolderKind::Spotify) &&
+        sw.inputEnabled(FolderKind::Dlna));
+  CHECK(sw.enabledFolderCount() == 4);
+
+  // Disabling Spotify while it is active: it pauses and Local takes over.
+  const int pausesBefore = sp.pauses;
+  sw.setInputEnabled(FolderKind::Spotify, false);
+  CHECK(sp.pauses == pausesBefore + 1 && sw.folder() == 1 && !sw.spotifyActive() && muted && name == "Local");
+  CHECK(!sw.inputEnabled(FolderKind::Spotify) && sw.enabledFolderCount() == 3);
+  CHECK(!sw.selectFolder(0) && sw.folder() == 1);  // a disabled input cannot be selected
+
+  // nextFolder skips the disabled Spotify on the wrap: Local -> Chill -> DLNA -> Local.
+  sw.nextFolder();
+  CHECK(sw.folder() == 2);
+  sw.nextFolder();
+  CHECK(sw.folder() == 3 && sw.dlnaActive() && dlnaOn);
+  sw.nextFolder();
+  CHECK(sw.folder() == 1 && !dlnaOn && muted);
+
+  // Disabling Files while on Local leaves only DLNA; disabling that too is silent idle.
+  sw.setInputEnabled(FolderKind::Files, false);
+  CHECK(sw.folder() == 3 && sw.dlnaActive() && dlnaOn && sw.enabledFolderCount() == 1);
+  const int idleBefore = idlePics;
+  sw.setInputEnabled(FolderKind::Dlna, false);
+  CHECK(sw.folder() == -1 && sw.activeFolder() == size_t(-1));
+  CHECK(!sw.spotifyActive() && !sw.dlnaActive() && muted && !dlnaOn);
+  CHECK(name == "Radio 305" && out.last().title == "All inputs off" && !skippable && idlePics == idleBefore + 1);
+  CHECK(sw.enabledFolderCount() == 0 && !sw.inputEnabled(FolderKind::Files) &&
+        !sw.inputEnabled(FolderKind::Spotify) && !sw.inputEnabled(FolderKind::Dlna));
+  // Idle transport and stray callbacks are harmless no-ops (nothing shown, nothing sent).
+  const int spNexts = sp.nexts, dlNexts = dl.nexts;
+  sw.next();
+  sw.previous();
+  sw.setPaused(true);
+  sw.setPaused(false);
+  sw.nextFolder();
+  sw.onFileTrack({"Hidden File", "", "", "", "/x/a.mp3", 0});
+  sw.spotifyMeta().onNowPlaying({"Cached Song", "Cached Artist", "", "", "spotify:track:2", 0});
+  CHECK(sw.folder() == -1 && sp.nexts == spNexts && dl.nexts == dlNexts && out.last().title == "All inputs off");
+  CHECK(!sw.selectFolder(0) && !sw.selectFolder(1) && !sw.selectFolder(3) && sw.folder() == -1);
+
+  // Re-enabling Spotify from idle enters it at once (and shows what it cached meanwhile).
+  sw.setInputEnabled(FolderKind::Spotify, true);
+  CHECK(sw.folder() == 0 && sw.spotifyActive() && !muted && skippable && out.last().title == "Cached Song");
+  CHECK(sw.enabledFolderCount() == 1);
+
+  // Back to idle, then re-enabling Files resumes at Local, its first folder.
+  sw.setInputEnabled(FolderKind::Spotify, false);
+  CHECK(sw.folder() == -1 && sw.enabledFolderCount() == 0);
+  sw.setInputEnabled(FolderKind::Files, true);
+  CHECK(sw.folder() == 1 && name == "Local" && muted && sw.enabledFolderCount() == 2);
+
+  // Enabling another input while one is active never yanks the listener off it.
+  sw.setInputEnabled(FolderKind::Spotify, true);
+  CHECK(sw.folder() == 1 && sw.enabledFolderCount() == 3);
+  sw.nextFolder();
+  CHECK(sw.folder() == 2);
+  sw.nextFolder();
+  CHECK(sw.folder() == 0 && !muted);  // wraps past the still-disabled DLNA
+
+  // start() on a disabled folder falls back to the first eligible one.
+  sw.start(3);
+  CHECK(sw.folder() == 0);
+
+  // With everything off, start() stays in silent idle; enabling DLNA alone enters it.
+  sw.setInputEnabled(FolderKind::Spotify, false);
+  CHECK(sw.folder() == 1);
+  sw.setInputEnabled(FolderKind::Files, false);
+  CHECK(sw.folder() == -1 && sw.enabledFolderCount() == 0);
+  sw.start(0);
+  sw.start(1);
+  CHECK(sw.folder() == -1 && out.last().title == "All inputs off");
+  sw.setInputEnabled(FolderKind::Dlna, true);
+  CHECK(sw.folder() == 3 && sw.dlnaActive() && dlnaOn && name == "DLNA" && sw.enabledFolderCount() == 1);
+}
+
+// Live setters: setGains clamps, stores both and applies the active input's at once;
+// activeFolder tracks selectFolder; selectFolder rejects out-of-bounds and empty Files
+// folders (as nextFolder skips them) and accepts the already-active folder.
+static void testLiveGainsAndSelect(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local (1 song), 2 Chill (2 songs)
+  CHECK(lib.folders().size() == 3);
+  if (lib.folders().size() != 3) return;
+  // scan() never yields an empty Files folder, so add one synthetically: selectFolder must
+  // still refuse it. (lib itself is a non-const local, so this cast only drops the accessor's const.)
+  auto& folders = const_cast<std::vector<MusicFolder>&>(lib.folders());
+  MusicFolder empty;
+  empty.name = empty.shown = "EmptySynthetic";
+  empty.kind = FolderKind::Files;
+  folders.push_back(empty);
+  const size_t emptyIdx = folders.size() - 1;
+
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  float boost = 99.0f;
+  StationSwitch::Display d;
+  d.setBoostDb = [&](float b) { boost = b; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, 0.0f}, "");
+  sw.start(0);
+  CHECK(boost == 6.0f && sw.activeFolder() == 0 && sw.folder() == 0);
+  CHECK(sw.selectFolder(0));             // already active
+  CHECK(!sw.selectFolder(emptyIdx));     // empty Files folder: refused, nothing changes
+  CHECK(!sw.selectFolder(999));          // out of bounds
+  CHECK(sw.activeFolder() == 0);
+  sw.setGains(-3.0f, 2.0f);              // on Spotify: its gain applies at once
+  CHECK(boost == -3.0f);
+  CHECK(sw.selectFolder(1));             // -> music folder: its stored gain applies
+  CHECK(sw.activeFolder() == 1 && boost == 2.0f);
+  sw.setGains(100.0f, -100.0f);          // clamped to [-24, 18]; music is active: -24 applies
+  CHECK(boost == -24.0f);
+  sw.setGains(100.0f, 5.0f);             // Spotify's (clamped 18) is stored, not applied here
+  CHECK(boost == 5.0f);
+  CHECK(sw.selectFolder(0));             // back on Spotify: the clamped gain applies
+  CHECK(sw.activeFolder() == 0 && boost == 18.0f);
+  CHECK(!sw.selectFolder(emptyIdx) && sw.activeFolder() == 0);
+
+  // NaN gains are no-ops, independently per input: the stored gain is kept
+  // (not clamped to a bound), while the other input's new gain still applies.
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  sw.setGains(nan, nan);
+  CHECK(boost == 18.0f);  // Spotify active: unchanged
+  CHECK(sw.selectFolder(1));
+  CHECK(boost == 5.0f);  // music: unchanged
+  sw.setGains(nan, 7.0f);
+  CHECK(boost == 7.0f);
+  CHECK(sw.selectFolder(0));
+  CHECK(boost == 18.0f);  // Spotify's NaN was ignored
+  sw.setGains(3.0f, nan);
+  CHECK(boost == 3.0f);
+  CHECK(sw.selectFolder(1));
+  CHECK(boost == 7.0f);  // music's NaN was ignored
+
+  // folder()/spotifyActive()/dlnaActive() take mx_: they stay consistent and
+  // deadlock-free while another thread switches folders.
+  {
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad{0};
+    std::thread readers([&] {
+      while (!stop) {
+        const int f = sw.folder();
+        if (f < 0 || size_t(f) >= lib.folders().size()) ++bad;
+        (void)sw.spotifyActive();
+        (void)sw.dlnaActive();
+      }
+    });
+    for (int i = 0; i < 20; ++i) sw.selectFolder(size_t(i % 2));  // Spotify <-> Local
+    stop = true;
+    readers.join();
+    CHECK(bad == 0);
+    CHECK(sw.folder() == int(sw.activeFolder()));
+    CHECK(sw.spotifyActive() == (sw.folder() == 0));
+    CHECK(!sw.dlnaActive());
+  }
+}
+
 int main(int argc, char** argv) {
   g_assets = argc > 1 ? argv[1] : "tests/assets/music";
   testDecoders();
@@ -612,6 +803,8 @@ int main(int argc, char** argv) {
   testDlnaShownCollisionDefault();
   testDlnaFolderFull();
   testDlnaSwitch();
+  testLiveGainsAndSelect(r);
+  testInputEnabled(r);
   std::system(("rm -rf '" + r.substr(0, r.rfind('/')) + "'").c_str());
   if (g_fail) {
     std::fprintf(stderr, "%d check(s) failed\n", g_fail);

@@ -203,6 +203,126 @@ inline std::vector<Signature> signatures() {
       //   (01.002.001: 0xE7BB860, tick +0x1548)
       {"audio_engine", "83 F8 FF 0F 84 B0 06 00 00 48 8B 0D ?? ?? ?? ?? 8B 89 ?? ?? ?? ?? 29 C1 3B 0D 1E 60", K::Rip, 12, 16, 0, true},
       {"audio_engine.tick", "83 F8 FF 0F 84 B0 06 00 00 48 8B 0D ?? ?? ?? ?? 8B 89 ?? ?? ?? ?? 29 C1 3B 0D 1E 60", K::Imm32, 18, 0, 0, true},
+
+      // Pause -> Settings -> Audio menu injection (data + 2 chained hooks in our own block).
+      // Text hash lookup function (esi = u32 hash -> returns text object* or NULL). (0x1F6B340)
+      {"settings.text_lookup",
+       "55 48 89 E5 41 57 41 56 41 55 41 54 53 48 83 EC 48 49 89 CF 49 89 FE 89 75 D0 48 85 C9 74 40",
+       K::Match, 0, 0, 0, true},
+      // Settings tab rebuild: stores selected tab hash at [r12 + tab_hash_off]. (+0x22C)
+      {"settings.tab_hash_off",
+       "49 C7 84 24 ?? ?? ?? ?? 00 00 00 00 45 89 BC 24 ?? ?? ?? ?? 45 85 FF 75 20 49 8B 45 00",
+       K::Imm32, 16, 0, 0, true},
+      // Settings tab row-population call site (call tab_enum_fn) and callee. (0x52BF070, 0x8C42A40)
+      {"settings.tab_populate",
+       "48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 89 56 10 48 89 4E 18 E8 ?? ?? ?? ?? 41 8B 94 24 ?? ?? ?? ?? 49 8B BC 24",
+       K::Match, 0, 0, 22, true},
+      {"settings.tab_enum_fn",
+       "48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 89 56 10 48 89 4E 18 E8 ?? ?? ?? ?? 41 8B 94 24 ?? ?? ?? ?? 49 8B BC 24",
+       K::Rip, 23, 27, 0, true},
+      // Row adder (rdi = adder_ctx, rsi = 0x68-byte row wrapper). (0x52C0010)
+      {"settings.add_row",
+       "55 48 89 E5 41 57 41 56 41 55 41 54 53 48 83 EC 18 4C 8B 77 18 48 8B 06 49 89 F5 48 89 FB 48 85 C0 74 09 48 8B 40 08 48 8B 38 EB 0D",
+       K::Match, 0, 0, 0, true},
+      // Settings row pool global pointer ({base, +8 stride 0x90, +0xC cap, +0x10 used}). (0xAFAC7B0)
+      {"settings.row_pool",
+       "81 38 DD E5 4A B7 74 06 48 8B 40 08 EB ED 8B 40 04 83 F8 FF ?? ?? ?? 64 48 8B 04 25 00 00 00 00 4C 8B 35 ?? ?? ?? ?? "
+       "80 B8 30 F5 FF FF 00 0F 84 8E 00 00 00 64 48 8B 04 25 00 00 00 00 BF 30 00 00 00 4C 8B A0 C0 FE FF FF 4C 89 B0 C0 FE FF FF "
+       "E8 ?? ?? ?? ?? 49 89 C7 48 85 C0 0F 84 80 00 00 00 89 D8 BA 40 00 00 00 4C 89 F7 49 C7 47 18 00 00 00 00 C1 E0 04 8D 34 C0 "
+       "E8 ?? ?? ?? ?? 4C 89 FF 48 89 C6 89 DA B9 90 00 00 00 E8 ?? ?? ?? ?? 64 48 8B 04 25 00 00 00 00 4C 89 3D ?? ?? ?? ??",
+       K::Rip, 156, 160, 0, true},
+      // Settings value-commit site: return address after property query + NoSave attribute hash. (0x8D4B0BB, 0xE79938C)
+      {"settings.commit_ret",
+       "55 48 89 E5 41 57 41 56 53 50 48 8B 42 08 48 89 FB 49 89 D6 49 89 F7 48 8B 38 48 85 FF 74 1C 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 0B",
+       K::Match, 0, 0, 0x2B, true},
+      {"settings.attr_nosave",
+       "55 48 89 E5 41 57 41 56 53 50 48 8B 42 08 48 89 FB 49 89 D6 49 89 F7 48 8B 38 48 85 FF 74 1C 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 0B",
+       K::Rip, 33, 37, 0, true},
+      // Row wrapper vtable stored at wrapper+0x18. (0xA291370)
+      {"settings.row_vtable",
+       "48 83 3D ?? ?? ?? ?? 00 48 8D 05 ?? ?? ?? ?? 48 89 07 0F 84 18 FC FF FF 55 48 89",
+       K::Rip, 11, 15, 0, true},
+      // Property attribute hash globals queried on our row property provider:
+      // section+sort (0xE79935C), category (0xE799360)
+      {"settings.attr_section",
+       "48 8B 78 10 48 85 FF 74 14 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 49 89 C7 48 85 C0 75 18 48 8B 03 8B 88 80 00 00 00 "
+       "85 C9 7E 08 FF C9 4C 8B 3C C8 EB 03 45 31 FF 48 8B 43 08 8B 48 10 85 C9 7E 08 FF C9 44 8A 24 08 EB 03 45 31 E4 "
+       "49 8B 45 00 48 85 C0 74 09 48 8B 40 08 48 8B 38 EB 0D 49 8B 45 08 48 85 C0 74 28 48 8B 78 10 48 85 FF 74 1F "
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 0E 8B 4B 10 39 08 75 13",
+       K::Rip, 11, 15, 0, true},
+      {"settings.attr_category",
+       "48 8B 78 10 48 85 FF 74 14 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 49 89 C7 48 85 C0 75 18 48 8B 03 8B 88 80 00 00 00 "
+       "85 C9 7E 08 FF C9 4C 8B 3C C8 EB 03 45 31 FF 48 8B 43 08 8B 48 10 85 C9 7E 08 FF C9 44 8A 24 08 EB 03 45 31 E4 "
+       "49 8B 45 00 48 85 C0 74 09 48 8B 40 08 48 8B 38 EB 0D 49 8B 45 08 48 85 C0 74 28 48 8B 78 10 48 85 FF 74 1F "
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 0E 8B 4B 10 39 08 75 13",
+       K::Rip, 113, 117, 0, true},
+      // title (0xE799380), description (0xE799384), row sort (0xE799358)
+      {"settings.attr_title",
+       "48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 05 8B 00 89 43 1C 49 8B 06 48 85 C0 74 09 "
+       "48 8B 40 08 48 8B 38 EB 0D 48 8B 43 48 48 85 C0 74 1F 48 8B 78 10 48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 "
+       "FF 50 08 48 85 C0 74 05 8B 00 89 43 20 49 8B 06 48 85 C0 74 09 48 8B 40 08 48 8B 38 EB 0D 48 8B 43 48 48 85 C0 "
+       "74 1F 48 8B 78 10 48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 05 8B 00 89 43 18",
+       K::Rip, 7, 11, 0, true},
+      {"settings.attr_desc",
+       "48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 05 8B 00 89 43 1C 49 8B 06 48 85 C0 74 09 "
+       "48 8B 40 08 48 8B 38 EB 0D 48 8B 43 48 48 85 C0 74 1F 48 8B 78 10 48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 "
+       "FF 50 08 48 85 C0 74 05 8B 00 89 43 20 49 8B 06 48 85 C0 74 09 48 8B 40 08 48 8B 38 EB 0D 48 8B 43 48 48 85 C0 "
+       "74 1F 48 8B 78 10 48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 05 8B 00 89 43 18",
+       K::Rip, 64, 68, 0, true},
+      {"settings.attr_sort",
+       "48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 05 8B 00 89 43 1C 49 8B 06 48 85 C0 74 09 "
+       "48 8B 40 08 48 8B 38 EB 0D 48 8B 43 48 48 85 C0 74 1F 48 8B 78 10 48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 "
+       "FF 50 08 48 85 C0 74 05 8B 00 89 43 20 49 8B 06 48 85 C0 74 09 48 8B 40 08 48 8B 38 EB 0D 48 8B 43 48 48 85 C0 "
+       "74 1F 48 8B 78 10 48 85 FF 74 16 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 05 8B 00 89 43 18",
+       K::Rip, 121, 125, 0, true},
+      // widget type + enumHash (0xE799350)
+      {"settings.attr_widget",
+       "48 85 FF 74 6F 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 5E 8B 48 04 89 4B 58 0F B6 00 FF C8 83 F8 08 77 4E",
+       K::Rip, 7, 11, 0, true},
+      // unsigned slider min/max/step (0xE5606E8, 0xE5606F8, 0xE560708)
+      {"settings.attr_umin",
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 02 31 C0 89 43 6C 48 8B 43 40 48 85 C0 74 0E "
+       "48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 FF FF FF FF 48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A "
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 FF FF FF FF 89 43 70 8B 4B 68 39 C1 0F 47 C1 "
+       "2B 43 6C 89 43 7C 48 8B 43 40 48 85 C0 74 0E 48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 01 00 00 00 "
+       "48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00",
+       K::Rip, 2, 6, 0, true},
+      {"settings.attr_umax",
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 02 31 C0 89 43 6C 48 8B 43 40 48 85 C0 74 0E "
+       "48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 FF FF FF FF 48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A "
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 FF FF FF FF 89 43 70 8B 4B 68 39 C1 0F 47 C1 "
+       "2B 43 6C 89 43 7C 48 8B 43 40 48 85 C0 74 0E 48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 01 00 00 00 "
+       "48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00",
+       K::Rip, 74, 78, 0, true},
+      {"settings.attr_ustep",
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 02 31 C0 89 43 6C 48 8B 43 40 48 85 C0 74 0E "
+       "48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 FF FF FF FF 48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A "
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 FF FF FF FF 89 43 70 8B 4B 68 39 C1 0F 47 C1 "
+       "2B 43 6C 89 43 7C 48 8B 43 40 48 85 C0 74 0E 48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 01 00 00 00 "
+       "48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00",
+       K::Rip, 163, 167, 0, true},
+      // signed slider & stepper min/max/step (0xE5606C8, 0xE5606D8, 0xE560718)
+      {"settings.attr_smin",
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 00 00 00 80 89 43 6C 48 8B 43 40 48 85 C0 74 0E "
+       "48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 FF FF FF 7F 48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A "
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 FF FF FF 7F 89 43 70 8B 4B 68 39 C1 0F 4F C1 "
+       "2B 43 6C 89 43 7C 48 8B 43 40 48 85 C0 74 0E 48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 01 00 00 00 "
+       "48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04",
+       K::Rip, 2, 6, 0, true},
+      {"settings.attr_smax",
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 00 00 00 80 89 43 6C 48 8B 43 40 48 85 C0 74 0E "
+       "48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 FF FF FF 7F 48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A "
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 FF FF FF 7F 89 43 70 8B 4B 68 39 C1 0F 4F C1 "
+       "2B 43 6C 89 43 7C 48 8B 43 40 48 85 C0 74 0E 48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 01 00 00 00 "
+       "48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04",
+       K::Rip, 77, 81, 0, true},
+      {"settings.attr_sstep",
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 00 00 00 80 89 43 6C 48 8B 43 40 48 85 C0 74 0E "
+       "48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 FF FF FF 7F 48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A "
+       "8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04 8B 00 EB 05 B8 FF FF FF 7F 89 43 70 8B 4B 68 39 C1 0F 4F C1 "
+       "2B 43 6C 89 43 7C 48 8B 43 40 48 85 C0 74 0E 48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 01 00 00 00 "
+       "48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04",
+       K::Rip, 166, 170, 0, true},
   };
   return s;
 }

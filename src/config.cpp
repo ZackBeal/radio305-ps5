@@ -4,7 +4,16 @@
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <sstream>
 
 #include "platform/platform.hpp"
@@ -17,6 +26,53 @@ std::string trim(const std::string& s) {
   if (b == std::string::npos) return "";
   const auto e = s.find_last_not_of(" \t\r\n");
   return s.substr(b, e - b + 1);
+}
+
+// A key is known exactly when Config::set() accepts it. The probe value is
+// empty, which set() accepts for every known key (radio_station included)
+// without logging.
+bool isKnownConfigKey(const std::string& key) {
+  Config probe;
+  return probe.set(key, "");
+}
+
+// Whole-string numeric checks for the keys updateConfigFile may write, so a
+// non-numeric update is refused cleanly instead of being written for
+// Config::load to atoi/atof into a silent 0.
+bool isIntValue(const std::string& raw) {
+  const std::string v = trim(raw);
+  if (v.empty()) return false;
+  char* end = nullptr;
+  errno = 0;
+  std::strtol(v.c_str(), &end, 10);
+  return end != v.c_str() && end && *end == '\0' && errno != ERANGE;
+}
+
+bool isFloatValue(const std::string& raw) {
+  const std::string v = trim(raw);
+  if (v.empty()) return false;
+  char* end = nullptr;
+  errno = 0;
+  const float f = std::strtof(v.c_str(), &end);
+  return end != v.c_str() && end && *end == '\0' && errno != ERANGE && std::isfinite(f);
+}
+
+bool isValidConfigValue(const std::string& key, const std::string& value) {
+  if (key == "volume" || key == "net_port" || key == "dlna_port") return isIntValue(value);
+  if (key == "boost_db" || key == "music_boost_db") return isFloatValue(value);
+  if (key == "cover_source") {
+    const std::string v = trim(value);
+    return v == "deezer" || v == "musicbrainz";
+  }
+  if (key == "live_label") {
+    const std::string v = trim(value);
+    return v == "0" || v == "1" || v == "watch";
+  }
+  if (key == "wheel_hint" || key == "wheel_icon" || key == "settings_menu" || key == "spotify") {
+    const std::string v = trim(value);
+    return v == "0" || v == "1";
+  }
+  return true;
 }
 }  // namespace
 
@@ -34,6 +90,7 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "soloist_ws") soloistWs = v;
   else if (key == "dns") dns = v;
   else if (key == "music") music = v != "0";
+  else if (key == "spotify") spotify = v != "0";
   else if (key == "sigs") sigs = v;
   else if (key == "sigs_unchecked") sigsUnchecked = v == "1";
   else if (key == "wheel_hint") wheelHint = v != "0";
@@ -43,6 +100,7 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "cover_source") coverSource = v == "musicbrainz" ? v : "deezer";
   else if (key == "live_label") liveLabel = v == "0" ? 0 : v == "watch" ? 1 : 2;
   else if (key == "song_line") songLine = v == "1";
+  else if (key == "settings_menu") settingsMenu = v != "0";
   else if (key == "radio_station") {
     if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
     else if (v == "vault") radioStation = 0x914C61B6u;
@@ -121,6 +179,221 @@ void Config::clamp() {
       dlnaBind.clear();
     }
   }
+}
+
+bool updateConfigFile(const std::string& path,
+                      const std::vector<std::pair<std::string, std::string>>& updates, std::string* err) {
+  const auto fail = [&err](const std::string& msg) {
+    if (err) *err = msg;
+    return false;
+  };
+  if (err) err->clear();
+  if (path.empty()) return fail("updateConfigFile: empty path");
+
+  // Validate everything before touching the file. Duplicate keys in updates
+  // collapse to one entry (first position, last value), matching how
+  // Config::load would see repeated lines.
+  std::vector<std::pair<std::string, std::string>> wanted;
+  for (const auto& kv : updates) {
+    const std::string& key = kv.first;
+    const std::string& value = kv.second;
+    if (key.empty()) return fail("updateConfigFile: empty key");
+    bool badKey = false;
+    for (const unsigned char ch : key) {
+      if (ch == '=' || std::isspace(ch)) badKey = true;
+    }
+    if (badKey) return fail("updateConfigFile: invalid key '" + key + "'");
+    if (value.find_first_of("\r\n") != std::string::npos) {
+      return fail("updateConfigFile: value for '" + key + "' contains CR/LF");
+    }
+    if (!isKnownConfigKey(key)) return fail("updateConfigFile: unknown config key '" + key + "'");
+    if (!isValidConfigValue(key, value)) {
+      return fail("updateConfigFile: invalid value '" + value + "' for '" + key + "'");
+    }
+    bool seen = false;
+    for (auto& w : wanted) {
+      if (w.first == key) {
+        w.second = value;
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) wanted.emplace_back(key, value);
+  }
+
+  // Serialize concurrent in-process callers: the whole read-modify-write-
+  // rename below must be atomic w.r.t. other updateConfigFile calls, or two
+  // writers could read the same original and lose each other's updates.
+  static std::mutex mu;
+  std::lock_guard<std::mutex> guard(mu);
+
+  struct stat st {};
+  bool exists = false;
+  if (::lstat(path.c_str(), &st) == 0) {
+    exists = true;
+    if (S_ISLNK(st.st_mode)) return fail("updateConfigFile: refusing symlink path '" + path + "'");
+    if (!S_ISREG(st.st_mode)) return fail("updateConfigFile: not a regular file: '" + path + "'");
+  } else if (errno != ENOENT) {
+    const int e = errno;
+    return fail("updateConfigFile: cannot stat '" + path + "': " + std::strerror(e));
+  }
+
+  std::string original;
+  if (exists) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+      const int e = errno;
+      return fail("updateConfigFile: cannot read '" + path + "': " + std::strerror(e));
+    }
+    char buf[4096];
+    for (;;) {
+      const ssize_t r = ::read(fd, buf, sizeof buf);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        const int e = errno;
+        ::close(fd);
+        return fail("updateConfigFile: cannot read '" + path + "': " + std::strerror(e));
+      }
+      if (r == 0) break;
+      original.append(buf, size_t(r));
+    }
+    ::close(fd);
+  }
+
+  // Rebuild line by line, keeping every untouched line byte-for-byte (body
+  // and ending). Appended lines follow the file's CRLF style when it has one.
+  std::string out;
+  out.reserve(original.size() + path.size());
+  std::vector<char> seen(wanted.size(), 0);
+  std::string appendEnding = "\n";
+  size_t pos = 0;
+  while (pos < original.size()) {
+    const size_t start = pos;
+    while (pos < original.size() && original[pos] != '\n' && original[pos] != '\r') ++pos;
+    const std::string body = original.substr(start, pos - start);
+    std::string ending;
+    if (pos < original.size()) {
+      if (original[pos] == '\r' && pos + 1 < original.size() && original[pos + 1] == '\n') {
+        ending = "\r\n";
+        pos += 2;
+      } else {
+        ending = original[pos];
+        ++pos;
+      }
+    }
+    if (ending == "\r\n") appendEnding = "\r\n";
+
+    bool rewrote = false;
+    const std::string trimmedLine = trim(body);
+    if (!trimmedLine.empty() && trimmedLine[0] != '#') {
+      const auto eq = body.find('=');
+      if (eq != std::string::npos) {
+        const std::string key = trim(body.substr(0, eq));
+        for (size_t i = 0; i < wanted.size(); ++i) {
+          if (wanted[i].first == key) {
+            out += wanted[i].first;
+            out += '=';
+            out += wanted[i].second;
+            out += ending;
+            seen[i] = 1;
+            rewrote = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!rewrote) {
+      out += body;
+      out += ending;
+    }
+  }
+  // Config::load splits lines on '\n' only, so a trailing lone '\r' still
+  // needs a separator before the appended keys.
+  bool needSeparator = !out.empty() && out.back() != '\n';
+  for (size_t i = 0; i < wanted.size(); ++i) {
+    if (seen[i]) continue;
+    if (needSeparator) {
+      out += appendEnding;
+      needSeparator = false;
+    }
+    out += wanted[i].first;
+    out += '=';
+    out += wanted[i].second;
+    out += appendEnding;
+  }
+
+  // Atomic publish, heartbeat-style: a uniquely named temp in the same
+  // directory, created O_CREAT|O_EXCL|O_NOFOLLOW (retried on EEXIST), then
+  // write-all, fsync, close and rename over path; the temp is unlinked on
+  // any failure so a stale link never gets followed or truncated.
+  static std::atomic<uint64_t> seq{0};
+  int fd = -1;
+  std::string tmp;
+  bool created = false;
+  int savedErrno = 0;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    tmp = path + ".tmp." + std::to_string(::getpid()) + "." +
+          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+    fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (fd >= 0) {
+      created = true;
+      break;
+    }
+    savedErrno = errno;
+    if (savedErrno != EEXIST) break;
+  }
+  if (fd < 0) {
+    return fail("updateConfigFile: cannot create temp file for '" + path + "': " + std::strerror(savedErrno));
+  }
+  // The temp is created 0644; an existing file keeps its permissions across
+  // the rename (best effort: a filesystem that refuses fchmod still updates).
+  if (exists) (void)::fchmod(fd, static_cast<mode_t>(st.st_mode & 0777));
+  size_t off = 0;
+  while (off < out.size()) {
+    const ssize_t w = ::write(fd, out.data() + off, out.size() - off);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      savedErrno = errno;
+      break;
+    }
+    if (w == 0) {
+      savedErrno = EIO;
+      break;
+    }
+    off += size_t(w);
+  }
+  if (!savedErrno) {
+    while (::fsync(fd) != 0) {
+      if (errno == EINTR) continue;
+      savedErrno = errno;
+      break;
+    }
+  }
+  if (::close(fd) != 0 && !savedErrno) savedErrno = errno;
+  fd = -1;
+  if (!savedErrno && ::rename(tmp.c_str(), path.c_str()) != 0) savedErrno = errno;
+  if (savedErrno) {
+    if (created) ::unlink(tmp.c_str());
+    return fail("updateConfigFile: cannot write '" + path + "': " + std::strerror(savedErrno));
+  }
+  // Best-effort fsync of the parent directory so the rename itself is
+  // durable. Some platforms/filesystems (PS5) refuse directory fsync with
+  // EINVAL, EROFS or EBADF: those (and any other failure here) are ignored,
+  // since the rename has already succeeded.
+  {
+    std::string dir = path;
+    const auto slash = dir.find_last_of('/');
+    if (slash == std::string::npos) dir = ".";
+    else if (slash == 0) dir = "/";
+    else dir.resize(slash);
+    const int dfd = ::open(dir.c_str(), O_RDONLY);
+    if (dfd >= 0) {
+      while (::fsync(dfd) != 0 && errno == EINTR) {
+      }
+      ::close(dfd);
+    }
+  }
+  return true;
 }
 
 }  // namespace sr

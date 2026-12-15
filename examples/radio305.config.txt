@@ -10,6 +10,8 @@ net_bind=127.0.0.1
 soloist_ws=127.0.0.1:9090
 # Local inputs after Spotify: the music folder below and radio/ on USB drives.
 # L2+R2 on the radio wheel switches inputs.
+# Spotify and Local are on by default; DLNA (below) is off by default.
+spotify=1
 music=1
 radio_dir=/data/radio305/music
 local_name=Local
@@ -36,6 +38,8 @@ wheel_icon=1
 live_label=1
 # Experimental: put the title and artist in the game's song line when available.
 song_line=0
+# 'Radio 305' section in the Pause -> Settings -> Audio menu (0 = off)
+settings_menu=1
 
 # ---- album art ----
 # DNS for album art: empty or auto uses the console's DNS settings; an address overrides them.
