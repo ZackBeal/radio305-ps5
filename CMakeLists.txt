@@ -119,6 +119,13 @@ target_include_directories(pipeline_test PRIVATE src)
 target_link_libraries(pipeline_test PRIVATE Threads::Threads)
 add_test(NAME pipeline COMMAND pipeline_test)
 
+add_executable(net_source_test tests/net_source_test.cpp src/source/net_source.cpp src/audio/pcm_pipeline.cpp
+  src/art/cover_art.cpp src/platform/platform.cpp)
+target_include_directories(net_source_test PRIVATE src)
+target_link_libraries(net_source_test PRIVATE Threads::Threads)
+add_test(NAME net_source COMMAND net_source_test)
+set_tests_properties(net_source PROPERTIES TIMEOUT 30)
+
 add_executable(native_sink_test tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
   src/game/track_info.cpp src/game/song_line.cpp
