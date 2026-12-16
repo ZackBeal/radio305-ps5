@@ -217,6 +217,31 @@ int main() {
     CHECK(enumRecs[0].rdataPos == enumStr.find(encodedName("_raop._tcp.local")));
   }
 
+  // Direct instance query: a client renewing its expired SRV/TXT records
+  // (TTL 120) queries the full instance FQDN. respondTo carries no QTYPE,
+  // so SRV/TXT/ANY queries for this name get the full announce packet,
+  // including the SRV and TXT records.
+  const auto instanceResp = respondTo(s, "MyBox._raop._tcp.local");
+  CHECK(!instanceResp.empty());
+  CHECK(instanceResp == ann);
+  const auto instanceRecs = recordsOf(instanceResp);
+  CHECK(instanceRecs.size() == 4);
+  if (instanceRecs.size() == 4) {
+    CHECK(instanceRecs[1].type == 0x0021);  // SRV
+    CHECK(instanceRecs[2].type == 0x0010);  // TXT
+    for (const auto& r : instanceRecs) CHECK(r.ttl == 120);
+  }
+  CHECK(!respondTo(s, "MYBOX._RAOP._TCP.LOCAL.").empty());
+
+  // Hostname query: a client resolving the SRV target asks for an A record
+  // (A/ANY); it gets the full announce packet, including the A record for
+  // the service IPv4 address. Same case/trailing-dot rules apply.
+  const auto hostResp = respondTo(s, "MyBox.local");
+  CHECK(!hostResp.empty());
+  CHECK(hostResp == ann);
+  CHECK(contains(hostResp, ipWire));
+  CHECK(!respondTo(s, "MYBOX.LOCAL.").empty());
+
   // An unrelated question gets no response.
   CHECK(respondTo(s, "_http._tcp.local").empty());
   CHECK(respondTo(s, "example.local").empty());

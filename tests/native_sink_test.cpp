@@ -3,11 +3,17 @@
 // NativeSink + BlockMapper against a fake game: the bootstrap's one-shot mmap, install with live
 // slot writes, ring feed, flush, other hooks (bypassing us or calling us), game restart, block
 // reuse, an orphaned mixer, uninstall, and the cases that must refuse.
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "audio/pcm_pipeline.hpp"
@@ -437,6 +443,118 @@ int main() {
     s32.step(4103.4);
     s32.uninstall();
     CHECK(g32.get<uint64_t>(B + VT) == B + GEN);
+  }
+  {  // settings forwarding: an AirPlay Input edit in the fake game reaches the settings
+     // callback (true, then false) with kChangedAirPlayInput set. The menu entries are
+     // fabricated just past our block (within rel32 reach of the stub); install and step
+     // only poll the shared state, the stub never runs.
+    FakeKernel ks;
+    FakeGame gs(ks);
+    setupGame(gs, ks);
+    // Fabricated like tests/settings_menu_test.cpp's setupArena (never executed here: only
+    // install()'s checks and the host-side poll run): the stock text_lookup prologue (its
+    // first 6 bytes) + E9, tab_populate as an E8 -> tab_enum_fn framed by sub/add rsp,8,
+    // the row-pool header install parses (stride 0x90, cap 128, used 21, room for 11 rows),
+    // nonzero attr hashes, and a full text vtable (slot 2 != 0 is the ready check).
+    const uint64_t arena = BLK + 0x50000;
+    const uint8_t textHead[9] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x5F, 0x5D};
+    for (size_t i = 0; i < sizeof textHead; ++i) gs.put<uint8_t>(arena + i, textHead[i]);
+    gs.put<uint8_t>(arena + 9, 0xE9);
+    gs.put<int32_t>(arena + 10, int32_t(int64_t(arena + 0x100) - int64_t(arena + 9 + 5)));
+    const uint8_t sub8[4] = {0x48, 0x83, 0xEC, 0x08};
+    for (size_t i = 0; i < sizeof sub8; ++i) gs.put<uint8_t>(arena + 0x2FC + i, sub8[i]);
+    gs.put<uint8_t>(arena + 0x300, 0xE8);
+    gs.put<int32_t>(arena + 0x301, int32_t(int64_t(arena + 0x220) - int64_t(arena + 0x300 + 5)));
+    for (int i = 5; i < 8; ++i) gs.put<uint8_t>(arena + 0x300 + uint64_t(i), 0x90);
+    const uint8_t add8ret[5] = {0x48, 0x83, 0xC4, 0x08, 0xC3};
+    for (size_t i = 0; i < sizeof add8ret; ++i) gs.put<uint8_t>(arena + 0x308 + i, add8ret[i]);
+    gs.put<uint64_t>(arena + 0xB000, arena + 0xB008);
+    gs.put<uint64_t>(arena + 0xB008, arena + 0xC000);
+    gs.put<uint32_t>(arena + 0xB008 + 8, 0x90);
+    gs.put<uint32_t>(arena + 0xB008 + 0xC, 128);
+    gs.put<uint32_t>(arena + 0xB008 + 0x10, 21);
+    const char* attrNames[13] = {"category", "section", "title", "desc", "sort", "widget", "umin",
+                                 "umax", "ustep", "smin", "smax", "sstep", "nosave"};
+    for (int i = 0; i < 13; ++i)
+      gs.put<uint32_t>(arena + 0xB100 + uint64_t(i) * 4, 0xA0000001u + uint32_t(i) * 0x1111u);
+    for (int i = 0; i < 8; ++i)
+      gs.put<uint64_t>(B + 0xa3b7d20 + uint64_t(i) * 8, arena + 0xB200 + uint64_t(i) * 8);
+    std::string setSigs = takeoverSigs + tunedSig + textVtableSig;
+    auto addSig = [&setSigs](const char* name, uint64_t va) {
+      char line[256];
+      std::snprintf(line, sizeof line, "settings.%s=0x%llx\n", name, (unsigned long long)(va - B));
+      setSigs += line;
+    };
+    addSig("text_lookup", arena);
+    addSig("tab_populate", arena + 0x300);
+    addSig("tab_enum_fn", arena + 0x220);
+    addSig("add_row", arena + 0x400);
+    addSig("row_pool", arena + 0xB000);
+    addSig("commit_ret", arena + 0xB400);
+    addSig("row_vtable", arena + 0xB300);
+    setSigs += "settings.tab_hash_off=0x22c\n";
+    for (int i = 0; i < 13; ++i) {
+      char name[64];
+      std::snprintf(name, sizeof name, "attr_%s", attrNames[i]);
+      addSig(name, arena + 0xB100 + uint64_t(i) * 4);
+    }
+    struct Seen {
+      std::mutex m;
+      std::condition_variable cv;
+      std::vector<std::pair<uint32_t, bool>> airplay;
+      bool hostAirplay = false;
+    };
+    auto seen = std::make_shared<Seen>();
+    NativeSink ss(gs, ks, sigs(setSigs));
+    fakeTime(ss);
+    ss.setTakeover(true);
+    ss.setSettingsConfig(
+        {}, SettingsValues{},
+        [seen] {
+          std::lock_guard<std::mutex> l(seen->m);
+          SettingsValues v;
+          v.airplayInput = seen->hostAirplay;
+          return v;
+        },
+        [seen](const SettingsValues& v, uint32_t mask) {
+          std::lock_guard<std::mutex> l(seen->m);
+          seen->hostAirplay = v.airplayInput;
+          if (mask & SettingsMenu::kChangedAirPlayInput) seen->airplay.push_back({mask, v.airplayInput});
+          seen->cv.notify_all();
+        });
+    PcmPipeline ps(48000, {48000, 2});
+    CHECK(ss.prepare(ps));
+    const uint64_t dataVa = BLK + SR_OFF_SETTINGS_DATA;
+    const uint64_t airplayVa = dataVa + offsetof(SettingsShared, values) + 6 * sizeof(int32_t);
+    ss.step(10);    // installs the mixer only (step returns right after install)
+    ss.step(11.1);  // installs the settings menu; its first poll there sees no edit yet
+    CHECK(ss.installed());
+    CHECK(gs.get<uint32_t>(dataVa + offsetof(SettingsShared, enabled)) == 1);  // install() accepted the arena
+    // The game-side edit must be written AFTER install (install writes the shared state, values
+    // included, so an earlier write is overwritten) and queued only once the worker runs
+    // (start() clears a queued edit). No fake-time step() is driven from here on: start()'s sink
+    // thread polls on the real steady clock (fakeTime only drives BlockMapper), every 0.1 s,
+    // well inside waitFor's bound, and a small fake `now` would only fall behind its nextPoll.
+    gs.put<uint32_t>(dataVa + offsetof(SettingsShared, audioCalls), 1);
+    gs.put<int32_t>(airplayVa, 1);
+    CHECK(ss.start(ps));
+    auto waitFor = [&seen](size_t n) {
+      std::unique_lock<std::mutex> l(seen->m);
+      return seen->cv.wait_for(l, std::chrono::seconds(5),
+                               [&seen, n] { return seen->airplay.size() >= n; });
+    };
+    CHECK(waitFor(1));
+    {
+      std::lock_guard<std::mutex> l(seen->m);
+      CHECK(!seen->airplay.empty() && seen->airplay.front().second);
+    }
+    gs.put<int32_t>(airplayVa, 0);  // live toggle back: the sink thread's next poll queues it
+    CHECK(waitFor(2));
+    {
+      std::lock_guard<std::mutex> l(seen->m);
+      CHECK(seen->airplay.size() >= 2 && !seen->airplay[1].second);
+    }
+    ss.stop();
   }
   // Something else is mapped at our address: never touched; the next slot instead, and a later
   // run finds our block there (by its tag), not the other mapping.

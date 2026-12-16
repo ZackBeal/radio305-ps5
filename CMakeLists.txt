@@ -38,6 +38,18 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/game/sigs/${S
 configure_file(src/game/sigs/builtin_sigs.cpp.in ${CMAKE_BINARY_DIR}/generated/builtin_sigs.cpp @ONLY)
 set(SR_BUILTIN_SIGS_SRC ${CMAKE_BINARY_DIR}/generated/builtin_sigs.cpp)
 
+# Apple ALAC reference decoder (vendored in src/third_party/alac): built quietly (-w) below,
+# so third-party warnings stay out while our own code keeps -Wall -Wextra.
+add_library(alac_ref STATIC
+  src/third_party/alac/ALACBitUtilities.c
+  src/third_party/alac/ALACDecoder.cpp
+  src/third_party/alac/ag_dec.c
+  src/third_party/alac/dp_dec.c
+  src/third_party/alac/matrix_dec.c
+  src/third_party/alac/EndianPortable.c)
+target_include_directories(alac_ref SYSTEM PUBLIC src/third_party/alac)
+target_compile_options(alac_ref PRIVATE -w)
+
 add_executable(radio305-core
   ${SR_BUILTIN_SIGS_SRC}
   src/main.cpp
@@ -64,6 +76,14 @@ add_executable(radio305-core
   src/dlna/renderer.cpp
   src/dlna/soap.cpp
   src/dlna/ssdp.cpp
+  src/airplay/rtsp.cpp
+  src/airplay/rtp.cpp
+  src/airplay/sdp.cpp
+  src/airplay/dmap.cpp
+  src/airplay/jitter.cpp
+  src/airplay/alac.cpp
+  src/mdns/mdns.cpp
+  src/mdns/mdns_responder.cpp
   src/art/cover_art.cpp
   src/art/bc7.cpp
   src/art/no_artwork.cpp
@@ -90,7 +110,7 @@ add_executable(radio305-core
 target_include_directories(radio305-core PRIVATE src)
 target_compile_definitions(radio305-core PRIVATE SR_VERSION="${SR_VERSION}")
 find_package(Threads REQUIRED)
-target_link_libraries(radio305-core PRIVATE Threads::Threads)
+target_link_libraries(radio305-core PRIVATE Threads::Threads alac_ref)
 
 if(SR_PS5)
   # Read-only check of the GTA VI signature table against the running game (docs/history/native-radio-plan.md)
@@ -121,6 +141,10 @@ if(SR_WITH_TLS)
   set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
   set(GEN_FILES OFF CACHE BOOL "" FORCE)
   add_subdirectory(third_party/mbedtls mbedtls EXCLUDE_FROM_ALL)
+  target_sources(radio305-core PRIVATE
+    src/airplay/raop_crypto.cpp
+    src/airplay/raop_session.cpp
+    src/source/airplay_source.cpp)
   target_compile_definitions(radio305-core PRIVATE SR_WITH_TLS=1)
   target_link_libraries(radio305-core PRIVATE mbedtls mbedx509 mbedcrypto)
 endif()
@@ -316,6 +340,54 @@ add_executable(airplay_rtp_test tests/airplay_rtp_test.cpp src/airplay/rtp.cpp)
 target_include_directories(airplay_rtp_test PRIVATE src)
 add_test(NAME airplay_rtp COMMAND airplay_rtp_test)
 
+add_executable(airplay_sdp_test tests/airplay_sdp_test.cpp src/airplay/sdp.cpp)
+target_include_directories(airplay_sdp_test PRIVATE src)
+add_test(NAME airplay_sdp COMMAND airplay_sdp_test)
+
+add_executable(airplay_dmap_test tests/airplay_dmap_test.cpp src/airplay/dmap.cpp)
+target_include_directories(airplay_dmap_test PRIVATE src)
+add_test(NAME airplay_dmap COMMAND airplay_dmap_test)
+
+add_executable(airplay_jitter_test tests/airplay_jitter_test.cpp src/airplay/jitter.cpp)
+target_include_directories(airplay_jitter_test PRIVATE src)
+add_test(NAME airplay_jitter COMMAND airplay_jitter_test)
+
+add_executable(airplay_alac_test tests/airplay_alac_test.cpp src/airplay/alac.cpp)
+target_include_directories(airplay_alac_test PRIVATE src)
+target_link_libraries(airplay_alac_test PRIVATE alac_ref)
+add_test(NAME airplay_alac COMMAND airplay_alac_test)
+
+add_executable(mdns_responder_test tests/mdns_responder_test.cpp src/mdns/mdns.cpp src/mdns/mdns_responder.cpp
+  src/platform/platform.cpp)
+target_include_directories(mdns_responder_test PRIVATE src)
+target_link_libraries(mdns_responder_test PRIVATE Threads::Threads)
+add_test(NAME mdns_responder COMMAND mdns_responder_test)
+
+if(SR_WITH_TLS)
+add_executable(airplay_crypto_test tests/airplay_crypto_test.cpp src/airplay/raop_crypto.cpp)
+target_include_directories(airplay_crypto_test PRIVATE src)
+target_link_libraries(airplay_crypto_test PRIVATE mbedcrypto)
+add_test(NAME airplay_crypto COMMAND airplay_crypto_test)
+
+add_executable(airplay_session_test tests/airplay_session_test.cpp src/airplay/raop_session.cpp src/airplay/rtsp.cpp
+  src/airplay/sdp.cpp src/airplay/dmap.cpp src/airplay/raop_crypto.cpp)
+target_include_directories(airplay_session_test PRIVATE src)
+target_link_libraries(airplay_session_test PRIVATE mbedcrypto)
+add_test(NAME airplay_session COMMAND airplay_session_test)
+
+add_executable(airplay_source_test tests/airplay_source_test.cpp
+  src/source/airplay_source.cpp
+  src/airplay/rtsp.cpp src/airplay/rtp.cpp src/airplay/sdp.cpp
+  src/airplay/dmap.cpp src/airplay/jitter.cpp src/airplay/alac.cpp
+  src/airplay/raop_crypto.cpp src/airplay/raop_session.cpp
+  src/mdns/mdns.cpp src/mdns/mdns_responder.cpp
+  src/audio/pcm_pipeline.cpp
+  src/art/cover_art.cpp src/platform/platform.cpp)
+target_include_directories(airplay_source_test PRIVATE src)
+target_link_libraries(airplay_source_test PRIVATE alac_ref mbedcrypto Threads::Threads)
+add_test(NAME airplay_source COMMAND airplay_source_test)
+endif()
+
 # Host-only DLNA PoC runner (docs/explore/next-sources.md).
 add_executable(dlna-poc tools/dlna-poc/main.cpp
   src/dlna/renderer.cpp src/dlna/avtransport.cpp src/dlna/soap.cpp
@@ -332,6 +404,10 @@ endif()
 # untouched). The vendored public-domain decoders (src/third_party) are compiled quietly.
 get_property(_sr_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 foreach(_t IN LISTS _sr_targets)
+  # alac_ref carries its own -w (third-party Apple code, see above)
+  if(_t STREQUAL alac_ref)
+    continue()
+  endif()
   target_compile_options(${_t} PRIVATE -Wall -Wextra)
   # vendored nlohmann/json 3.11.2 trips this one in newer clang (the PS5 SDK's)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")

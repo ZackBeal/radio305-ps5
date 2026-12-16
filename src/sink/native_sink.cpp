@@ -855,6 +855,7 @@ void NativeSink::stepSettings(double now) {
       if (mask & SettingsMenu::kChangedSpotifyInput) pendingSettingsVals_.spotifyInput = changed.spotifyInput;
       if (mask & SettingsMenu::kChangedLocalInput) pendingSettingsVals_.localInput = changed.localInput;
       if (mask & SettingsMenu::kChangedDlnaInput) pendingSettingsVals_.dlnaInput = changed.dlnaInput;
+      if (mask & SettingsMenu::kChangedAirPlayInput) pendingSettingsVals_.airplayInput = changed.airplayInput;
       if (mask & SettingsMenu::kChangedWheelIcon) pendingSettingsVals_.wheelIcon = changed.wheelIcon;
       if (mask & SettingsMenu::kChangedWheelHint) pendingSettingsVals_.wheelHint = changed.wheelHint;
       if (mask & SettingsMenu::kChangedLiveLabel) pendingSettingsVals_.liveLabel = changed.liveLabel;

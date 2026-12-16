@@ -14,6 +14,9 @@
 // The DLNA input (opt-in) follows the same shape through showDlna, fed by onDlnaState /
 // onDlnaCover from whoever feeds the renderer. This class stays decoupled from the DLNA
 // renderer itself: it only sees a controllable, an active flag and the state below.
+// The AirPlay input follows the same shape through showAirPlay, fed by onAirPlayState /
+// onAirPlayCover from whoever feeds the receiver. This class stays decoupled from the
+// AirPlay receiver itself: it only sees an active flag and the state below.
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -52,6 +55,17 @@ class StationSwitch final : public Controllable {
     std::string title;
     std::string artist;
   };
+  // A cover picture: 128x128 RGBA bytes, empty = none (the DLNA cover's shape).
+  using CoverImage = std::vector<uint8_t>;
+  // What the AirPlay receiver is doing right now, as far as the wheel shows.
+  struct AirPlayInfo {
+    bool connected = false;
+    bool playing = false;
+    bool paused = false;
+    std::string title;
+    std::string artist;
+    std::string album;
+  };
   StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipeline& pipe, std::vector<MetadataSink*> outs,
                 Display display, Gains gains, std::string spotifyCoverPath);
   ~StationSwitch();
@@ -80,6 +94,15 @@ class StationSwitch final : public Controllable {
     std::lock_guard<std::mutex> lk(mx_);
     return cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isDlna();
   }
+  // The AirPlay receiver's active flag (receives true exactly while an AirPlay folder is
+  // current). deviceName is shown in "pick ..." while waiting. Set before start(), like setDlna.
+  void setAirPlay(std::function<void(bool)> setActive, std::string deviceName = "Radio 305");
+  void onAirPlayState(const AirPlayInfo& info);                 // the receiver's playback state
+  void onAirPlayCover(const CoverImage& rgba);                  // its current picture (empty = none)
+  bool airPlayActive() const {
+    std::lock_guard<std::mutex> lk(mx_);
+    return cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isAirPlay();
+  }
   // Give this to the Spotify side instead of the real sinks.
   MetadataSink& spotifyMeta() { return spotifyMeta_; }
   // FilePlayer's track callback.
@@ -90,7 +113,7 @@ class StationSwitch final : public Controllable {
   // empty Files folder (as nextFolder skips them); true if selected, or already active.
   bool selectFolder(size_t index);
   void nextFolder();  // L2+R2: the next channel that can play (wraps; empty folders skipped)
-  // Live per-input toggles (Files / Spotify / Dlna), by FolderKind. Disabling the active
+  // Live per-input toggles (Files / Spotify / Dlna / AirPlay), by FolderKind. Disabling the active
   // input switches to the next eligible folder, or to silent idle when none is left;
   // enabling a kind while silent-idle enters its first eligible folder at once.
   void setInputEnabled(FolderKind kind, bool on);
@@ -129,6 +152,7 @@ class StationSwitch final : public Controllable {
   void enter(int k, bool announce);
   void showSpotify(bool force);  // mx_ held, the Spotify input on
   void showDlna(bool force);     // mx_ held, the DLNA input on
+  void showAirPlay(bool force);  // mx_ held, the AirPlay input on
   bool kindEnabledLocked(FolderKind kind) const;          // mx_ held
   bool folderEligibleLocked(size_t i) const;              // mx_ held: kind on and able to play
   int firstEligibleLocked() const;                        // mx_ held: -1 when none is eligible
@@ -149,7 +173,7 @@ class StationSwitch final : public Controllable {
 
   mutable std::mutex mx_;
   int cur_ = 0;  // -1 = silent idle (allDisabled_, no folder entered)
-  bool enabled_[3] = {true, true, true};  // by FolderKind (Files, Spotify, Dlna), under mx_
+  bool enabled_[4] = {true, true, true, true};  // by FolderKind (Files, Spotify, Dlna, AirPlay), under mx_
   bool allDisabled_ = false;              // cur_ < 0: every input is off or has nothing to play
   Controllable* spotify_ = nullptr;
   Controllable* dlna_ = nullptr;
@@ -157,6 +181,10 @@ class StationSwitch final : public Controllable {
   std::string dlnaDeviceName_ = "Radio 305";
   DlnaInfo dlnaInfo_;
   std::vector<uint8_t> dlnaCover_;
+  std::function<void(bool)> airPlaySetActive_;
+  std::string airPlayDeviceName_ = "Radio 305";
+  AirPlayInfo airPlayInfo_;
+  CoverImage airPlayCover_;
   std::atomic<bool>* netMuted_ = nullptr;
   bool userPaused_ = false;      // setPaused(true)
   bool spotifyPlaying_ = false;  // Soloist's last playback_state

@@ -10,7 +10,7 @@ net_bind=127.0.0.1
 soloist_ws=127.0.0.1:9090
 # Local inputs after Spotify: the music folder below and radio/ on USB drives.
 # L2+R2 on the radio wheel switches inputs.
-# Spotify and Local are on by default; DLNA (below) is off by default.
+# Spotify and Local are on by default; DLNA and AirPlay (below) are off by default.
 spotify=1
 music=1
 radio_dir=/data/radio305/music
@@ -20,6 +20,11 @@ local_name=Local
 # dlna_port=9205
 # dlna_name=Radio 305
 # dlna_bind=
+# Optional AirPlay input (opt-in, default off): cast audio from LAN apps.
+# airplay=0
+# airplay_port=9206
+# airplay_name=Radio 305
+# airplay_bind=
 
 # ---- where it plays: our own mixer and station in the game ----
 sink=native

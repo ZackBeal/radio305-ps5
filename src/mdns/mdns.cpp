@@ -190,6 +190,17 @@ std::vector<uint8_t> respondTo(const Service& s, std::string_view question) {
     // our service type (the usual SRV/TXT/A additionals follow).
     return buildPacket(s, s.ttl, kEnumeration, s.serviceType);
   }
+  // Direct queries: clients renewing SRV/TXT records query the full
+  // instance FQDN once the cached records expire (TTL 120), and clients
+  // resolving the target host query the hostname for an A record. This
+  // API carries no QTYPE, so any query for either name gets the full
+  // announce packet (PTR plus SRV/TXT/A).
+  if (q == normalize(instanceFqdn(s))) {
+    return announcePacket(s);
+  }
+  if (!s.hostname.empty() && q == normalize(s.hostname)) {
+    return announcePacket(s);
+  }
   return {};
 }
 

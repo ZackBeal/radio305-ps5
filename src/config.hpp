@@ -18,6 +18,10 @@
 //   dlna_port=9205            HTTP/SOAP port for the DLNA renderer
 //   dlna_name=Radio 305       friendly name shown to DLNA apps
 //   dlna_bind=                optional IPv4 bind override (empty = auto-detect)
+//   airplay=1                 enable the AirPlay input (opt-in, default off)
+//   airplay_port=9206         port for the AirPlay input
+//   airplay_name=Radio 305    friendly name shown to AirPlay apps
+//   airplay_bind=             optional IPv4 bind override (empty = auto-detect)
 //   spotify_folder=Spotify    Spotify's input name (a radio_dir/<name>/ folder can hold its station.txt)
 //   local_name=Local          the input made of the songs right in radio_dir
 //   wav=/data/radio305/test.wav  title=...  artist=...   (source=wav)
@@ -95,6 +99,10 @@ struct Config {
   int dlnaPort = 9205;                  // dlna_port=9205: HTTP/SOAP port for DLNA renderer
   std::string dlnaName = "Radio 305";   // dlna_name=Radio 305: friendly name shown to DLNA apps
   std::string dlnaBind;                 // dlna_bind=: optional IPv4 override (empty = auto-detect)
+  bool airplay = false;                 // airplay=1: enable AirPlay input (opt-in, default off)
+  uint16_t airplayPort = 9206;          // airplay_port=9206: port for the AirPlay input
+  std::string airplayName = "Radio 305";  // airplay_name=Radio 305: friendly name shown to AirPlay apps
+  std::string airplayBind;              // airplay_bind=: optional IPv4 override (empty = auto-detect)
 
   // Reads <kDataDir>/config.txt if present, then argv overrides; clamps what's out of range.
   static Config load(int argc, char** argv);

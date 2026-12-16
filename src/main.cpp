@@ -41,6 +41,9 @@
 #include "game/game_kernel.hpp"
 #include "game/sig_values.hpp"
 #include "sink/native_sink.hpp"
+#ifdef SR_WITH_TLS
+#include "source/airplay_source.hpp"
+#endif
 #include "source/dlna_source.hpp"
 #include "source/file_player.hpp"
 #include "source/music_library.hpp"
@@ -427,6 +430,94 @@ int main(int argc, char** argv) {
         dlnaSrc.reset();
       }
     };
+    // AirPlay mirrors DLNA above: airplayMu serializes the settings worker's live
+    // start/stop against shutdown, and airplaySrc is null while off (no sockets,
+    // no threads). airplayActiveFlag mirrors StationSwitch's setActive call for
+    // the current folder. The receiver itself needs TLS (its crypto), so its use
+    // is guarded by SR_WITH_TLS and a build without TLS just leaves the input off.
+    std::mutex airplayMu;
+#ifdef SR_WITH_TLS
+    std::unique_ptr<sr::AirPlaySource> airplaySrc;
+#endif
+    std::atomic<bool> airplayActiveFlag{false};
+    bool airplayFolderAdded = true;  // native path: whether the AirPlay folder made it into lib
+#ifdef SR_WITH_TLS
+    sr::AirPlaySource::StatusFn airplayOnStatus = [&stations, &meta, native](const sr::AirPlayStatus& st) {
+      if (auto* s = stations.load()) {
+        sr::StationSwitch::AirPlayInfo info;
+        info.connected = st.connected;
+        info.playing = st.playing;
+        info.paused = st.paused;
+        info.title = st.title;
+        info.artist = st.artist;
+        info.album = st.album;
+        s->onAirPlayState(info);
+      } else if (!native && st.playing) {
+        for (auto* m : meta) m->onNowPlaying({st.title, st.artist, st.album, "", "airplay", 0});
+      }
+    };
+    sr::AirPlaySource::CoverFn airplayOnCover = [&stations](const std::vector<uint8_t>& rgba) {
+      if (auto* s = stations.load()) s->onAirPlayCover(rgba);
+    };
+#endif
+    // Live AirPlay start/stop, serialized by airplayMu: called at startup (only
+    // when cfg.airplay is set, so airplay=0 at boot runs zero AirPlay sockets and
+    // threads), from the settings worker when the AirPlay input row toggles, and
+    // at shutdown after sink->stop() has joined that worker.
+    auto startAirPlay = [&]() -> bool {
+      std::lock_guard<std::mutex> lock(airplayMu);
+      if (!airplayFolderAdded) return false;
+#ifdef SR_WITH_TLS
+      if (airplaySrc) return true;  // already running
+      sr::AirPlayConfig ac;
+      ac.friendlyName = cfg.airplayName;
+      ac.rtspPort = cfg.airplayPort;
+      ac.bindAddress = cfg.airplayBind;
+      ac.advertiseMdns = true;
+      auto created = std::make_unique<sr::AirPlaySource>(ac, pipe, sr::AirPlaySource::StatusFn{},
+                                                         sr::AirPlaySource::CoverFn{});
+      if (!created->start()) {
+        sr::logf("airplay: failed to start on port %u; AirPlay input disabled", unsigned(cfg.airplayPort));
+        return false;
+      }
+      airplaySrc = std::move(created);
+      airplayActiveFlag.store(false);
+      airplaySrc->setCallbacks(airplayOnStatus, airplayOnCover);
+      if (sw) {
+        sr::AirPlaySource* raw = airplaySrc.get();
+        sw->setAirPlay(
+            [raw, &airplayActiveFlag](bool on) {
+              airplayActiveFlag.store(on);
+              raw->setActive(on);
+            },
+            cfg.airplayName.empty() ? "AirPlay" : cfg.airplayName);
+      } else {
+        airplayActiveFlag.store(true);
+        airplaySrc->setActive(true);
+      }
+      return true;
+#else
+      sr::logf("airplay: this build has no TLS, so the AirPlay input is unavailable");
+      return false;
+#endif
+    };
+    // switching=false at process shutdown (after sink->stop()): do not disable
+    // the AirPlay input, which would switch the active folder after the sink has
+    // stopped; just unbind it and stop the receiver. Live toggles pass true.
+    auto stopAirPlay = [&](bool switching = true) {
+      std::lock_guard<std::mutex> lock(airplayMu);
+      if (sw) {
+        if (switching) sw->setInputEnabled(sr::FolderKind::AirPlay, false);
+        sw->setAirPlay(nullptr);
+      }
+      airplayActiveFlag.store(false);
+#ifdef SR_WITH_TLS
+      if (airplaySrc) {
+        airplaySrc->stop();
+        airplaySrc.reset();
+      }
+#endif
+    };
     std::thread filesThread;
     std::vector<sr::MetadataSink*> spotifyMeta = meta;
     const std::string lastChannel = std::string(sr::kDataDir) + "/last-channel.txt";
@@ -450,14 +541,20 @@ int main(int argc, char** argv) {
         sr::logf("dlna: cannot add the DLNA folder (duplicate DLNA folder, shown-name collision, "
                  "or folder limit reached): DLNA input disabled");
       }
+      airplayFolderAdded = lib->addAirPlayFolder("AirPlay");
+      if (!airplayFolderAdded) {
+        sr::logf("airplay: cannot add the AirPlay folder (duplicate AirPlay folder, shown-name collision, "
+                 "or folder limit reached): AirPlay input disabled");
+      }
       int playable = 0;
       for (size_t k = 0; k < lib->folders().size(); ++k) {
         const auto& f = lib->folders()[k];
-        playable += f.isSpotify() || f.isDlna() || !f.tracks.empty();
+        playable += f.isSpotify() || f.isDlna() || f.isAirPlay() || !f.tracks.empty();
         sr::logf("radio: input %zu \"%s\": %s, picture %s", k, f.shown.c_str(),
-                 f.isSpotify() ? "Spotify"
-                 : f.isDlna()  ? "DLNA"
-                               : (std::to_string(f.tracks.size()) + " songs").c_str(),
+                 f.isSpotify()  ? "Spotify"
+                 : f.isDlna()   ? "DLNA"
+                 : f.isAirPlay() ? "AirPlay"
+                                 : (std::to_string(f.tracks.size()) + " songs").c_str(),
                  f.cover.empty() ? "none" : "yes");
       }
       sr::StationSwitch::Display show;
@@ -496,12 +593,14 @@ int main(int argc, char** argv) {
     if (sw) {
       sw->setSpotify(spotify, &net.muted);
       stations = sw.get();
-      // The boot enables, before start(): the folders are scanned and the DLNA folder added
-      // regardless, so toggling an input on in Settings works live later.
+      // The boot enables, before start(): the folders are scanned and the DLNA and AirPlay
+      // folders added regardless, so toggling an input on in Settings works live later.
       sw->setInputEnabled(sr::FolderKind::Files, cfg.music);
       sw->setInputEnabled(sr::FolderKind::Spotify, cfg.spotify);
       sw->setInputEnabled(sr::FolderKind::Dlna, cfg.dlna);
       if (cfg.dlna && !startDlna()) sw->setInputEnabled(sr::FolderKind::Dlna, false);
+      sw->setInputEnabled(sr::FolderKind::AirPlay, cfg.airplay);
+      if (cfg.airplay && !startAirPlay()) sw->setInputEnabled(sr::FolderKind::AirPlay, false);
       // Always construct OnlineCovers when DNS is available, even with online_covers=0 at
       // boot (initial source None then): the settings row switches None / Deezer /
       // MusicBrainz live on this same object, with no restart.
@@ -549,6 +648,7 @@ int main(int argc, char** argv) {
         initial.spotifyInput = sw ? sw->inputEnabled(sr::FolderKind::Spotify) : cfg.spotify;
         initial.localInput = sw ? sw->inputEnabled(sr::FolderKind::Files) : cfg.music;
         initial.dlnaInput = sw ? sw->inputEnabled(sr::FolderKind::Dlna) : cfg.dlna;
+        initial.airplayInput = sw ? sw->inputEnabled(sr::FolderKind::AirPlay) : cfg.airplay;
         initial.wheelIcon = native->wheelIcon();
         initial.wheelHint = native->hint();
         initial.liveLabel = native->liveLabel();
@@ -563,6 +663,7 @@ int main(int argc, char** argv) {
           v.spotifyInput = sw ? sw->inputEnabled(sr::FolderKind::Spotify) : cfg.spotify;
           v.localInput = sw ? sw->inputEnabled(sr::FolderKind::Files) : cfg.music;
           v.dlnaInput = sw ? sw->inputEnabled(sr::FolderKind::Dlna) : cfg.dlna;
+          v.airplayInput = sw ? sw->inputEnabled(sr::FolderKind::AirPlay) : cfg.airplay;
           v.wheelIcon = native->wheelIcon();
           v.wheelHint = native->hint();
           v.liveLabel = native->liveLabel();
@@ -571,7 +672,8 @@ int main(int argc, char** argv) {
         };
         native->setSettingsConfig(std::move(opts), initial, readLive,
                                   [readLive, &settingsMu, &settingsBoostDb, &settingsMusicBoostDb, &cfgPath, native,
-                                   &sw, &covers, &startDlna, &stopDlna](const sr::SettingsValues& v, uint32_t mask) {
+                                   &sw, &covers, &startDlna, &stopDlna, &startAirPlay,
+                                   &stopAirPlay](const sr::SettingsValues& v, uint32_t mask) {
           // Only the fields the mask names: v is a snapshot from when the sink thread
           // polled the game, so applying an unmasked field could revert a newer host change.
           const sr::SettingsValues live = readLive();
@@ -608,12 +710,23 @@ int main(int argc, char** argv) {
           }
           if (mask & sr::SettingsMenu::kChangedDlnaInput) {
             if (v.dlnaInput) {
-              if (startDlna() && sw) sw->setInputEnabled(sr::FolderKind::Dlna, true);
+              // g_running guard: an edit drained during shutdown must not start a receiver
+              if (g_running.load() && startDlna() && sw) sw->setInputEnabled(sr::FolderKind::Dlna, true);
             } else {
               stopDlna(true);
             }
             if (native && sw) native->setMultiInput(sw->enabledFolderCount() > 1);
             updates.emplace_back("dlna", (sw && sw->inputEnabled(sr::FolderKind::Dlna)) ? "1" : "0");
+          }
+          if (mask & sr::SettingsMenu::kChangedAirPlayInput) {
+            if (v.airplayInput) {
+              // g_running guard: an edit drained during shutdown must not start a receiver
+              if (g_running.load() && startAirPlay() && sw) sw->setInputEnabled(sr::FolderKind::AirPlay, true);
+            } else {
+              stopAirPlay(true);
+            }
+            if (native && sw) native->setMultiInput(sw->enabledFolderCount() > 1);
+            updates.emplace_back("airplay", (sw && sw->inputEnabled(sr::FolderKind::AirPlay)) ? "1" : "0");
           }
           if ((mask & sr::SettingsMenu::kChangedWheelIcon) && v.wheelIcon != live.wheelIcon) {
             native->setWheelIcon(v.wheelIcon);
@@ -650,6 +763,7 @@ int main(int argc, char** argv) {
       }
     } else {
       if (cfg.dlna) startDlna();  // toast fallback (no StationSwitch)
+      if (cfg.airplay) startAirPlay();  // toast fallback (no StationSwitch)
       target = spotify;
     }
     net.run(pipe, g_running);
@@ -658,9 +772,11 @@ int main(int argc, char** argv) {
     stations = nullptr;
     // The sink's input thread may be inside a wheel command that uses sw / files / link / dlnaSrc right
     // now: stop it (and the game side) before they go away. stop() is idempotent, and joining
-    // the sink first also joins its settings worker, so no live DLNA toggle can race stopDlna.
+    // the sink first also joins its settings worker, so no live DLNA or AirPlay toggle can
+    // race stopDlna or stopAirPlay.
     sink->stop();
     stopDlna(false);
+    stopAirPlay(false);
     if (filesThread.joinable()) filesThread.join();
     link.reset();
   }

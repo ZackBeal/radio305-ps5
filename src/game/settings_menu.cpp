@@ -87,6 +87,7 @@ int32_t SettingsMenu::valueOf(const SettingsValues& v, RowKind kind) {
     case RowKind::SpotifyInput: return v.spotifyInput ? 1 : 0;
     case RowKind::LocalInput: return v.localInput ? 1 : 0;
     case RowKind::DlnaInput: return v.dlnaInput ? 1 : 0;
+    case RowKind::AirPlayInput: return v.airplayInput ? 1 : 0;
     case RowKind::CoverSource: return v.coverSource;
     case RowKind::WheelIcon: return v.wheelIcon ? 1 : 0;
     case RowKind::WheelHint: return v.wheelHint ? 1 : 0;
@@ -103,6 +104,7 @@ void SettingsMenu::assignValue(SettingsValues& v, RowKind kind, int32_t value) {
     case RowKind::SpotifyInput: v.spotifyInput = value != 0; break;
     case RowKind::LocalInput: v.localInput = value != 0; break;
     case RowKind::DlnaInput: v.dlnaInput = value != 0; break;
+    case RowKind::AirPlayInput: v.airplayInput = value != 0; break;
     case RowKind::CoverSource: v.coverSource = int32_t(value); break;
     case RowKind::WheelIcon: v.wheelIcon = value != 0; break;
     case RowKind::WheelHint: v.wheelHint = value != 0; break;
@@ -129,6 +131,9 @@ SettingsMenu::SettingsMenu(GameMemory& mem, uint64_t blockBase, SettingsAddrs ad
                    SR_WIDGET_TOGGLE, nextSortKey(), 0, 1, 1, 0});
   rows_.push_back({RowKind::DlnaInput, "DLNA Input",
                    "Enable DLNA MediaRenderer casting on Radio 305 (default off)", SR_TYPE_BOOL, SR_WIDGET_TOGGLE,
+                   nextSortKey(), 0, 1, 1, 0});
+  rows_.push_back({RowKind::AirPlayInput, "AirPlay Input",
+                   "Enable AirPlay 1 audio receiver input on the radio wheel", SR_TYPE_BOOL, SR_WIDGET_TOGGLE,
                    nextSortKey(), 0, 1, 1, 0});
   if (opts_.hasOnlineCovers)
     rows_.push_back({RowKind::CoverSource, "Online Covers",
@@ -665,6 +670,7 @@ bool SettingsMenu::step(double now, const SettingsValues& hostLive, SettingsValu
           case RowKind::SpotifyInput: *outMask |= kChangedSpotifyInput; break;
           case RowKind::LocalInput: *outMask |= kChangedLocalInput; break;
           case RowKind::DlnaInput: *outMask |= kChangedDlnaInput; break;
+          case RowKind::AirPlayInput: *outMask |= kChangedAirPlayInput; break;
           case RowKind::CoverSource: *outMask |= kChangedCoverSource; break;
           case RowKind::WheelIcon: *outMask |= kChangedWheelIcon; break;
           case RowKind::WheelHint: *outMask |= kChangedWheelHint; break;

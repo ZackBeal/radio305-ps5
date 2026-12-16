@@ -48,6 +48,7 @@ struct SettingsValues {
   bool spotifyInput = true;      // spotify=1|0
   bool localInput = true;        // music=1|0
   bool dlnaInput = false;        // dlna=1|0
+  bool airplayInput = false;     // airplay=1|0
   bool wheelIcon = true;         // wheel_icon=1|0
   bool wheelHint = true;         // wheel_hint=1|0
   int32_t liveLabel = 2;         // 0=Off, 1=Watch, 2=Active
@@ -75,6 +76,7 @@ class SettingsMenu {
   static constexpr uint32_t kChangedWheelHint = 1u << 7;
   static constexpr uint32_t kChangedLiveLabel = 1u << 8;
   static constexpr uint32_t kChangedCoverSource = 1u << 9;
+  static constexpr uint32_t kChangedAirPlayInput = 1u << 10;
 
   enum class Status { Idle, Active, Retryable, Refused, Removed };
 
@@ -106,6 +108,7 @@ class SettingsMenu {
     SpotifyInput,
     LocalInput,
     DlnaInput,
+    AirPlayInput,
     CoverSource,
     WheelIcon,
     WheelHint,

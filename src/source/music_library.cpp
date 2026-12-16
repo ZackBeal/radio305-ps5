@@ -163,6 +163,19 @@ bool MusicLibrary::addDlnaFolder(const std::string& shown) {
   return true;
 }
 
+bool MusicLibrary::addAirPlayFolder(const std::string& shown) {
+  const std::string name = shown.empty() ? "AirPlay" : shown;
+  if (folders_.size() >= kMaxFolders) return false;
+  for (const auto& f : folders_)
+    if (f.isAirPlay() || f.shown == name) return false;
+  folders_.push_back({});
+  MusicFolder& f = folders_.back();
+  f.name = name;
+  f.shown = f.name;
+  f.kind = FolderKind::AirPlay;
+  return true;
+}
+
 size_t MusicLibrary::trackCount() const {
   size_t n = 0;
   for (const auto& f : folders_) n += f.tracks.size();
@@ -176,7 +189,7 @@ int MusicLibrary::startFolder(const std::string& lastFile) const {
       last = last.substr(0, last.find_first_of("\r\n"));
       for (size_t i = 0; i < folders_.size(); ++i)
         if (!last.empty() && folders_[i].shown == last &&
-            (folders_[i].isSpotify() || folders_[i].isDlna() || !folders_[i].tracks.empty()))
+            (folders_[i].isSpotify() || folders_[i].isDlna() || folders_[i].isAirPlay() || !folders_[i].tracks.empty()))
           return int(i);
     }
   }

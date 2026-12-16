@@ -601,6 +601,319 @@ static void testDlnaSwitch() {
   std::system(("rm -rf '" + root + "'").c_str());
 }
 
+// The AirPlay folder: appended after the scan, named (or "AirPlay" by default), remembered by
+// startFolder like any other input. addAirPlayFolder returns false without mutating folders_
+// on a shown-name collision, on a second AirPlay folder, or past kMaxFolders.
+static void testAirPlayLibrary(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});
+  CHECK(lib.folders().size() == 3);
+  if (lib.folders().size() != 3) return;
+  // Shown-name collisions are rejected before any AirPlay folder exists (the scanned
+  // folders show as "Spotify", "Local" and "Chill|Vibes"); nothing is mutated.
+  CHECK(!lib.addAirPlayFolder("Local"));
+  CHECK(!lib.addAirPlayFolder("Spotify"));
+  CHECK(!lib.addAirPlayFolder("Chill|Vibes"));
+  CHECK(lib.folders().size() == 3);
+  CHECK(lib.addAirPlayFolder("AirPlay"));
+  CHECK(lib.folders().size() == 4 && lib.folders()[3].isAirPlay() && lib.folders()[3].kind == FolderKind::AirPlay);
+  CHECK(lib.folders()[3].name == "AirPlay" && lib.folders()[3].shown == "AirPlay" && lib.folders()[3].tracks.empty());
+  // A second AirPlay folder is rejected whatever name it is given ("" means "AirPlay").
+  CHECK(!lib.addAirPlayFolder("AirPlay"));
+  CHECK(!lib.addAirPlayFolder(""));
+  CHECK(!lib.addAirPlayFolder());
+  CHECK(!lib.addAirPlayFolder("Living Room"));
+  CHECK(lib.folders().size() == 4);
+  const std::string last = r + "/last-channel-airplay.txt";
+  writeText(last, "AirPlay\n");  // restored from the remembered channel, like the others
+  CHECK(lib.startFolder(last) == 3);
+  writeText(last, "Living Room\n");
+  CHECK(lib.startFolder(last) == 0);
+  writeText(last, "Gone\n");
+  CHECK(lib.startFolder(last) == 0);
+  std::remove(last.c_str());
+  // The AirPlay duplicate guard is per kind: a DLNA folder can still be appended.
+  CHECK(lib.addDlnaFolder("DLNA"));
+  CHECK(lib.folders().size() == 5 && lib.folders()[4].isDlna());
+}
+
+// The default/empty AirPlay name colliding with a *Files* folder shown as "AirPlay" is a
+// shown-name collision (no AirPlay folder exists yet), so it is rejected too; a different
+// shown name is still accepted.
+static void testAirPlayShownCollisionDefault() {
+  char tmpl[] = "/tmp/sr_airplay_shown_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  mkdir((r + "/AirPlay").c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/AirPlay/a.mp3");
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 a music folder shown as "AirPlay"
+  CHECK(lib.folders().size() == 2 && !lib.folders()[1].isAirPlay() && lib.folders()[1].shown == "AirPlay");
+  if (lib.folders().size() != 2) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+  CHECK(!lib.addAirPlayFolder(""));
+  CHECK(!lib.addAirPlayFolder("AirPlay"));
+  CHECK(!lib.addAirPlayFolder());
+  CHECK(lib.folders().size() == 2);
+  CHECK(lib.addAirPlayFolder("iPhone"));
+  CHECK(lib.folders().size() == 3 && lib.folders()[2].isAirPlay() && lib.folders()[2].shown == "iPhone");
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
+// A library already at kMaxFolders (here: Spotify + 15 music folders) rejects the
+// AirPlay folder without mutating the list.
+static void testAirPlayFolderFull() {
+  char tmpl[] = "/tmp/sr_airplay_full_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  for (int i = 0; i + 1 < int(MusicLibrary::kMaxFolders); ++i) {
+    const std::string dir = r + "/F" + std::to_string(i);
+    mkdir(dir.c_str(), 0777);
+    copyFile(g_assets + "/a.mp3", dir + "/a.mp3");
+  }
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});
+  CHECK(lib.folders().size() == MusicLibrary::kMaxFolders);
+  CHECK(!lib.addAirPlayFolder("AirPlay"));
+  CHECK(!lib.addAirPlayFolder("iPhone"));
+  CHECK(lib.folders().size() == MusicLibrary::kMaxFolders);
+  for (const auto& f : lib.folders()) CHECK(!f.isAirPlay());
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
+// The AirPlay input in the switch: Spotify -> Local -> DLNA -> AirPlay -> Spotify by L2+R2,
+// the waiting/connected/playing lines, its cover, "(paused)", no-op skips, and deactivation
+// plus flush on the way out. (No FilePlayer thread: folder tracks are announced by hand.)
+static void testAirPlaySwitch() {
+  char tmpl[] = "/tmp/sr_airplay_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/a.mp3");  // songs right in radio/: the Local input
+
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  CHECK(lib.addDlnaFolder("DLNA"));  // 2 DLNA
+  CHECK(lib.addAirPlayFolder());     // 3 AirPlay, shown by its default name
+  CHECK(lib.folders().size() == 4 && lib.folders()[3].isAirPlay() && lib.folders()[3].shown == "AirPlay");
+  if (lib.folders().size() != 4) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, dlnaOn{false}, airPlayOn{false};
+  std::atomic<int> airPlayActiveCalls{0};
+  std::string name;
+  float boost = 99.0f;
+  int idlePics = 0, otherPics = 0;
+  bool skippable = true;
+  std::vector<uint8_t> lastFolderPic;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setBoostDb = [&](float b) { boost = b; };
+  d.folderPicture = [&](const std::vector<uint8_t>& p) {
+    ++(p == idlePicture() ? idlePics : otherPics);
+    lastFolderPic = p;
+  };
+  d.setSkippable = [&](bool on) { skippable = on; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f}, "");
+  RecSpotify sp, dl;
+  const std::string mem = r + "/last-channel.txt";
+  sw.setRememberPath(mem);
+  sw.setSpotify(&sp, &muted);
+  sw.setDlna(&dl, [&](bool on) { dlnaOn = on; });
+  sw.setAirPlay([&](bool on) { airPlayOn = on; ++airPlayActiveCalls; });  // device name defaults to "Radio 305"
+  CHECK(!airPlayOn && airPlayActiveCalls == 1 && !sw.airPlayActive());    // told at once: not the tuned input
+  sw.start(0);
+  CHECK(sw.folder() == 0 && sw.spotifyActive() && !sw.dlnaActive() && !sw.airPlayActive() && !muted && boost == 6.0f);
+  sw.spotifyMeta().onNowPlaying({"Spotify Song", "Spotify Artist", "", "", "spotify:track:1", 0});
+  sw.spotifyMeta().onPlaybackState(true);
+  CHECK(out.last().title == "Spotify Song" && out.lastPlayback());
+
+  // Spotify -> Local: Spotify pauses, the net is muted, DLNA and AirPlay stay off.
+  sw.nextFolder();
+  CHECK(sw.folder() == 1 && sp.pauses == 1 && muted && !dlnaOn && !airPlayOn && boost == -2.0f);
+  CHECK(lib.startFolder(mem) == 1);
+
+  // Local -> DLNA: the renderer is activated, AirPlay stays off.
+  sw.nextFolder();
+  CHECK(sw.folder() == 2 && sw.dlnaActive() && dlnaOn && !airPlayOn);
+  CHECK(name == "DLNA" && out.last().title == "Waiting for cast");
+
+  // DLNA -> AirPlay: the receiver is activated, the renderer off, "Waiting for AirPlay", no Skip.
+  const int idleBeforeAirPlay = idlePics;
+  const uint64_t flushBeforeAirPlay = pipe.flushGeneration();
+  sw.nextFolder();
+  CHECK(sw.folder() == 3 && sw.airPlayActive() && airPlayOn && !dlnaOn && muted && boost == -2.0f);
+  CHECK(pipe.flushGeneration() > flushBeforeAirPlay);
+  CHECK(name == "AirPlay" && out.last().title == "Waiting for AirPlay");
+  CHECK(out.last().artist == "On iPhone/Mac, pick \"Radio 305\"");
+  CHECK(!skippable && idlePics == idleBeforeAirPlay + 1 && lastFolderPic == idlePicture());
+  CHECK(lib.startFolder(mem) == 3);
+
+  // AirPlay -> Spotify completes the cycle: deactivated, flushed, Spotify resumed and unmuted.
+  const uint64_t flushBeforeAway = pipe.flushGeneration();
+  const int spPlays = sp.plays;
+  sw.nextFolder();
+  CHECK(sw.folder() == 0 && !sw.airPlayActive() && !airPlayOn && !muted && boost == 6.0f);
+  CHECK(pipe.flushGeneration() > flushBeforeAway && sp.plays == spPlays + 1);
+  CHECK(out.last().title == "Spotify Song" && lib.startFolder(mem) == 0);
+
+  // Back on AirPlay: connected but nothing playing shows "Connected"; a cover cast before
+  // any playing state, and file tracks, are not shown.
+  CHECK(sw.selectFolder(3));
+  CHECK(sw.folder() == 3 && airPlayOn && !dlnaOn);
+  sw.onAirPlayState({true, false, false, "", "", ""});
+  CHECK(out.last().title == "Connected" && out.last().artist == "Play audio on your device");
+  CHECK(name == "AirPlay" && !out.lastPlayback() && !skippable);
+  const int coversBefore = out.covers;
+  const std::vector<uint8_t> castCover{1, 2, 3, 4};
+  sw.onAirPlayCover(castCover);
+  CHECK(out.covers == coversBefore);
+  sw.onFileTrack({"File Song", "File Artist", "", "", "/x/a.mp3", 0});
+  CHECK(out.last().title == "Connected");
+
+  // Playing: title, artist and album show, the stored cover goes out; the same state again
+  // resends nothing.
+  sw.onAirPlayState({true, true, false, "Air Title", "Air Artist", "Air Album"});
+  CHECK(out.last().title == "Air Title" && out.last().artist == "Air Artist" && out.last().album == "Air Album");
+  CHECK(out.lastPlayback() && !skippable);
+  CHECK(name == "AirPlay" && out.covers == coversBefore + 1 && out.coverBytes() == castCover);
+  const size_t npBefore = out.npCount();
+  sw.onAirPlayState({true, true, false, "Air Title", "Air Artist", "Air Album"});
+  CHECK(out.npCount() == npBefore && out.covers == coversBefore + 1);
+
+  // An empty cover while playing brings the fallback picture back; a new one goes straight out.
+  const int idleBeforeFallback = idlePics;
+  sw.onAirPlayCover({});
+  CHECK(idlePics == idleBeforeFallback + 1 && lastFolderPic == idlePicture() && out.covers == coversBefore + 1);
+  const StationSwitch::CoverImage castCover2{9, 8, 7};
+  sw.onAirPlayCover(castCover2);
+  CHECK(out.covers == coversBefore + 2 && out.coverBytes() == castCover2);
+
+  // Next/previous are no-ops on AirPlay: neither Spotify nor the renderer is told.
+  const int dlNexts = dl.nexts, dlPrevs = dl.prevs, spNexts = sp.nexts, spPrevs = sp.prevs;
+  sw.next();
+  sw.previous();
+  CHECK(dl.nexts == dlNexts && dl.prevs == dlPrevs && sp.nexts == spNexts && sp.prevs == spPrevs);
+  CHECK(out.last().title == "Air Title");
+
+  // Paused, by the sender or by the wheel, names it "(paused)".
+  sw.setPaused(true);
+  CHECK(name == "AirPlay (paused)");
+  sw.setPaused(false);
+  CHECK(name == "AirPlay");
+  sw.onAirPlayState({true, false, true, "Air Title", "Air Artist", "Air Album"});
+  CHECK(name == "AirPlay (paused)" && !out.lastPlayback());
+  sw.onAirPlayState({true, true, false, "Air Title", "Air Artist", "Air Album"});
+  CHECK(name == "AirPlay" && out.lastPlayback());
+
+  // A state reported while away is cached, not shown; coming back shows it (and its cover).
+  sw.onAirPlayState({true, true, false, "", "Someone", ""});
+  CHECK(out.last().title == "Streaming" && out.last().artist == "Someone" && out.last().album.empty());
+  CHECK(sw.selectFolder(0));
+  CHECK(!airPlayOn && out.last().title == "Spotify Song");
+  const int coversBeforeAway = out.covers;
+  sw.onAirPlayCover({5, 5});
+  CHECK(out.covers == coversBeforeAway);
+  sw.onAirPlayState({true, true, false, "Away Air", "Away Artist", "Away Album"});
+  CHECK(out.last().title == "Spotify Song");
+  CHECK(sw.selectFolder(3));
+  CHECK(sw.folder() == 3 && airPlayOn && out.last().title == "Away Air" && out.last().artist == "Away Artist");
+  CHECK(out.covers == coversBeforeAway + 1 && out.coverBytes() == std::vector<uint8_t>({5, 5}));
+
+  // Going idle (disconnected) clears its cover: the fallback picture returns, no art is sent;
+  // a connected-but-idle receiver then shows "Connected" instead.
+  const int idleBeforeIdle = idlePics, coversBeforeIdle = out.covers;
+  sw.onAirPlayState({false, false, false, "", "", ""});
+  CHECK(out.last().title == "Waiting for AirPlay" && name == "AirPlay" && !out.lastPlayback());
+  CHECK(idlePics == idleBeforeIdle + 1 && out.covers == coversBeforeIdle);
+  sw.onAirPlayState({true, false, false, "", "", ""});
+  CHECK(out.last().title == "Connected" && out.last().artist == "Play audio on your device");
+  CHECK(otherPics == 0);  // every fallback picture above was the idle one
+
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
+// The AirPlay toggle: disabling AirPlay makes nextFolder and selectFolder skip it; disabling
+// it while active switches to the next eligible folder (or silent idle when none is left);
+// enabling it from silent idle enters it at once.
+static void testAirPlayToggle(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local, 2 Chill
+  CHECK(lib.addDlnaFolder("DLNA"));  // 3 DLNA
+  CHECK(lib.addAirPlayFolder());     // 4 AirPlay
+  CHECK(lib.folders().size() == 5 && lib.folders()[4].isAirPlay());
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, dlnaOn{false}, airPlayOn{false};
+  std::string name;
+  bool skippable = true;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setSkippable = [&](bool on) { skippable = on; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f}, "");
+  RecSpotify sp, dl;
+  sw.setSpotify(&sp, &muted);
+  sw.setDlna(&dl, [&](bool on) { dlnaOn = on; });
+  sw.setAirPlay([&](bool on) { airPlayOn = on; });
+  sw.start(0);
+  sw.spotifyMeta().onNowPlaying({"Spotify Song", "Spotify Artist", "", "", "spotify:track:1", 0});
+  sw.spotifyMeta().onPlaybackState(true);
+  CHECK(sw.folder() == 0 && sw.inputEnabled(FolderKind::AirPlay) && sw.enabledFolderCount() == 5);
+  CHECK(!sw.airPlayActive() && !airPlayOn);
+
+  // Disabling AirPlay while Spotify is active leaves the listener where they are.
+  sw.setInputEnabled(FolderKind::AirPlay, false);
+  CHECK(sw.folder() == 0 && !sw.inputEnabled(FolderKind::AirPlay) && sw.enabledFolderCount() == 4);
+  CHECK(!sw.selectFolder(4) && sw.folder() == 0);
+
+  // nextFolder skips the disabled AirPlay on the wrap: Spotify -> Local -> Chill -> DLNA -> Spotify.
+  sw.nextFolder();
+  CHECK(sw.folder() == 1);
+  sw.nextFolder();
+  CHECK(sw.folder() == 2);
+  sw.nextFolder();
+  CHECK(sw.folder() == 3 && sw.dlnaActive() && dlnaOn && !airPlayOn);
+  sw.nextFolder();
+  CHECK(sw.folder() == 0 && !muted && !dlnaOn);
+
+  // Enabling AirPlay while Spotify is active never yanks the listener off it.
+  sw.setInputEnabled(FolderKind::AirPlay, true);
+  CHECK(sw.folder() == 0 && sw.enabledFolderCount() == 5 && !airPlayOn);
+  CHECK(sw.selectFolder(4));
+  CHECK(sw.folder() == 4 && sw.airPlayActive() && airPlayOn && muted);
+  CHECK(name == "AirPlay" && out.last().title == "Waiting for AirPlay" && !skippable);
+
+  // Disabling AirPlay while it is active wraps to Spotify, deactivated and unmuted.
+  sw.setInputEnabled(FolderKind::AirPlay, false);
+  CHECK(sw.folder() == 0 && sw.spotifyActive() && !sw.airPlayActive() && !airPlayOn && !muted);
+  CHECK(name == "Spotify");
+
+  // With every other input off too, AirPlay alone can be re-enabled out of silent idle.
+  sw.setInputEnabled(FolderKind::Spotify, false);
+  CHECK(sw.folder() == 1);
+  sw.setInputEnabled(FolderKind::Files, false);
+  CHECK(sw.folder() == 3 && sw.dlnaActive());
+  sw.setInputEnabled(FolderKind::Dlna, false);
+  CHECK(sw.folder() == -1 && name == "Radio 305" && out.last().title == "All inputs off" && !airPlayOn);
+  sw.setInputEnabled(FolderKind::AirPlay, true);
+  CHECK(sw.folder() == 4 && sw.airPlayActive() && airPlayOn && name == "AirPlay");
+  CHECK(out.last().title == "Waiting for AirPlay" && sw.enabledFolderCount() == 1);
+  // Disabling the only remaining input is silent idle again.
+  sw.setInputEnabled(FolderKind::AirPlay, false);
+  CHECK(sw.folder() == -1 && !sw.airPlayActive() && !airPlayOn && muted);
+  CHECK(name == "Radio 305" && out.last().title == "All inputs off" && sw.enabledFolderCount() == 0);
+}
+
 // Live per-input toggles: disabling the active input (Spotify, then Files, then DLNA)
 // switches to the next eligible folder or, with none left, to silent idle (cur_ = -1:
 // muted, deactivated, "Radio 305" / "All inputs off", no Skip); enabling a kind while
@@ -803,6 +1116,11 @@ int main(int argc, char** argv) {
   testDlnaShownCollisionDefault();
   testDlnaFolderFull();
   testDlnaSwitch();
+  testAirPlayLibrary(r);
+  testAirPlayShownCollisionDefault();
+  testAirPlayFolderFull();
+  testAirPlaySwitch();
+  testAirPlayToggle(r);
   testLiveGainsAndSelect(r);
   testInputEnabled(r);
   std::system(("rm -rf '" + r.substr(0, r.rfind('/')) + "'").c_str());

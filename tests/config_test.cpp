@@ -125,6 +125,38 @@ int main() {
     assert(!direct.settingsMenu);
     assert(direct.set("settings_menu", "1"));
     assert(direct.settingsMenu);
+    // AirPlay defaults: off, port 9206, name "Radio 305", no bind override.
+    assert(!direct.airplay);
+    assert(direct.airplayPort == 9206);
+    assert(direct.airplayName == "Radio 305");
+    assert(direct.airplayBind.empty());
+    // Valid parse (name is trimmed).
+    assert(direct.set("airplay", "1"));
+    assert(direct.airplay);
+    assert(direct.set("airplay_port", "9207"));
+    assert(direct.airplayPort == 9207);
+    assert(direct.set("airplay_name", "  Living Room  "));
+    assert(direct.airplayName == "Living Room");
+    assert(direct.set("airplay_bind", "192.168.1.10"));
+    assert(direct.airplayBind == "192.168.1.10");
+    assert(direct.set("airplay", "0"));
+    assert(!direct.airplay);
+    // Invalid port/bind clamping in clamp().
+    assert(direct.set("airplay_port", "0"));
+    direct.clamp();
+    assert(direct.airplayPort == 9206);
+    assert(direct.set("airplay_port", "-5"));
+    direct.clamp();
+    assert(direct.airplayPort == 1);
+    assert(direct.set("airplay_port", "70000"));
+    direct.clamp();
+    assert(direct.airplayPort == 65535);
+    assert(direct.set("airplay_bind", "not-an-ip"));
+    direct.clamp();
+    assert(direct.airplayBind.empty());
+    assert(direct.set("airplay_name", "   "));
+    direct.clamp();
+    assert(direct.airplayName == "Radio 305");
     assert(!direct.set("bogus_key", "1"));
   }
 
@@ -195,6 +227,8 @@ int main() {
                             {{"volume", "42"},
                              {"net_port", "9204"},
                              {"dlna_port", "9205"},
+                             {"airplay", "1"},
+                             {"airplay_port", "9206"},
                              {"boost_db", "-3.5"},
                              {"music_boost_db", "6"},
                              {"cover_source", "musicbrainz"},
@@ -202,7 +236,7 @@ int main() {
                              {"settings_menu", "0"}},
                             &err));
     assert(readAll(path) ==
-           "volume=42\nnet_port=9204\ndlna_port=9205\nboost_db=-3.5\nmusic_boost_db=6\n"
+           "volume=42\nnet_port=9204\ndlna_port=9205\nairplay=1\nairplay_port=9206\nboost_db=-3.5\nmusic_boost_db=6\n"
            "cover_source=musicbrainz\nlive_label=watch\nsettings_menu=0\n");
     assert(updateConfigFile(path, {{"cover_source", "deezer"}, {"live_label", "0"}, {"settings_menu", "1"}}, &err));
     assert(readAll(path).find("cover_source=deezer\n") != std::string::npos);
@@ -212,6 +246,10 @@ int main() {
     assert(readAll(path).find("spotify=0\n") != std::string::npos);
     assert(updateConfigFile(path, {{"spotify", "1"}}, &err));
     assert(readAll(path).find("spotify=1\n") != std::string::npos);
+    assert(updateConfigFile(path, {{"airplay", "0"}}, &err));
+    assert(readAll(path).find("airplay=0\n") != std::string::npos);
+    assert(updateConfigFile(path, {{"airplay", "1"}}, &err));
+    assert(readAll(path).find("airplay=1\n") != std::string::npos);
   }
 
   // Duplicate occurrences are all rewritten, so Config::load sees the new
@@ -255,6 +293,11 @@ int main() {
         {{"volume", "42x"}},
         {{"net_port", "http"}},
         {{"dlna_port", "12.5"}},
+        {{"airplay_port", "12.5"}},
+        {{"airplay_port", "http"}},
+        {{"airplay", "2"}},
+        {{"airplay", "yes"}},
+        {{"airplay", ""}},
         {{"boost_db", "loud"}},
         {{"music_boost_db", ""}},
         {{"boost_db", "nan"}},
@@ -278,6 +321,30 @@ int main() {
     // No err pointer at all must also fail cleanly.
     assert(!updateConfigFile(path, {{"bogus_key", "1"}}));
     assert(readAll(path) == before);
+  }
+
+  // AirPlay settings saved with updateConfigFile reload through Config::load.
+  {
+    const std::string caseDir = root + "/airplaycase";
+    makeDir(caseDir);
+    makeDir(caseDir + "/.radio305");
+    const std::string path = caseDir + "/.radio305/config.txt";
+    assert(updateConfigFile(path,
+                            {{"airplay", "1"},
+                             {"airplay_port", "9206"},
+                             {"airplay_name", "Radio 305"},
+                             {"airplay_bind", "192.168.1.10"}},
+                            &err));
+    assert(err.empty());
+    assert(readAll(path) == "airplay=1\nairplay_port=9206\nairplay_name=Radio 305\nairplay_bind=192.168.1.10\n");
+
+    assert(::chdir(caseDir.c_str()) == 0);
+    const Config c = loadHere();
+    assert(c.airplay);
+    assert(c.airplayPort == 9206);
+    assert(c.airplayName == "Radio 305");
+    assert(c.airplayBind == "192.168.1.10");
+    assert(::chdir(origCwd.c_str()) == 0);
   }
 
   // A symlink target path is refused outright; the link and its target are

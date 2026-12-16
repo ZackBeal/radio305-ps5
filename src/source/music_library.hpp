@@ -12,7 +12,7 @@
 
 namespace sr {
 
-enum class FolderKind { Files, Spotify, Dlna };
+enum class FolderKind { Files, Spotify, Dlna, AirPlay };
 
 struct MusicFolder {
   std::string name;   // folder name (the root name = songs right in radio/)
@@ -23,6 +23,7 @@ struct MusicFolder {
   FolderKind kind = FolderKind::Files;
   bool isSpotify() const { return kind == FolderKind::Spotify; }
   bool isDlna() const { return kind == FolderKind::Dlna; }
+  bool isAirPlay() const { return kind == FolderKind::AirPlay; }
 };
 
 struct RadioSettings {  // radio/radio.txt
@@ -48,6 +49,11 @@ class MusicLibrary {
   // already present, a DLNA folder already exists, or any existing folder has the same shown
   // name (startFolder() restores by shown name).
   bool addDlnaFolder(const std::string& shown = "DLNA");
+  // Append the AirPlay input (no tracks of its own; what plays comes from the receiver). An empty
+  // name shows as "AirPlay". Returns false without mutating folders_ if kMaxFolders folders are
+  // already present, an AirPlay folder already exists, or any existing folder has the same shown
+  // name (startFolder() restores by shown name).
+  bool addAirPlayFolder(const std::string& shown = "AirPlay");
 
   const std::vector<MusicFolder>& folders() const { return folders_; }
   const RadioSettings& settings() const { return settings_; }

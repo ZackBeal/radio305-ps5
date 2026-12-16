@@ -404,7 +404,7 @@ sr::SettingsAddrs makeAddrs() {
 sr::SettingsValues initialValues() {
   sr::SettingsValues v;
   v.volume = 80; v.boostDb = 3; v.musicBoostDb = -2;
-  v.spotifyInput = true; v.localInput = true; v.dlnaInput = false;
+  v.spotifyInput = true; v.localInput = true; v.dlnaInput = false; v.airplayInput = false;
   v.wheelIcon = true; v.wheelHint = true; v.liveLabel = 2; v.coverSource = 1;
   return v;
 }
@@ -419,14 +419,15 @@ SettingsShared* sharedState() {
 }
 void setMgrHash(uint32_t h) { put32(kMgrOff + 0x22C, h); }
 uint64_t textSave(int i) { uint64_t v = 0; std::memcpy(&v, g_arena + kTextSaveOff + size_t(i) * 8, 8); return v; }
-const char* kTitles[10] = {"Radio Volume", "Spotify Gain (dB)", "Local Music Gain (dB)", "Spotify Input",
-                           "Local Music Input", "DLNA Input", "Online Covers", "Wheel Album Art",
+const char* kTitles[11] = {"Radio Volume", "Spotify Gain (dB)", "Local Music Gain (dB)", "Spotify Input",
+                           "Local Music Input", "DLNA Input", "AirPlay Input", "Online Covers", "Wheel Album Art",
                            "Wheel Button Hint", "Live Label Mode"};
-const char* kDescs[10] = {"Radio volume (0 to 100)", "Gain for Spotify playback in decibels",
+const char* kDescs[11] = {"Radio volume (0 to 100)", "Gain for Spotify playback in decibels",
                           "Gain for local music playback in decibels",
                           "Enable Spotify via Soloist on Radio 305 (switch inputs on the radio wheel)",
                           "Enable local music folders on Radio 305 (switch inputs on the radio wheel)",
                           "Enable DLNA MediaRenderer casting on Radio 305 (default off)",
+                          "Enable AirPlay 1 audio receiver input on the radio wheel",
                           "Online album art for local songs: 1=None, 2=Deezer, 3=MusicBrainz",
                           "Show album art on the radio wheel icon", "Show the button hint under the song name",
                           "Update open radio wheel label live: 1=Off, 2=Watch, 3=Active"};
@@ -434,8 +435,8 @@ using TextFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 using QueryFn = const void* (*)(const void*, uint32_t);
 
 void checkRow0Attrs() {
-  CHECK(g_rows.size() == 10);
-  if (g_rows.size() != 10) return;
+  CHECK(g_rows.size() == 11);
+  if (g_rows.size() != 11) return;
   for (size_t i = 0; i < g_rows.size(); ++i) {
     const RecordedRow& r = g_rows[i];
     CHECK(r.shapeOk);
@@ -463,21 +464,21 @@ void checkRow0Attrs() {
     CHECK(g_rows[size_t(i)].sMin == -24 && g_rows[size_t(i)].sMax == 18 && g_rows[size_t(i)].sStep == 1);
     CHECK(g_rows[size_t(i)].attrPtr[SR_ATTR_UMIN] == nullptr);
   }
-  const int boolRows[] = {3, 4, 5, 7, 8};
+  const int boolRows[] = {3, 4, 5, 6, 8, 9};
   for (int i : boolRows) {
     const auto* d = static_cast<const SettingsRowDesc*>(g_rows[size_t(i)].provider);
     CHECK(d->memberType == SR_TYPE_BOOL && g_rows[size_t(i)].widgetKind == SR_WIDGET_TOGGLE);
     CHECK(g_rows[size_t(i)].attrPtr[SR_ATTR_UMIN] == nullptr && g_rows[size_t(i)].attrPtr[SR_ATTR_SMIN] == nullptr);
   }
-  const int stepperRows[] = {6, 9};
+  const int stepperRows[] = {7, 10};
   for (int i : stepperRows) {
     const auto* d = static_cast<const SettingsRowDesc*>(g_rows[size_t(i)].provider);
     CHECK(d->memberType == SR_TYPE_UINT32 && g_rows[size_t(i)].widgetKind == SR_WIDGET_STEPPER);
     CHECK(g_rows[size_t(i)].uMin == 0 && g_rows[size_t(i)].uMax == 2 && g_rows[size_t(i)].uStep == 1);
     CHECK(g_rows[size_t(i)].attrPtr[SR_ATTR_SMIN] == nullptr);
   }
-  CHECK(g_rows[6].widgetAux == sr::SettingsMenu::joaat("R305_COVERS"));
-  CHECK(g_rows[9].widgetAux == sr::SettingsMenu::joaat("R305_LIVELABEL"));
+  CHECK(g_rows[7].widgetAux == sr::SettingsMenu::joaat("R305_COVERS"));
+  CHECK(g_rows[10].widgetAux == sr::SettingsMenu::joaat("R305_LIVELABEL"));
 }
 void populate(uint64_t tabVa, uint32_t tabHash, void* enumSource, void* enumDesc) {
   setMgrHash(tabHash);
@@ -519,7 +520,7 @@ void testRegisterPreservation() {
   populate4(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head, kArg3, kArg4);
   CHECK(g_stockTabCalls == 1 && g_stockTabAdder == enumSource && g_stockTabEnum == &chain.head &&
         g_stockTabArg3 == kArg3 && g_stockTabArg4 == kArg4);
-  CHECK(g_rows.size() == 10);
+  CHECK(g_rows.size() == 11);
   CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx));
   CHECK(g_lastAddRowCtx != enumSource);
   // text_lookup miss: all six SysV arg registers must survive the stub and the
@@ -572,7 +573,7 @@ void testReuseReattach() {
     chain.init(SR_SETTINGS_AUDIO_TAB_HASH, va(kMgrOff), fakeAddRowVa());
     populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
     CHECK(g_stockTabCalls == 1 && g_stockTabAdder == enumSource && g_stockTabEnum == &chain.head);
-    CHECK(g_rows.size() == 10);
+    CHECK(g_rows.size() == 11);
     CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx));
     CHECK(g_lastAddRowCtx != enumSource);
     const auto textCall = reinterpret_cast<TextFn>(reinterpret_cast<void*>(va(kTextLookupOff)));
@@ -646,7 +647,8 @@ void testChangedMaskIsolation() {
     CHECK(out.volume == 42);
     CHECK(out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
           out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
-          out.dlnaInput == live.dlnaInput && out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
+          out.dlnaInput == live.dlnaInput && out.airplayInput == live.airplayInput &&
+          out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
           out.liveLabel == live.liveLabel && out.coverSource == live.coverSource);
     menu.remove(false);
   }
@@ -666,7 +668,27 @@ void testChangedMaskIsolation() {
     CHECK(out.dlnaInput == true);
     CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
           out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
-          out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
+          out.airplayInput == live.airplayInput && out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
+          out.liveLabel == live.liveLabel && out.coverSource == live.coverSource);
+    menu.remove(false);
+  }
+  // Separately, only AirPlay Input changes in the game values.
+  {
+    setupArena(false);
+    LocalMemory local;
+    sr::SettingsMenu menu(local, va(kBlockOff), makeAddrs(), initialValues(), makeOpts());
+    CHECK(menu.install(false) && menu.status() == sr::SettingsMenu::Status::Active);
+    sharedState()->audioCalls = 1;  // step() only accepts game edits after Audio populate.
+    sr::SettingsValues live = initialValues();
+    sr::SettingsValues out = live;
+    sharedState()->values[6] = 1;
+    uint32_t mask = 0xFFFFFFFFu;
+    CHECK(menu.step(425.0, live, out, &mask));
+    CHECK(mask == sr::SettingsMenu::kChangedAirPlayInput);
+    CHECK(out.airplayInput == true);
+    CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
+          out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
+          out.dlnaInput == live.dlnaInput && out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
           out.liveLabel == live.liveLabel && out.coverSource == live.coverSource);
     menu.remove(false);
   }
@@ -679,14 +701,15 @@ void testChangedMaskIsolation() {
     sharedState()->audioCalls = 1;  // step() only accepts game edits after Audio populate.
     sr::SettingsValues live = initialValues();
     sr::SettingsValues out = live;
-    sharedState()->values[6] = 2;
+    sharedState()->values[7] = 2;
     uint32_t mask = 0xFFFFFFFFu;
     CHECK(menu.step(450.0, live, out, &mask));
     CHECK(mask == sr::SettingsMenu::kChangedCoverSource);
     CHECK(out.coverSource == 2);
     CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
           out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
-          out.dlnaInput == live.dlnaInput && out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
+          out.dlnaInput == live.dlnaInput && out.airplayInput == live.airplayInput &&
+          out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
           out.liveLabel == live.liveLabel);
     menu.remove(false);
   }
@@ -707,6 +730,7 @@ void testTeardownZeroGuard() {
     out.spotifyInput = false;
     out.localInput = false;
     out.dlnaInput = true;
+    out.airplayInput = true;
     out.wheelIcon = true;
     out.wheelHint = true;
     out.liveLabel = 1;
@@ -714,7 +738,8 @@ void testTeardownZeroGuard() {
   };
   auto outUntouched = [&]() {
     return out.volume == 7 && out.boostDb == -7 && out.musicBoostDb == 9 && !out.spotifyInput && !out.localInput &&
-           out.dlnaInput && out.wheelIcon && out.wheelHint && out.liveLabel == 1 && out.coverSource == 1;
+           out.dlnaInput && out.airplayInput && out.wheelIcon && out.wheelHint && out.liveLabel == 1 &&
+           out.coverSource == 1;
   };
   // Before Audio populate (audioCalls == 0): zeroed values must not look like user edits.
   std::memset(sharedState()->values, 0, sizeof sharedState()->values);
@@ -755,7 +780,7 @@ void testUnmatchedCapture() {
     resetCounters();
     chain.init(SR_SETTINGS_AUDIO_TAB_HASH, va(kMgrOff), fakeAddRowVa());
     populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
-    CHECK(g_rows.size() == 10);
+    CHECK(g_rows.size() == 11);
     CHECK(sharedState()->audioCalls == 1 && sharedState()->unmatchedIdx == 0);
     CHECK(textCall(0x1111, 0xD00D1001u, 0x3333, 0x4444) == kStockSentinel);
     CHECK(sharedState()->unmatchedIdx == 1 && sharedState()->unmatchedRing[0] == 0xD00D1001u);
@@ -846,7 +871,7 @@ void testClosureChainGuard() {
   chain.init(SR_SETTINGS_AUDIO_TAB_HASH, mgrVa, addRowFnVa);
   populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
   CHECK(g_stockTabCalls == 1 && g_stockTabAdder == enumSource && g_stockTabEnum == &chain.head);
-  CHECK(g_rows.size() == 10);
+  CHECK(g_rows.size() == 11);
   CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx) && g_lastAddRowCtx != enumSource);
   // Wrong invoke: skip fakeAddRow, still call stock, and do not call the wrong fn.
   resetCounters();
@@ -896,7 +921,7 @@ int runMain() {
     chain.init(SR_SETTINGS_AUDIO_TAB_HASH, mgrVa, fakeAddRowVa());
     populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
     CHECK(g_stockTabCalls == 1 && g_stockTabAdder == enumSource && g_stockTabEnum == &chain.head);
-    CHECK(g_rows.size() == 10);
+    CHECK(g_rows.size() == 11);
     CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx));
     CHECK(g_lastAddRowCtx != enumSource);
     if (!g_rows.empty())
@@ -940,7 +965,7 @@ int runMain() {
       using Dtor = void (*)(void*);
       std::vector<std::pair<uint32_t, const char*>> want;
       want.push_back({sr::SettingsMenu::joaat("Radio 305"), "Radio 305"});
-      for (int i = 0; i < 10; ++i) {
+      for (int i = 0; i < 11; ++i) {
         want.push_back({sr::SettingsMenu::joaat(kTitles[i]), kTitles[i]});
         want.push_back({sr::SettingsMenu::joaat(kDescs[i]), kDescs[i]});
       }
@@ -977,8 +1002,8 @@ int runMain() {
       int32_t* vals = sharedState()->values;
       auto slot = [&](int i) { return reinterpret_cast<uint8_t*>(&vals[i]); };
       // BOOL: a 1-byte GTA write turning Wheel Icon off.
-      *slot(7) = 0;
-      CHECK(menu.step(100.0, live, out) && out.wheelIcon == false && vals[7] == 0);
+      *slot(8) = 0;
+      CHECK(menu.step(100.0, live, out) && out.wheelIcon == false && vals[8] == 0);
       live.wheelIcon = false;
       // UINT32 out of range: 999 clamps to 100 and raw memory is clamped back.
       const int32_t v999 = 999;
@@ -1001,7 +1026,7 @@ int runMain() {
       live.coverSource = 2;
       out = live; out.coverSource = -777;
       CHECK(!menu.step(104.0, live, out));
-      CHECK(vals[6] == 2 && out.coverSource == -777);
+      CHECK(vals[7] == 2 && out.coverSource == -777);
     }
     menu.remove(false);
     CHECK(menu.status() == sr::SettingsMenu::Status::Removed);
@@ -1024,7 +1049,7 @@ int runMain() {
     chain.init(SR_SETTINGS_AUDIO_TAB_HASH, mgrVa, fakeAddRowVa());
     populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
     CHECK(g_foreignTabCalls == 1 && g_foreignTabAdder == enumSource && g_foreignTabEnum == &chain.head);
-    CHECK(g_stockTabCalls == 1 && g_rows.size() == 10);
+    CHECK(g_stockTabCalls == 1 && g_rows.size() == 11);
     CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx) && g_lastAddRowCtx != enumSource);
     const uint32_t titleHash = sr::SettingsMenu::joaat(kTitles[0]);
     CHECK(textCall(1, titleHash, 3, 4) != 0 && g_foreignTextCalls == 0);  // hit: ours
@@ -1078,7 +1103,7 @@ int runMain() {
   }
   {
     setupArena(false);
-    put32(kPoolHdrOff + 0x10, 120);  // used 120 + 10 rows >= cap 128: pool full
+    put32(kPoolHdrOff + 0x10, 120);  // used 120 + 11 rows >= cap 128: pool full
     sr::SettingsMenu menu(local, blockVa, makeAddrs(), initialValues(), makeOpts());
     CHECK(!menu.install(false) && menu.status() == sr::SettingsMenu::Status::Refused);
   }

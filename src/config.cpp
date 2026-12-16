@@ -58,7 +58,7 @@ bool isFloatValue(const std::string& raw) {
 }
 
 bool isValidConfigValue(const std::string& key, const std::string& value) {
-  if (key == "volume" || key == "net_port" || key == "dlna_port") return isIntValue(value);
+  if (key == "volume" || key == "net_port" || key == "dlna_port" || key == "airplay_port") return isIntValue(value);
   if (key == "boost_db" || key == "music_boost_db") return isFloatValue(value);
   if (key == "cover_source") {
     const std::string v = trim(value);
@@ -68,7 +68,7 @@ bool isValidConfigValue(const std::string& key, const std::string& value) {
     const std::string v = trim(value);
     return v == "0" || v == "1" || v == "watch";
   }
-  if (key == "wheel_hint" || key == "wheel_icon" || key == "settings_menu" || key == "spotify") {
+  if (key == "wheel_hint" || key == "wheel_icon" || key == "settings_menu" || key == "spotify" || key == "airplay") {
     const std::string v = trim(value);
     return v == "0" || v == "1";
   }
@@ -119,6 +119,14 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "dlna_port") dlnaPort = std::atoi(v.c_str());
   else if (key == "dlna_name") dlnaName = v;
   else if (key == "dlna_bind") dlnaBind = v;
+  else if (key == "airplay") airplay = v == "1";
+  else if (key == "airplay_port") {
+    // Keep 0 for clamp() to turn into the default port; clamp the rest
+    // before the narrowing cast so negatives do not wrap around.
+    const int p = std::atoi(v.c_str());
+    airplayPort = static_cast<uint16_t>(p < 0 ? 1 : p > 65535 ? 65535 : p);
+  } else if (key == "airplay_name") airplayName = trim(v);
+  else if (key == "airplay_bind") airplayBind = v;
   else if (key == "radio_dir") radioDir = v;
   else if (key == "spotify_folder") spotifyFolder = v;
   else if (key == "local_name") localName = v;
@@ -166,7 +174,11 @@ void Config::clamp() {
   fit(musicBoostDb, -24.0f, 18.0f, "music_boost_db");
   fit(netPort, 1, 65535, "net_port");
   fit(dlnaPort, 1, 65535, "dlna_port");
+  if (airplayPort == 0) airplayPort = 9206;  // empty or non-numeric via atoi: use the default
+  fit(airplayPort, 1, 65535, "airplay_port");
   if (dlnaName.empty()) dlnaName = "Radio 305";
+  airplayName = trim(airplayName);
+  if (airplayName.empty()) airplayName = "Radio 305";
   in_addr addr{};
   if (inet_pton(AF_INET, netBind.c_str(), &addr) != 1) {
     logf("config: net_bind='%s' is not an IPv4 address: using 127.0.0.1", netBind.c_str());
@@ -177,6 +189,13 @@ void Config::clamp() {
     if (inet_pton(AF_INET, dlnaBind.c_str(), &dlnaAddr) != 1) {
       logf("config: dlna_bind='%s' is not an IPv4 address: clearing it (auto-detect)", dlnaBind.c_str());
       dlnaBind.clear();
+    }
+  }
+  if (!airplayBind.empty()) {
+    in_addr airplayAddr{};
+    if (inet_pton(AF_INET, airplayBind.c_str(), &airplayAddr) != 1) {
+      logf("config: airplay_bind='%s' is not an IPv4 address: clearing it (auto-detect)", airplayBind.c_str());
+      airplayBind.clear();
     }
   }
 }
