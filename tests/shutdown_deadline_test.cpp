@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <dirent.h>
 
 #include <cerrno>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "shutdown_deadline.hpp"
 
@@ -34,6 +36,49 @@ std::string line(const std::string& pid, const std::string& tok) { return pid + 
 bool parseOk(const std::string& s, sr_stop_intent_t* out) {
   sr_stop_intent_t local{};
   return sr_stop_intent_parse(s.data(), s.size(), out ? out : &local) != 0;
+}
+
+void removeTree(const std::string& path) {
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) return;
+  if (S_ISDIR(st.st_mode)) {
+    DIR* d = ::opendir(path.c_str());
+    if (d) {
+      while (const dirent* e = ::readdir(d)) {
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        removeTree(path + "/" + name);
+      }
+      ::closedir(d);
+    }
+    ::rmdir(path.c_str());
+  } else {
+    ::unlink(path.c_str());
+  }
+}
+
+struct TempDirGuard {
+  std::string root;
+  ~TempDirGuard() {
+    if (!root.empty()) removeTree(root);
+  }
+};
+
+// Try $TMPDIR, then /tmp/opencode (local dev), then /tmp (CI runners
+// usually have no /tmp/opencode). Returns empty when all fail.
+std::string makeTempDir(const char* prefix) {
+  std::vector<std::string> candidates;
+  if (const char* env = std::getenv("TMPDIR"); env && *env) candidates.emplace_back(env);
+  candidates.emplace_back("/tmp/opencode");
+  candidates.emplace_back("/tmp");
+  for (std::string base : candidates) {
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    char tmpl[512];
+    const int n = std::snprintf(tmpl, sizeof tmpl, "%s/%s_XXXXXX", base.c_str(), prefix);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof tmpl) continue;
+    if (::mkdtemp(tmpl)) return tmpl;
+  }
+  return {};
 }
 
 std::string readAll(const std::string& path) {
@@ -237,11 +282,10 @@ int main() {
 
   // ---- identity, publication, clearing (temp dir) ----
   {
-    char tmpl[] = "/tmp/opencode/shutdown_deadline_test_XXXXXX";
-    const char* dirC = ::mkdtemp(tmpl);
-    CHECK(dirC != nullptr);
-    if (dirC) {
-      const std::string dir = dirC;
+    const std::string dir = makeTempDir("shutdown_deadline_test");
+    CHECK(!dir.empty());
+    if (!dir.empty()) {
+      TempDirGuard guard{dir};
       const std::string pidPath = dir + "/pid";
       const std::string intentPath = dir + "/stop-intent";
 
@@ -310,11 +354,10 @@ int main() {
   // The unique O_EXCL temp ignores the predictable name: beginRun/publishStopIntent
   // still publish, the link target is left untouched.
   {
-    char tmpl[] = "/tmp/opencode/shutdown_deadline_symlink_XXXXXX";
-    const char* dirC = ::mkdtemp(tmpl);
-    CHECK(dirC != nullptr);
-    if (dirC) {
-      const std::string dir = dirC;
+    const std::string dir = makeTempDir("shutdown_deadline_symlink");
+    CHECK(!dir.empty());
+    if (!dir.empty()) {
+      TempDirGuard guard{dir};
       const std::string pidPath = dir + "/pid";
       const std::string intentPath = dir + "/stop-intent";
       const std::string victim = dir + "/victim";

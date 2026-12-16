@@ -5,6 +5,7 @@
 // and shutdown unlinks the file.
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
 
 #include <atomic>
 #include <chrono>
@@ -48,6 +49,49 @@ bool waitForMtimeChange(const std::string& path, const Timespec& before, std::ch
   return false;
 }
 
+void removeTree(const std::string& path) {
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) return;
+  if (S_ISDIR(st.st_mode)) {
+    DIR* d = ::opendir(path.c_str());
+    if (d) {
+      while (const dirent* e = ::readdir(d)) {
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        removeTree(path + "/" + name);
+      }
+      ::closedir(d);
+    }
+    ::rmdir(path.c_str());
+  } else {
+    ::unlink(path.c_str());
+  }
+}
+
+struct TempDirGuard {
+  std::string root;
+  ~TempDirGuard() {
+    if (!root.empty()) removeTree(root);
+  }
+};
+
+// Try $TMPDIR, then /tmp/opencode (local dev), then /tmp (CI runners
+// usually have no /tmp/opencode). Returns empty when all fail.
+std::string makeTempDir(const char* prefix) {
+  std::vector<std::string> candidates;
+  if (const char* env = std::getenv("TMPDIR"); env && *env) candidates.emplace_back(env);
+  candidates.emplace_back("/tmp/opencode");
+  candidates.emplace_back("/tmp");
+  for (std::string base : candidates) {
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    char tmpl[512];
+    const int n = std::snprintf(tmpl, sizeof tmpl, "%s/%s_XXXXXX", base.c_str(), prefix);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof tmpl) continue;
+    if (::mkdtemp(tmpl)) return tmpl;
+  }
+  return {};
+}
+
 std::string readAll(const std::string& path) {
   std::string out;
   FILE* f = std::fopen(path.c_str(), "rb");
@@ -62,11 +106,10 @@ std::string readAll(const std::string& path) {
 }  // namespace
 
 int main() {
-  char tmpl[] = "/tmp/opencode/heartbeat_test_XXXXXX";
-  const char* dirC = ::mkdtemp(tmpl);
-  CHECK(dirC != nullptr);
-  if (!dirC) return 1;
-  const std::string dir = dirC;
+  const std::string dir = makeTempDir("heartbeat_test");
+  CHECK(!dir.empty());
+  if (dir.empty()) return 1;
+  TempDirGuard guard{dir};
   const std::string path = dir + "/heartbeat";
   using namespace std::chrono_literals;
 
