@@ -665,6 +665,17 @@ int main() {
   r = request(c, "RECORD", 4, "RTP-Info: seq=100;rtptime=0\r\n");
   assert(statusOf(r) == 200);
   assert(src.status().playing == true);
+  // RECORD requests a pipeline flush, and PcmPipeline::pushInput drops audio
+  // while that flush is pending; the consumer clears it on its next pull
+  // (see the pt97 section below). The timing, volume, metadata and cover
+  // exchanges before the first audio burst usually mask this, but on a slow
+  // contended runner the consumer may not pull until the burst is sent, and
+  // the popped packets are then dropped for good. Wait for a pull that
+  // certainly postdates the flush instead: samples start at least 10 ms
+  // after RECORD returned, so a pull reported as at most 2 ms old (3 ms with
+  // truncation) happened well after the flush was set.
+  std::this_thread::sleep_for(10ms);
+  assert(waitFor([&]() { return pipe.msSinceLastPull() <= 2; }, 10000));
 
   // Timing: a request gets a 32-byte reply (pt 83) with non-zero NTP times.
   // Reply bytes 8..15 (originate) must echo the request transmit timestamp
@@ -716,7 +727,7 @@ int main() {
 
   // Audio: sequences 100..104, the first encrypted verbatim ALAC packets.
   for (uint16_t seq = 100; seq <= 104; ++seq) sendLoopback(sendFd, audioPacket(seq), serverAudio);
-  assert(waitFor([&]() { return consumer.voiced.load() > 0; }));
+  assert(waitFor([&]() { return consumer.voiced.load() > 0; }, 10000));
 
   // Resend: skip 105, send 106. The source must request 105 on our control port.
   sendLoopback(sendFd, audioPacket(106), serverAudio);
