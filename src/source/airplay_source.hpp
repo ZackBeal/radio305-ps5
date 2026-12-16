@@ -5,9 +5,11 @@
 // time; a newer client supersedes a stale one), per-connection UDP audio,
 // control and timing sockets, and an optional mDNS _raop._tcp advertisement.
 // Audio goes through a jitter buffer, is decrypted (AES-128-CBC), decoded
-// (ALAC or L16), scaled by the sender's volume, resampled to 48 kHz and pushed
-// into the PcmPipeline only while setActive(true) and not paused. Otherwise
-// decoded audio is dropped, so live UDP never stalls.
+// (ALAC or L16) at fixed unity digital volume (the sender's volume slider is
+// ignored, like Spotify; level matching is the mixer's airplay_boost_db),
+// resampled to 48 kHz and pushed into the PcmPipeline only while
+// setActive(true) and not paused. Otherwise decoded audio is dropped, so
+// live UDP never stalls.
 #include <netinet/in.h>
 
 #include <array>
@@ -21,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "../airplay/dacp.hpp"
 #include "../audio/pcm_pipeline.hpp"
 #include "controllable.hpp"
 
@@ -38,12 +41,15 @@ struct AirPlayConfig {
   uint16_t mdnsPort = 5353;               // 0 = ephemeral (tests)
   std::array<uint8_t, 6> mac{};           // all zero = derive a stable MAC from friendlyName
   size_t jitterTargetPackets = 24;
+  // Tests only: the DACP port to use instead of the one resolved over mDNS (0 = resolve).
+  uint16_t dacpPortOverride = 0;
 };
 
 struct AirPlayStatus {
   bool connected = false;
   bool playing = false;
   bool paused = false;                    // local (GTA) pause, see setPaused()
+  bool canSkip = false;                   // connected and the sender's DACP service is ready
   std::string title;
   std::string artist;
   std::string album;
@@ -75,8 +81,12 @@ class AirPlaySource final : public Controllable {
   void setActive(bool active);
   bool isActive() const { return active_.load(); }
 
-  // Local GTA pause (Controllable): holds the PCM push, reflected in status().paused.
+  // Local GTA pause (Controllable): holds the PCM push, reflected in status().paused, and
+  // sends "pause" / "play" to the sender over DACP.
   void setPaused(bool paused) override;
+  // Controllable: the wheel's skip, sent to the sender over DACP ("nextitem" / "previtem").
+  void next() override;
+  void previous() override;
 
   uint16_t boundPort() const { return static_cast<uint16_t>(boundPort_.load()); }
   // Advertised IPv4 (auto-detected in start(), or bindAddress when given).
@@ -110,6 +120,7 @@ class AirPlaySource final : public Controllable {
 
   // Status and cover. Mutations happen under mu_; notifications run after it
   // is released, under cbMu_ only, with duplicate/out-of-order suppression.
+  // canSkip is derived after every mutation (connected && dacpReady_).
   void updateStatus(const std::function<void(AirPlayStatus&)>& mutate);
   void notifyStatus(const AirPlayStatus& st, uint64_t seq);
   void setCover(std::vector<uint8_t> rgba);  // empty clears; no-op if already empty
@@ -131,6 +142,7 @@ class AirPlaySource final : public Controllable {
   std::vector<uint8_t> cover_;
   uint64_t statusSeq_ = 0;
   uint64_t coverSeq_ = 0;
+  bool dacpReady_ = false;                  // guarded by mu_: the sender's DACP service resolved
 
   mutable std::mutex ipMu_;                 // guards localIp_
   std::string localIp_;
@@ -141,11 +153,13 @@ class AirPlaySource final : public Controllable {
   std::atomic<bool> stopping_{false};
   std::atomic<int> boundPort_{0};
   std::atomic<int> listenFd_{-1};
-  std::atomic<float> gain_{1.0f};           // AirPlay volume as linear gain, 1.0 = 0 dB
 
   std::mutex stopMu_;                       // serializes start()/stop(); guards rtspThread_, mdns_
   std::thread rtspThread_;
   std::unique_ptr<sr::mdns::MdnsResponder> mdns_;
+  // DACP remote control. Callbacks fire on the RTSP, DACP worker and mDNS threads, never
+  // with a lock of this class held; stop() joins all three before it returns.
+  sr::airplay::DacpClient dacp_;
 };
 
 }  // namespace sr

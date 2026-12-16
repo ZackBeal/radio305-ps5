@@ -129,6 +129,10 @@ struct Recorder {
   float volume = 0.0f;
 
   int teardowns = 0;
+
+  int dacps = 0;
+  std::string dacpId;
+  std::string activeRemote;
 };
 
 ap::SessionCallbacks wire(Recorder& r) {
@@ -176,6 +180,11 @@ ap::SessionCallbacks wire(Recorder& r) {
     r.volume = db;
   };
   cb.onTeardown = [&r]() { ++r.teardowns; };
+  cb.onDacp = [&r](const std::string& dacpId, const std::string& activeRemote) {
+    ++r.dacps;
+    r.dacpId = dacpId;
+    r.activeRemote = activeRemote;
+  };
   return cb;
 }
 
@@ -469,6 +478,170 @@ void testUnencryptedAnnounce() {
   std::printf("unencrypted announce and record without rtp-info: ok\n");
 }
 
+void testDacpHeaders() {
+  auto dacp = [](const char* id, const char* remote) {
+    return Headers{{"DACP-ID", id}, {"Active-Remote", remote}};
+  };
+
+  // Both headers on ANNOUNCE: reported once, trimmed.
+  {
+    Recorder rec;
+    ap::RaopSession s(makeConfig(), wire(rec));
+    std::string resp = sendRaw(s, makeRequest("ANNOUNCE", "1",
+                                              {{"DACP-ID", " 0A1b2C "},
+                                               {"Active-Remote", "\t987654321 "},
+                                               {"Content-Type", "application/sdp"}},
+                                              sdpBody("", "")));
+    assert(statusOf(resp) == 200);
+    assert(rec.dacps == 1);
+    assert(rec.dacpId == "0A1b2C");
+    assert(rec.activeRemote == "987654321");
+
+    // Unchanged headers on a later request do not re-fire.
+    resp = sendRaw(s, makeRequest("SETUP", "2",
+                                  {{"Transport", "control_port=6001;timing_port=6002"},
+                                   {"DACP-ID", "0A1b2C"},
+                                   {"Active-Remote", "987654321"}}));
+    assert(statusOf(resp) == 200);
+    assert(rec.dacps == 1);
+    // A request carrying neither header also does not re-fire.
+    resp = sendRaw(s, makeRequest("RECORD", "3"));
+    assert(statusOf(resp) == 200);
+    assert(rec.dacps == 1);
+
+    // Updated Active-Remote on RECORD fires with the retained DACP-ID.
+    resp = sendRaw(s, makeRequest("RECORD", "4", dacp("0A1b2C", "111222333")));
+    assert(statusOf(resp) == 200);
+    assert(rec.dacps == 2);
+    assert(rec.dacpId == "0A1b2C");
+    assert(rec.activeRemote == "111222333");
+
+    // TEARDOWN clears the pair; afterwards the closed session ignores
+    // even valid new headers.
+    resp = sendRaw(s, makeRequest("TEARDOWN", "5"));
+    assert(statusOf(resp) == 200);
+    assert(rec.teardowns == 1);
+    assert(s.closed());
+    resp = sendRaw(s, makeRequest("OPTIONS", "6", dacp("FF00", "42")));
+    assert(statusOf(resp) == 455);
+    assert(rec.dacps == 2);
+  }
+
+  // Split across requests: DACP-ID on OPTIONS, Active-Remote on SETUP.
+  {
+    Recorder rec;
+    ap::RaopSession s(makeConfig(), wire(rec));
+    std::string resp = sendRaw(s, makeRequest("OPTIONS", "1", {{"DACP-ID", "DEADBEEF"}}));
+    assert(statusOf(resp) == 200);
+    assert(rec.dacps == 0);
+    resp = sendRaw(s, makeRequest("ANNOUNCE", "2", {{"Content-Type", "application/sdp"}},
+                                  sdpBody("", "")));
+    assert(statusOf(resp) == 200);
+    assert(rec.dacps == 0);
+    resp = sendRaw(s, makeRequest("SETUP", "3",
+                                  {{"Transport", "control_port=6001;timing_port=6002"},
+                                   {"Active-Remote", "424242"}}));
+    assert(statusOf(resp) == 200);
+    assert(rec.dacps == 1);
+    assert(rec.dacpId == "DEADBEEF");
+    assert(rec.activeRemote == "424242");
+
+    // Updated DACP-ID only, on OPTIONS, fires with the retained remote.
+    resp = sendRaw(s, makeRequest("OPTIONS", "4", {{"DACP-ID", "00c0ffee"}}));
+    assert(statusOf(resp) == 200);
+    assert(rec.dacps == 2);
+    assert(rec.dacpId == "00c0ffee");
+    assert(rec.activeRemote == "424242");
+  }
+
+  // Invalid and injected values are rejected per field: the last valid
+  // value is retained and reported with any new valid partner value.
+  {
+    Recorder rec;
+    ap::RaopSession s(makeConfig(), wire(rec));
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "1", dacp("ABC123", "12345")))) == 200);
+    assert(rec.dacps == 1);
+
+    // Non-hex DACP-ID and non-decimal Active-Remote: nothing changes.
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "2", dacp("XYZ!", "12a")))) == 200);
+    assert(rec.dacps == 1);
+    // Over-long values (33 hex chars, 17 digits) are rejected.
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "3",
+                                           dacp("0123456789ABCDEF0123456789ABCDEF0",
+                                                "12345678901234567")))) == 200);
+    assert(rec.dacps == 1);
+    // Empty and whitespace-padded-to-empty values are rejected.
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "4", dacp("", "  \t")))) == 200);
+    assert(rec.dacps == 1);
+
+    // One valid field updates alongside the retained partner.
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "5", dacp("nothex", "777")))) == 200);
+    assert(rec.dacps == 2);
+    assert(rec.dacpId == "ABC123");
+    assert(rec.activeRemote == "777");
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "6", dacp("DEF456", "7x")))) == 200);
+    assert(rec.dacps == 3);
+    assert(rec.dacpId == "DEF456");
+    assert(rec.activeRemote == "777");
+
+    // Header injection attempts built directly (raw parsing cannot carry
+    // CR/LF inside a value): rejected, never echoed in the response.
+    rtsp::Request req;
+    req.method = "OPTIONS";
+    req.target = "*";
+    req.version = "RTSP/1.0";
+    req.headers = {{"CSeq", "7"},
+                   {"DACP-ID", "ABC\r\nInjected: evil"},
+                   {"Active-Remote", "999\r\nInjected: evil"}};
+    const std::string resp = s.handleRequest(req);
+    assert(statusOf(resp) == 200);
+    assert(resp.find("Injected") == std::string::npos);
+    assert(rec.dacps == 3);
+    assert(rec.dacpId == "DEF456");
+    assert(rec.activeRemote == "777");
+
+    // Internal spaces and mixed separators are not hex/digits.
+    req.headers = {{"CSeq", "8"}, {"DACP-ID", "AB CD"}, {"Active-Remote", "12 34"}};
+    assert(statusOf(s.handleRequest(req)) == 200);
+    assert(rec.dacps == 3);
+  }
+
+  // Boundary lengths: 32 hex chars and 16 digits are accepted, a single
+  // char/digit too.
+  {
+    Recorder rec;
+    ap::RaopSession s(makeConfig(), wire(rec));
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "1",
+                                           dacp("0123456789abcdef0123456789ABCDEF",
+                                                "1234567890123456")))) == 200);
+    assert(rec.dacps == 1);
+    assert(rec.dacpId.size() == 32);
+    assert(rec.activeRemote.size() == 16);
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "2", dacp("f", "0")))) == 200);
+    assert(rec.dacps == 2);
+    assert(rec.dacpId == "f");
+    assert(rec.activeRemote == "0");
+  }
+
+  // A bad CSeq means the headers are not even considered.
+  {
+    Recorder rec;
+    ap::RaopSession s(makeConfig(), wire(rec));
+    rtsp::Request req;
+    req.method = "OPTIONS";
+    req.target = "*";
+    req.version = "RTSP/1.0";
+    req.headers = {{"CSeq", "1;evil"}, {"DACP-ID", "ABC123"}, {"Active-Remote", "123"}};
+    const std::string resp = s.handleRequest(req);
+    assert(statusOf(resp) == 400);
+    assert(rec.dacps == 0);
+    // The valid pair then arrives cleanly on the next good request.
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "1", dacp("ABC123", "123")))) == 200);
+    assert(rec.dacps == 1);
+  }
+  std::printf("dacp headers (announce, split, record update, invalid, duplicate, teardown): ok\n");
+}
+
 void testErrorPaths(TestRng& rng) {
   // An unknown method is 405 with CSeq echoed and no state change.
   {
@@ -696,6 +869,7 @@ int main() {
   testOptionsAppleChallenge();
   testEncryptedLifecycle(rng);
   testUnencryptedAnnounce();
+  testDacpHeaders();
   testErrorPaths(rng);
   std::printf("airplay_session_test: all passed\n");
   return 0;

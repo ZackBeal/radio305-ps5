@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ZackBeal
 // airplay source end-to-end on loopback: RTSP OPTIONS, encrypted ANNOUNCE with
-// verbatim ALAC, SETUP, RECORD, timing replies, volume, DMAP metadata, a PNG
+// verbatim ALAC, SETUP, RECORD, timing replies, ignored sender volume, DMAP metadata, a PNG
 // cover, encrypted RTP audio through the jitter buffer into the PcmPipeline,
 // a resend exchange, active and paused gating, FLUSH, TEARDOWN, supersede of
 // a stale client, double start, and a fast stop() with a client connected.
@@ -410,6 +410,7 @@ struct Consumer {
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> frames{0};
   std::atomic<uint64_t> voiced{0};
+  std::atomic<int> peak{0};  // loudest sample seen since the test last reset it
   std::thread th;
 
   void start() {
@@ -423,10 +424,19 @@ struct Consumer {
         }
         frames.fetch_add(n);
         uint64_t v = 0;
+        int p = 0;
         for (size_t i = 0; i < n; ++i) {
           if (buf[i * 2] != 0 || buf[i * 2 + 1] != 0) ++v;
+          for (int ch = 0; ch < 2; ++ch) {
+            const int s = buf[i * 2 + static_cast<size_t>(ch)];
+            const int a = s < 0 ? -s : s;
+            if (a > p) p = a;
+          }
         }
         voiced.fetch_add(v);
+        int cur = peak.load();
+        while (p > cur && !peak.compare_exchange_weak(cur, p)) {
+        }
       }
     });
   }
@@ -436,11 +446,161 @@ struct Consumer {
   }
 };
 
+// Loopback stand-in for the sender's DACP service: records each GET /ctrl-int/1/<cmd> with its
+// Active-Remote header and answers 204. One request per connection, as DacpClient sends them.
+class MockDacp {
+ public:
+  struct Hit {
+    std::string cmd;
+    std::string remote;
+  };
+
+  MockDacp() {
+    listenFd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(listenFd_ >= 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = 0;
+    ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    assert(::bind(listenFd_, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+    assert(::listen(listenFd_, 8) == 0);
+    sockaddr_in got{};
+    socklen_t gl = sizeof got;
+    assert(::getsockname(listenFd_, reinterpret_cast<sockaddr*>(&got), &gl) == 0);
+    port_ = ntohs(got.sin_port);
+    thread_ = std::thread([this] { serve(); });
+  }
+  ~MockDacp() {
+    stop_.store(true);
+    if (thread_.joinable()) thread_.join();
+    ::close(listenFd_);
+  }
+  MockDacp(const MockDacp&) = delete;
+  MockDacp& operator=(const MockDacp&) = delete;
+
+  uint16_t port() const { return port_; }
+  std::vector<Hit> hits() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return hits_;
+  }
+  size_t count() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return hits_.size();
+  }
+
+ private:
+  void serve() {
+    while (!stop_.load()) {
+      pollfd p{};
+      p.fd = listenFd_;
+      p.events = POLLIN;
+      if (::poll(&p, 1, 20) <= 0) continue;
+      const int c = ::accept(listenFd_, nullptr, nullptr);
+      if (c < 0) continue;
+      timeval tv{};
+      tv.tv_sec = 2;
+      ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      std::string req;
+      char buf[512];
+      while (req.find("\r\n\r\n") == std::string::npos && req.size() < 8192) {
+        const ssize_t n = ::recv(c, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        req.append(buf, static_cast<size_t>(n));
+      }
+      Hit h;
+      const std::string get = "GET /ctrl-int/1/";
+      if (req.compare(0, get.size(), get) == 0) {
+        const size_t end = req.find(' ', get.size());
+        if (end != std::string::npos) h.cmd = req.substr(get.size(), end - get.size());
+      }
+      const std::string key = "\r\nActive-Remote: ";
+      const size_t kp = req.find(key);
+      if (kp != std::string::npos) {
+        const size_t start = kp + key.size();
+        h.remote = req.substr(start, req.find("\r\n", start) - start);
+      }
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        hits_.push_back(h);
+      }
+      const char* resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+      (void)::send(c, resp, std::strlen(resp), 0);
+      ::close(c);
+    }
+  }
+
+  int listenFd_ = -1;
+  uint16_t port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::mutex mu_;
+  std::vector<Hit> hits_;
+  std::thread thread_;
+};
+
+// DACP remote control end to end: the sender's DACP-ID and Active-Remote (sent with its ANNOUNCE)
+// make the source skippable, next / previous / pause / play reach the sender's control service
+// with its Active-Remote, and TEARDOWN ends it: canSkip drops and no command is sent any more.
+static void testDacpLoopback(TestRng& rng) {
+  MockDacp mock;
+  sr::PcmPipeline pipe(48000, {48000, 2});  // no audio in this test
+  sr::AirPlayConfig cfg;
+  cfg.friendlyName = "Test Radio DACP";
+  cfg.bindAddress = "127.0.0.1";
+  cfg.rtspPort = 0;
+  cfg.advertiseMdns = false;  // the port comes from the override, not from mDNS
+  cfg.dacpPortOverride = mock.port();
+  sr::AirPlaySource src(cfg, pipe, [](const sr::AirPlayStatus&) {});
+  assert(src.start());
+  const uint16_t port = src.boundPort();
+  assert(!src.status().canSkip);
+
+  int c = connectTcp(port);
+  std::string r = request(c, "OPTIONS", 1);
+  assert(statusOf(r) == 200);
+  assert(!src.status().canSkip);  // no session, so no skip
+
+  const std::string rsaB64 = encryptAesKeyB64(kAesKey, rng);
+  const std::string ivB64 = ap::base64Encode(kAesIv, 16);
+  r = request(c, "ANNOUNCE", 2,
+              "Content-Type: application/sdp\r\nDACP-ID: ABC123\r\nActive-Remote: 123456789\r\n",
+              sdpBody(rsaB64, ivB64));
+  assert(statusOf(r) == 200);
+  assert(waitFor([&]() { return src.status().canSkip; }));
+  assert(src.status().connected);
+
+  // The wheel's skip and pause reach the sender, in order, each with its Active-Remote.
+  src.next();
+  src.previous();
+  src.setPaused(true);
+  src.setPaused(false);
+  assert(waitFor([&]() { return mock.count() == 4; }));
+  const std::vector<MockDacp::Hit> hits = mock.hits();
+  assert(hits.size() == 4);
+  assert(hits[0].cmd == "nextitem");
+  assert(hits[1].cmd == "previtem");
+  assert(hits[2].cmd == "pause");
+  assert(hits[3].cmd == "play");
+  for (const MockDacp::Hit& h : hits) assert(h.remote == "123456789");
+
+  // TEARDOWN ends the session: no more Skip, and no command goes out.
+  r = request(c, "TEARDOWN", 3);
+  assert(statusOf(r) == 200);
+  ::close(c);
+  assert(waitFor([&]() { return !src.status().canSkip; }));
+  src.next();
+  src.setPaused(true);
+  std::this_thread::sleep_for(300ms);
+  assert(mock.count() == 4);
+
+  src.stop();
+}
+
 }  // namespace
 
 int main() {
   ::signal(SIGPIPE, SIG_IGN);
   TestRng rng;
+  testDacpLoopback(rng);
 
   sr::PcmPipeline pipe(48000, {48000, 2});
   Consumer consumer(pipe);
@@ -607,8 +767,31 @@ int main() {
   for (uint16_t seq = 200; seq <= 204; ++seq) sendLoopback(sendFd, audioPacket(seq), serverAudio);
   assert(waitFor([&]() { return consumer.frames.load() > flushed0; }));
 
+  // Fixed unity volume: the sender's SET_PARAMETER volume is ignored, so
+  // -30 dB does not attenuate and -144 dB (mute) does not silence the PCM.
+  // The tone is emitted at amplitude 6000; -30 dB would peak near 190.
+  {
+    std::this_thread::sleep_for(400ms);  // drain the FLUSH burst before resetting
+    consumer.peak.store(0);
+    uint64_t volVoiced0 = consumer.voiced.load();
+    r = request(c, "SET_PARAMETER", 9, "Content-Type: text/parameters\r\n", "volume: -30.0\r\n");
+    assert(statusOf(r) == 200);
+    for (uint16_t seq = 205; seq <= 209; ++seq) sendLoopback(sendFd, audioPacket(seq), serverAudio);
+    assert(waitFor([&]() { return consumer.voiced.load() > volVoiced0; }));
+    assert(consumer.peak.load() > 3000);
+
+    std::this_thread::sleep_for(400ms);  // drain before resetting again
+    consumer.peak.store(0);
+    volVoiced0 = consumer.voiced.load();
+    r = request(c, "SET_PARAMETER", 10, "Content-Type: text/parameters\r\n", "volume: -144.0\r\n");
+    assert(statusOf(r) == 200);
+    for (uint16_t seq = 210; seq <= 214; ++seq) sendLoopback(sendFd, audioPacket(seq), serverAudio);
+    assert(waitFor([&]() { return consumer.voiced.load() > volVoiced0; }));
+    assert(consumer.peak.load() > 3000);
+  }
+
   // TEARDOWN: 200 with Connection: close, then the server closes the socket.
-  r = request(c, "TEARDOWN", 9);
+  r = request(c, "TEARDOWN", 11);
   assert(statusOf(r) == 200);
   assert(r.find("Connection: close") != std::string::npos);
   char tmp[16];
@@ -658,6 +841,42 @@ int main() {
     r = request(c3, "TEARDOWN", 5);
     assert(statusOf(r) == 200);
     ::close(c3);
+    assert(waitFor([&]() { return !src.status().connected; }));
+  }
+
+  // A pause outlives its sender: paused_ stays set across ANNOUNCE, SETUP and RECORD of a new
+  // sender, no audio plays under it, and only setPaused(false) lets it through.
+  {
+    src.setActive(true);
+    src.setPaused(true);
+    assert(src.status().paused);
+    int c4 = connectTcp(port);
+    r = request(c4, "OPTIONS", 1);
+    assert(statusOf(r) == 200);
+    r = request(c4, "ANNOUNCE", 2, "Content-Type: application/sdp\r\n", sdpBody(rsaB64, ivB64));
+    assert(statusOf(r) == 200);
+    assert(src.status().paused);
+    r = request(c4, "SETUP", 3,
+                "Transport: RTP/AVP/UDP;unicast;mode=record;control_port=" + std::to_string(clientControl) +
+                    ";timing_port=" + std::to_string(clientTiming) + "\r\n");
+    assert(statusOf(r) == 200);
+    const uint16_t serverAudio4 = portParam(headerOf(r, "Transport"), "server_port=");
+    assert(serverAudio4 != 0);
+    r = request(c4, "RECORD", 4, "RTP-Info: seq=400;rtptime=25600\r\n");
+    assert(statusOf(r) == 200);
+    assert(src.status().playing && src.status().paused);  // RECORD does not resume playback
+    std::this_thread::sleep_for(200ms);
+    const uint64_t paused4 = consumer.frames.load();
+    for (uint16_t seq = 400; seq <= 404; ++seq) sendLoopback(sendFd, audioPacket(seq), serverAudio4);
+    std::this_thread::sleep_for(400ms);
+    assert(consumer.frames.load() == paused4);  // nothing plays under the pause
+    src.setPaused(false);
+    assert(!src.status().paused);
+    for (uint16_t seq = 405; seq <= 409; ++seq) sendLoopback(sendFd, audioPacket(seq), serverAudio4);
+    assert(waitFor([&]() { return consumer.frames.load() > paused4; }));
+    r = request(c4, "TEARDOWN", 5);
+    assert(statusOf(r) == 200);
+    ::close(c4);
     assert(waitFor([&]() { return !src.status().connected; }));
   }
 

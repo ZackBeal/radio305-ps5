@@ -104,6 +104,37 @@ static std::vector<uint8_t> makeQuery(const std::string& dotted) {
   return q;
 }
 
+static void appendU16(std::vector<uint8_t>& p, uint16_t v) {
+  p.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+  p.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+static void appendU32(std::vector<uint8_t>& p, uint32_t v) {
+  p.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+  p.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+  p.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+  p.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+static void appendWire(std::vector<uint8_t>& p, const std::string& dotted) {
+  for (char c : encodedName(dotted)) p.push_back(static_cast<uint8_t>(c));
+}
+
+static void appendPtr(std::vector<uint8_t>& p, uint16_t off) {
+  p.push_back(static_cast<uint8_t>(0xC0 | ((off >> 8) & 0x3F)));
+  p.push_back(static_cast<uint8_t>(off & 0xFF));
+}
+
+static void appendHeader(std::vector<uint8_t>& p, uint16_t flags, uint16_t qd, uint16_t an,
+                         uint16_t ns, uint16_t ar) {
+  appendU16(p, 0);
+  appendU16(p, flags);
+  appendU16(p, qd);
+  appendU16(p, an);
+  appendU16(p, ns);
+  appendU16(p, ar);
+}
+
 int main() {
   Service s;
   s.instance = "MyBox";
@@ -245,6 +276,246 @@ int main() {
   // An unrelated question gets no response.
   CHECK(respondTo(s, "_http._tcp.local").empty());
   CHECK(respondTo(s, "example.local").empty());
+
+  // Record type constants.
+  CHECK(kTypeA == 1);
+  CHECK(kTypePtr == 12);
+  CHECK(kTypeTxt == 16);
+  CHECK(kTypeSrv == 33);
+
+  // dnsNameEquals: ASCII case-insensitive, one optional trailing dot.
+  CHECK(dnsNameEquals("_raop._tcp.local", "_RAOP._TCP.LOCAL"));
+  CHECK(dnsNameEquals("MyBox.local", "mybox.local."));
+  CHECK(dnsNameEquals("a.local.", "A.LOCAL"));
+  CHECK(dnsNameEquals("", ""));
+  CHECK(!dnsNameEquals("a.local..", "a.local"));
+  CHECK(!dnsNameEquals("a.local", "b.local"));
+  CHECK(!dnsNameEquals("a.local", "a.localx"));
+  CHECK(!dnsNameEquals("a..local", "a.local"));
+
+  // buildQuery: header, encoded name, QTYPE, QCLASS (QM default, QU bit).
+  {
+    const auto q = buildQuery("_dacp._tcp.local", kTypePtr);
+    CHECK(!q.empty());
+    CHECK(q.size() == 12 + encodedName("_dacp._tcp.local").size() + 4);
+    if (q.size() >= 16) {
+      CHECK(get16(q, 0) == 0);   // ID
+      CHECK(get16(q, 2) == 0);   // flags: query
+      CHECK(get16(q, 4) == 1);   // QDCOUNT
+      CHECK(get16(q, 6) == 0);   // ANCOUNT
+      CHECK(get16(q, 8) == 0);   // NSCOUNT
+      CHECK(get16(q, 10) == 0);  // ARCOUNT
+      CHECK(get16(q, q.size() - 4) == kTypePtr);
+      CHECK(get16(q, q.size() - 2) == 0x0001);  // QCLASS IN, multicast response
+    }
+    const auto qu = buildQuery("_dacp._tcp.local", kTypeSrv, true);
+    CHECK(!qu.empty());
+    if (qu.size() >= 4) {
+      CHECK(get16(qu, qu.size() - 4) == kTypeSrv);
+      CHECK(get16(qu, qu.size() - 2) == 0x8001);  // QU bit set
+    }
+    // Roundtrip through incomingQuestions, and a single trailing dot.
+    const auto rt = incomingQuestions(q.data(), q.size());
+    CHECK(rt.size() == 1 && rt[0] == "_dacp._tcp.local");
+    CHECK(buildQuery("_dacp._tcp.local.", kTypePtr) == q);
+  }
+
+  // buildQuery: invalid names are refused.
+  CHECK(buildQuery("", kTypePtr).empty());
+  CHECK(buildQuery(".", kTypePtr).empty());
+  CHECK(buildQuery(".local", kTypePtr).empty());       // leading dot
+  CHECK(buildQuery("a..local", kTypePtr).empty());     // empty label
+  CHECK(buildQuery("a.local..", kTypePtr).empty());    // empty trailing label
+  CHECK(buildQuery(std::string(64, 'a') + ".local", kTypePtr).empty());  // label > 63
+  {
+    // Encoded form over 255 bytes with every label within 63 bytes.
+    std::string longName;
+    for (int i = 0; i < 4; ++i) {
+      if (i) longName.push_back('.');
+      longName += std::string(63, 'a');
+    }
+    CHECK(buildQuery(longName, kTypePtr).empty());
+    // Exactly 255 encoded bytes is accepted: 3*64 + 62 + terminator.
+    const std::string maxName = std::string(63, 'a') + "." + std::string(63, 'b') + "." +
+                                std::string(63, 'c') + "." + std::string(61, 'd');
+    CHECK(buildQuery(maxName, kTypePtr).size() == 12 + 255 + 4);
+  }
+
+  // parseResponse: SRV + A with compression pointers, a question to skip,
+  // an unknown TXT record to skip, and a TTL=0 (goodbye) A record.
+  {
+    std::vector<uint8_t> pkt;
+    appendHeader(pkt, 0x8400, 1, 2, 1, 1);  // QD=1, AN=2, NS=1, AR=1
+    appendWire(pkt, "_dacp._tcp.local");    // question name at offset 12
+    appendU16(pkt, kTypePtr);
+    appendU16(pkt, 0x8001);
+    // AN1: SRV, owner = pointer to the question name, cache-flush class.
+    appendPtr(pkt, 12);
+    appendU16(pkt, kTypeSrv);
+    appendU16(pkt, 0x8001);
+    appendU32(pkt, 120);
+    const size_t srvRdlenPos = pkt.size();
+    appendU16(pkt, 0);  // rdlength patched below
+    appendU16(pkt, 0);  // priority
+    appendU16(pkt, 0);  // weight
+    appendU16(pkt, 3689);
+    const size_t srvTargetPos = pkt.size();
+    pkt.push_back(6);  // "iPhone"
+    pkt.insert(pkt.end(), {'i', 'P', 'h', 'o', 'n', 'e'});
+    appendPtr(pkt, 12);  // ... ._dacp._tcp.local via the question name
+    pkt[srvRdlenPos] = 0;
+    pkt[srvRdlenPos + 1] = static_cast<uint8_t>(pkt.size() - (srvRdlenPos + 2));
+    // AN2: A, owner = pointer to the SRV target name (a pointer chain).
+    appendPtr(pkt, static_cast<uint16_t>(srvTargetPos));
+    appendU16(pkt, kTypeA);
+    appendU16(pkt, 1);
+    appendU32(pkt, 60);
+    appendU16(pkt, 4);
+    pkt.insert(pkt.end(), {192, 168, 1, 20});
+    // NS1: TXT (unknown to the parser), skipped via rdataEnd.
+    appendPtr(pkt, 12);
+    appendU16(pkt, kTypeTxt);
+    appendU16(pkt, 1);
+    appendU32(pkt, 120);
+    appendU16(pkt, 3);
+    pkt.insert(pkt.end(), {2, 'a', 'b'});
+    // AR1: A goodbye record with TTL=0, still reported with ttl 0.
+    appendPtr(pkt, static_cast<uint16_t>(srvTargetPos));
+    appendU16(pkt, kTypeA);
+    appendU16(pkt, 1);
+    appendU32(pkt, 0);
+    appendU16(pkt, 4);
+    pkt.insert(pkt.end(), {192, 168, 1, 21});
+
+    const auto parsed = parseResponse(pkt.data(), pkt.size());
+    CHECK(parsed.srvs.size() == 1);
+    if (parsed.srvs.size() == 1) {
+      CHECK(parsed.srvs[0].name == "_dacp._tcp.local");
+      CHECK(parsed.srvs[0].target == "iPhone._dacp._tcp.local");
+      CHECK(parsed.srvs[0].port == 3689);
+      CHECK(parsed.srvs[0].ttl == 120);
+    }
+    CHECK(parsed.addrs.size() == 2);
+    if (parsed.addrs.size() == 2) {
+      CHECK(parsed.addrs[0].name == "iPhone._dacp._tcp.local");
+      CHECK(parsed.addrs[0].ip[0] == 192 && parsed.addrs[0].ip[1] == 168 &&
+            parsed.addrs[0].ip[2] == 1 && parsed.addrs[0].ip[3] == 20);
+      CHECK(parsed.addrs[0].ttl == 60);
+      CHECK(parsed.addrs[1].ip[3] == 21);
+      CHECK(parsed.addrs[1].ttl == 0);  // goodbye
+    }
+  }
+
+  // parseResponse: queries, null, and short packets yield nothing.
+  {
+    const auto q = buildQuery("_dacp._tcp.local", kTypePtr);
+    const auto parsed = parseResponse(q.data(), q.size());
+    CHECK(parsed.srvs.empty() && parsed.addrs.empty());
+    CHECK(parseResponse(nullptr, 0).srvs.empty());
+    const uint8_t shortPkt[] = {0x00, 0x00, 0x84, 0x00};
+    CHECK(parseResponse(shortPkt, sizeof(shortPkt)).addrs.empty());
+  }
+
+  // parseResponse: a cyclic compression pointer is rejected, whether in
+  // the owner name or in the SRV target.
+  {
+    std::vector<uint8_t> pkt;
+    appendHeader(pkt, 0x8400, 0, 1, 0, 0);
+    appendPtr(pkt, 12);  // owner points at itself
+    appendU16(pkt, kTypeA);
+    appendU16(pkt, 1);
+    appendU32(pkt, 60);
+    appendU16(pkt, 4);
+    pkt.insert(pkt.end(), {127, 0, 0, 1});
+    const auto parsed = parseResponse(pkt.data(), pkt.size());
+    CHECK(parsed.srvs.empty() && parsed.addrs.empty());
+
+    std::vector<uint8_t> pkt2;
+    appendHeader(pkt2, 0x8400, 0, 1, 0, 0);
+    appendWire(pkt2, "host.local");
+    appendU16(pkt2, kTypeSrv);
+    appendU16(pkt2, 1);
+    appendU32(pkt2, 120);
+    appendU16(pkt2, 8);
+    appendU16(pkt2, 0);
+    appendU16(pkt2, 0);
+    appendU16(pkt2, 5000);
+    appendPtr(pkt2, static_cast<uint16_t>(pkt2.size()));  // target points at itself
+    const auto parsed2 = parseResponse(pkt2.data(), pkt2.size());
+    CHECK(parsed2.srvs.empty());
+  }
+
+  // parseResponse: reserved label bits are rejected.
+  {
+    std::vector<uint8_t> pkt;
+    appendHeader(pkt, 0x8400, 0, 1, 0, 0);
+    pkt.push_back(0x40);  // reserved label bits 01
+    pkt.push_back('x');
+    pkt.push_back(0);
+    appendU16(pkt, kTypeA);
+    appendU16(pkt, 1);
+    appendU32(pkt, 60);
+    appendU16(pkt, 4);
+    pkt.insert(pkt.end(), {127, 0, 0, 1});
+    CHECK(parseResponse(pkt.data(), pkt.size()).addrs.empty());
+  }
+
+  // parseResponse: truncated records yield no bogus record, and a valid
+  // record before a truncated one is kept.
+  {
+    std::vector<uint8_t> pkt;
+    appendHeader(pkt, 0x8400, 0, 1, 0, 0);
+    appendWire(pkt, "host.local");
+    appendU16(pkt, kTypeSrv);
+    appendU16(pkt, 1);
+    appendU32(pkt, 120);
+    appendU16(pkt, 20);  // rdlength claims more than the packet holds
+    appendU16(pkt, 0);
+    appendU16(pkt, 0);
+    appendU16(pkt, 5000);
+    CHECK(parseResponse(pkt.data(), pkt.size()).srvs.empty());
+
+    std::vector<uint8_t> pkt2;
+    appendHeader(pkt2, 0x8400, 0, 2, 0, 0);
+    appendWire(pkt2, "host.local");
+    appendU16(pkt2, kTypeA);
+    appendU16(pkt2, 1);
+    appendU32(pkt2, 60);
+    appendU16(pkt2, 4);
+    pkt2.insert(pkt2.end(), {10, 0, 0, 9});
+    appendWire(pkt2, "host.local");
+    appendU16(pkt2, kTypeA);
+    appendU16(pkt2, 1);
+    appendU32(pkt2, 60);
+    appendU16(pkt2, 4);
+    pkt2.insert(pkt2.end(), {10, 0});  // truncated RDATA
+    const auto parsed = parseResponse(pkt2.data(), pkt2.size());
+    CHECK(parsed.addrs.size() == 1);
+    if (parsed.addrs.size() == 1) CHECK(parsed.addrs[0].ip[3] == 9);
+  }
+
+  // parseResponse: non-IN classes are not extracted.
+  {
+    std::vector<uint8_t> pkt;
+    appendHeader(pkt, 0x8400, 0, 2, 0, 0);
+    appendWire(pkt, "host.local");
+    appendU16(pkt, kTypeSrv);
+    appendU16(pkt, 3);  // CH class
+    appendU32(pkt, 120);
+    appendU16(pkt, 18);
+    appendU16(pkt, 0);
+    appendU16(pkt, 0);
+    appendU16(pkt, 5000);
+    appendWire(pkt, "host.local");
+    appendWire(pkt, "host.local");
+    appendU16(pkt, kTypeA);
+    appendU16(pkt, 0x8003);  // cache-flush bit plus CH
+    appendU32(pkt, 60);
+    appendU16(pkt, 4);
+    pkt.insert(pkt.end(), {10, 0, 0, 9});
+    const auto parsed = parseResponse(pkt.data(), pkt.size());
+    CHECK(parsed.srvs.empty() && parsed.addrs.empty());
+  }
 
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
   return g_fail ? 1 : 0;

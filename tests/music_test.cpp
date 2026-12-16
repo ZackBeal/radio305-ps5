@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -729,7 +731,8 @@ static void testAirPlaySwitch() {
   sw.setRememberPath(mem);
   sw.setSpotify(&sp, &muted);
   sw.setDlna(&dl, [&](bool on) { dlnaOn = on; });
-  sw.setAirPlay([&](bool on) { airPlayOn = on; ++airPlayActiveCalls; });  // device name defaults to "Radio 305"
+  RecSpotify ap;  // the receiver's controls (next, previous, pause)
+  sw.setAirPlay(&ap, [&](bool on) { airPlayOn = on; ++airPlayActiveCalls; });  // device name defaults to "AirPlay"
   CHECK(!airPlayOn && airPlayActiveCalls == 1 && !sw.airPlayActive());    // told at once: not the tuned input
   sw.start(0);
   CHECK(sw.folder() == 0 && sw.spotifyActive() && !sw.dlnaActive() && !sw.airPlayActive() && !muted && boost == 6.0f);
@@ -751,10 +754,10 @@ static void testAirPlaySwitch() {
   const int idleBeforeAirPlay = idlePics;
   const uint64_t flushBeforeAirPlay = pipe.flushGeneration();
   sw.nextFolder();
-  CHECK(sw.folder() == 3 && sw.airPlayActive() && airPlayOn && !dlnaOn && muted && boost == -2.0f);
+  CHECK(sw.folder() == 3 && sw.airPlayActive() && airPlayOn && !dlnaOn && muted && boost == 6.0f);
   CHECK(pipe.flushGeneration() > flushBeforeAirPlay);
   CHECK(name == "AirPlay" && out.last().title == "Waiting for AirPlay");
-  CHECK(out.last().artist == "On iPhone/Mac, pick \"Radio 305\"");
+  CHECK(out.last().artist == "On iPhone/Mac, pick \"AirPlay\"");
   CHECK(!skippable && idlePics == idleBeforeAirPlay + 1 && lastFolderPic == idlePicture());
   CHECK(lib.startFolder(mem) == 3);
 
@@ -864,7 +867,8 @@ static void testAirPlayToggle(const std::string& r) {
   RecSpotify sp, dl;
   sw.setSpotify(&sp, &muted);
   sw.setDlna(&dl, [&](bool on) { dlnaOn = on; });
-  sw.setAirPlay([&](bool on) { airPlayOn = on; });
+  RecSpotify ap;
+  sw.setAirPlay(&ap, [&](bool on) { airPlayOn = on; });
   sw.start(0);
   sw.spotifyMeta().onNowPlaying({"Spotify Song", "Spotify Artist", "", "", "spotify:track:1", 0});
   sw.spotifyMeta().onPlaybackState(true);
@@ -1104,6 +1108,452 @@ static void testLiveGainsAndSelect(const std::string& r) {
   }
 }
 
+// Runs f on a helper thread and exits the test binary if it does not finish in time: a
+// lock-order deadlock would otherwise hang the whole run instead of failing one check.
+static void mustFinishWithin(const char* what, std::function<void()> f, int ms = 3000) {
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  std::thread t([f, done] {
+    f();
+    done->store(true);
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (!done->load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(5ms);
+  if (!done->load()) {
+    std::fprintf(stderr, "FAIL: %s did not finish in %d ms (deadlock?)\n", what, ms);
+    std::fflush(stderr);
+    std::_Exit(1);
+  }
+  t.join();
+}
+
+// A receiver whose controls report their state back synchronously, as the receiver's status
+// callback does when it runs from its own setPaused / next / previous.
+struct ReentrantAirPlay : Controllable {
+  StationSwitch* sw = nullptr;
+  std::atomic<int> pauses{0}, plays{0}, skips{0};
+  void report(bool paused) {
+    StationSwitch::AirPlayInfo info;
+    info.connected = true;
+    info.playing = true;
+    info.paused = paused;
+    info.title = "Re Title";
+    info.canSkip = true;
+    sw->onAirPlayState(info);
+  }
+  void next() override {
+    ++skips;
+    report(false);
+  }
+  void previous() override {
+    ++skips;
+    report(false);
+  }
+  void setPaused(bool p) override {
+    ++(p ? pauses : plays);
+    report(p);
+  }
+};
+
+// The AirPlay controls: skip and pause reach the sender only while the input is tuned, Skip is
+// offered only while the sender can take commands, leaving a playing sender pauses it and coming
+// back resumes it (not while the listener has paused, nor after the sender left), unbinding
+// stops all of it, and a receiver that re-enters onAirPlayState never deadlocks.
+static void testAirPlayControls() {
+  char tmpl[] = "/tmp/sr_airplay_ctl_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/a.mp3");  // songs right in radio/: the Local input
+
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  CHECK(lib.addAirPlayFolder());   // 2 AirPlay
+  CHECK(lib.folders().size() == 3 && lib.folders()[2].isAirPlay());
+  if (lib.folders().size() != 3) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, airPlayOn{false};
+  bool skippable = false;
+  std::string name;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setSkippable = [&](bool on) { skippable = on; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f}, "");
+  RecSpotify sp, ap;
+  sw.setSpotify(&sp, &muted);
+  sw.setAirPlay(&ap, [&](bool on) { airPlayOn = on; });
+  sw.start(2);
+  CHECK(sw.folder() == 2 && airPlayOn && name == "AirPlay");
+
+  // 1. Pause goes to the sender, and only the sender. (Skip forwarding is
+  // checked in 2, once the sender reports connected && canSkip.)
+  sw.setPaused(true);
+  CHECK(ap.pauses == 1 && sp.pauses == 0);
+  sw.setPaused(false);
+  CHECK(ap.plays == 1 && sp.plays == 0);
+
+  // 2. Skip is offered only while the sender plays and takes remote commands.
+  StationSwitch::AirPlayInfo info;
+  info.connected = true;
+  info.playing = true;
+  info.title = "Song";
+  info.artist = "Artist";
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  CHECK(skippable);
+  // Skip goes to the sender, and only the sender (now connected && canSkip).
+  sw.next();
+  sw.previous();
+  CHECK(ap.nexts == 1 && ap.prevs == 1 && sp.nexts == 0 && sp.prevs == 0);
+  info.canSkip = false;
+  sw.onAirPlayState(info);
+  CHECK(!skippable);
+  info.canSkip = true;
+  info.playing = false;
+  sw.onAirPlayState(info);
+  CHECK(!skippable);
+  info.playing = true;
+  sw.onAirPlayState(info);
+  CHECK(skippable);
+
+  // 3. Leaving a playing sender pauses it; coming back resumes it.
+  sw.selectFolder(1);
+  CHECK(sw.folder() == 1 && ap.pauses == 2 && !airPlayOn);
+  sw.selectFolder(2);
+  CHECK(sw.folder() == 2 && ap.plays == 2 && airPlayOn);
+
+  // 4. A wheel pause set while away holds: the sender is not resumed on return.
+  sw.selectFolder(1);
+  CHECK(ap.pauses == 3);
+  sw.setPaused(true);  // on Local: the listener pauses
+  sw.selectFolder(2);
+  // Entering AirPlay while user-paused now pauses the sender on entry.
+  CHECK(sw.folder() == 2 && ap.plays == 2 && ap.pauses == 4 && airPlayOn);
+  sw.setPaused(false);  // on AirPlay again: the sender plays
+  CHECK(ap.plays == 3);
+
+  // 5. A sender that left while we were away is not resumed when the listener returns.
+  sw.selectFolder(1);
+  CHECK(ap.pauses == 5);
+  info.connected = false;
+  info.playing = false;
+  info.canSkip = false;
+  sw.onAirPlayState(info);
+  sw.selectFolder(2);
+  CHECK(sw.folder() == 2 && ap.plays == 3 && airPlayOn);
+
+  // 6. Unbinding: nothing reaches the receiver, and a rebind does not resume a stale pause.
+  info.connected = true;
+  info.playing = true;
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  sw.selectFolder(1);  // leaves: the sender is paused, resume armed
+  CHECK(ap.pauses == 6);
+  sw.setAirPlay(nullptr, nullptr);
+  sw.setAirPlay(&ap, [&](bool on) { airPlayOn = on; });  // rebound, but not current: Local is
+  sw.selectFolder(2);
+  CHECK(ap.plays == 3 && airPlayOn);
+  sw.setAirPlay(nullptr, nullptr);
+  mustFinishWithin("unbound skip and pause", [&] {
+    sw.next();
+    sw.previous();
+    sw.setPaused(true);
+    sw.setPaused(false);
+  });
+  CHECK(ap.nexts == 1 && ap.prevs == 1 && ap.pauses == 6 && ap.plays == 3);
+
+  // 7. A receiver that re-enters onAirPlayState from its own controls: no lock is held there.
+  ReentrantAirPlay re;
+  re.sw = &sw;
+  sw.setAirPlay(&re, nullptr);  // still on AirPlay
+  mustFinishWithin("re-entrant pause", [&] { sw.setPaused(true); });
+  CHECK(re.pauses == 1 && name == "AirPlay (paused)");
+  mustFinishWithin("re-entrant resume", [&] { sw.setPaused(false); });
+  CHECK(re.plays == 1 && name == "AirPlay");
+  mustFinishWithin("re-entrant skip", [&] {
+    sw.next();
+    sw.previous();
+  });
+  CHECK(re.skips == 2 && name == "AirPlay");
+  mustFinishWithin("re-entrant leave", [&] { sw.selectFolder(1); });  // pauses the receiver
+  CHECK(re.pauses == 2 && sw.folder() == 1);
+  mustFinishWithin("re-entrant return", [&] { sw.selectFolder(2); });  // resumes it
+  CHECK(re.plays == 2 && sw.folder() == 2 && name == "AirPlay");
+  sw.setAirPlay(nullptr, nullptr);
+
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
+// Disabling the AirPlay input while its sender plays sends the sender nothing: no pause, and no
+// resume either. A normal switch away still pauses it and coming back resumes it (the control
+// that shows this test can see a pause at all). With every other input off, disabling AirPlay
+// leaves silent idle, still without a pause.
+static void testAirPlayDisableKeepsSender() {
+  char tmpl[] = "/tmp/sr_airplay_dis_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/a.mp3");  // songs right in radio/: the Local input
+
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  CHECK(lib.addAirPlayFolder());   // 2 AirPlay
+  if (lib.folders().size() != 3) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, airPlayOn{false};
+  std::string name;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f}, "");
+  RecSpotify sp, ap;
+  sw.setSpotify(&sp, &muted);
+  sw.setAirPlay(&ap, [&](bool on) { airPlayOn = on; });
+  sw.start(2);
+  CHECK(sw.folder() == 2 && airPlayOn);
+
+  // A connected sender that is playing and takes remote commands.
+  StationSwitch::AirPlayInfo info;
+  info.connected = true;
+  info.playing = true;
+  info.title = "Song";
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+
+  // Control: a normal switch away pauses the playing sender; coming back resumes it.
+  sw.selectFolder(1);
+  CHECK(sw.folder() == 1 && ap.pauses == 1);
+  sw.selectFolder(2);
+  CHECK(sw.folder() == 2 && ap.plays == 1);
+
+  // Disabling AirPlay while it plays: the sender gets no pause (and no resume).
+  sw.setInputEnabled(FolderKind::AirPlay, false);
+  CHECK(ap.pauses == 1 && ap.plays == 1);
+  CHECK(sw.folder() == 0 && !airPlayOn && !sw.inputEnabled(FolderKind::AirPlay));
+  CHECK(name == "Spotify" && !muted);
+
+  // Re-enable and enter AirPlay again, then turn off the other inputs: disabling AirPlay as the
+  // last live input drops to silent idle, and still sends the sender nothing.
+  sw.setInputEnabled(FolderKind::AirPlay, true);
+  CHECK(sw.folder() == 0);  // enabling another input never yanks the listener off Spotify
+  sw.selectFolder(2);
+  CHECK(sw.folder() == 2 && airPlayOn && ap.pauses == 1 && ap.plays == 1);
+  sw.setInputEnabled(FolderKind::Spotify, false);
+  sw.setInputEnabled(FolderKind::Files, false);
+  CHECK(sw.folder() == 2);  // off-kind disables never yank the listener off AirPlay
+  sw.setInputEnabled(FolderKind::AirPlay, false);
+  CHECK(sw.folder() == -1 && !airPlayOn && muted);
+  CHECK(ap.pauses == 1 && ap.plays == 1);
+
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
+// next() and previous() reach the sender only while it is connected and takes remote commands
+// (DACP). A sender that cannot answer gets nothing, and Spotify and the files are never told.
+static void testAirPlaySkipGate() {
+  char tmpl[] = "/tmp/sr_airplay_skip_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/a.mp3");
+
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  CHECK(lib.addAirPlayFolder());   // 2 AirPlay
+  if (lib.folders().size() != 3) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false};
+  StationSwitch::Display d;
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f}, "");
+  RecSpotify sp, ap;
+  sw.setSpotify(&sp, &muted);
+  sw.setAirPlay(&ap, [](bool) {});
+  sw.start(2);
+  CHECK(sw.folder() == 2);
+
+  // Connected and playing, but no remote control link: nothing is sent.
+  StationSwitch::AirPlayInfo info;
+  info.connected = true;
+  info.playing = true;
+  info.title = "Song";
+  info.canSkip = false;
+  sw.onAirPlayState(info);
+  sw.next();
+  sw.previous();
+  CHECK(ap.nexts == 0 && ap.prevs == 0);
+
+  // The remote control link without a connection: still nothing is sent.
+  info.connected = false;
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  sw.next();
+  sw.previous();
+  CHECK(ap.nexts == 0 && ap.prevs == 0);
+
+  // Connected with the remote control link up: both go to the sender, never to Spotify.
+  info.connected = true;
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  sw.next();
+  sw.previous();
+  CHECK(ap.nexts == 1 && ap.prevs == 1);
+  CHECK(sp.nexts == 0 && sp.prevs == 0);
+
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
+// The wheel's pause is carried into AirPlay: entering it while paused holds the sender paused,
+// and a sender that reconnects while paused shows "(paused)" with no playback (never a plain
+// label). Unpausing resumes it. A pause left on the receiver from an earlier session is cleared
+// when the listener enters without pausing.
+static void testAirPlayPauseCarry() {
+  char tmpl[] = "/tmp/sr_airplay_pause_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/a.mp3");
+
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  CHECK(lib.addAirPlayFolder());   // 2 AirPlay
+  if (lib.folders().size() != 3) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, airPlayOn{false};
+  std::string name;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f}, "");
+  RecSpotify sp, ap;
+  sw.setSpotify(&sp, &muted);
+  sw.setAirPlay(&ap, [&](bool on) { airPlayOn = on; });
+  sw.start(0);
+  sw.setPaused(true);  // on Spotify: the listener pauses
+  CHECK(sp.pauses == 1);
+
+  // Entering AirPlay while the wheel is paused: the sender is paused too.
+  sw.selectFolder(2);
+  CHECK(sw.folder() == 2 && airPlayOn && ap.pauses == 1 && ap.plays == 0);
+
+  // A new sender connects while the pause holds: the receiver reports paused (its pause
+  // outlives the session), then the new sender's RECORD: playing, still paused.
+  StationSwitch::AirPlayInfo info;
+  info.connected = true;
+  info.paused = true;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay (paused)");
+  info.playing = true;
+  info.title = "New Sender";
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay (paused)" && !out.lastPlayback() && out.last().title == "New Sender");
+
+  // Unpausing resumes the sender; its report then clears the label and plays.
+  sw.setPaused(false);
+  CHECK(ap.plays == 1);
+  info.paused = false;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay" && out.lastPlayback());
+
+  // A pause left on the receiver while the listener is elsewhere, with the wheel not paused:
+  // entering AirPlay clears it, so the fresh session never mutes under the plain label.
+  sw.selectFolder(0);
+  CHECK(sw.folder() == 0);
+  info.paused = true;  // left over: reported while we are away
+  sw.onAirPlayState(info);
+  const int playsBefore = ap.plays;
+  sw.selectFolder(2);
+  CHECK(sw.folder() == 2 && ap.plays == playsBefore + 1);
+
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
+// The AirPlay make-up gain: entering AirPlay applies its own gain (not Spotify's, not the music's,
+// and DLNA keeps the music gain); the live setGains third argument changes it while AirPlay plays,
+// clamped to [-24, 18], and it is kept for the next entry. The Spotify and Local gains do not move
+// with it, and a two-argument setGains leaves the AirPlay gain alone.
+static void testAirPlayGain(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  CHECK(lib.addDlnaFolder("DLNA"));  // 2 DLNA
+  CHECK(lib.addAirPlayFolder());     // 3 AirPlay
+  if (lib.folders().size() != 4) return;
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, airPlayOn{false};
+  float boost = 99.0f;
+  StationSwitch::Display d;
+  d.setBoostDb = [&](float b) { boost = b; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {6.0f, -2.0f, 4.0f}, "");
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  RecSpotify sp, dl, ap;
+  sw.setSpotify(&sp, &muted);
+  sw.setDlna(&dl, [](bool) {});
+  sw.setAirPlay(&ap, [&](bool on) { airPlayOn = on; });
+  sw.start(0);
+  CHECK(sw.folder() == 0 && boost == 6.0f);
+
+  // Each kind applies its own gain when entered: AirPlay 4, Local -2, DLNA (music) -2.
+  CHECK(sw.selectFolder(3) && airPlayOn && boost == 4.0f);
+  CHECK(sw.selectFolder(1) && !airPlayOn && boost == -2.0f);
+  CHECK(sw.selectFolder(2) && boost == -2.0f);
+
+  // Changed while Local plays: stored, not applied here. Spotify and Local keep their gains.
+  sw.setGains(nan, nan, 9.0f);
+  CHECK(boost == -2.0f);
+  CHECK(sw.selectFolder(3) && boost == 9.0f);
+  CHECK(sw.selectFolder(0) && boost == 6.0f);  // Spotify unchanged
+  CHECK(sw.selectFolder(1) && boost == -2.0f);  // Local unchanged
+
+  // Changed live while AirPlay plays: applied at once, clamped to [-24, 18].
+  CHECK(sw.selectFolder(3) && boost == 9.0f);
+  sw.setGains(nan, nan, 11.0f);
+  CHECK(boost == 11.0f);
+  sw.setGains(nan, nan, 100.0f);
+  CHECK(boost == 18.0f);
+  sw.setGains(nan, nan, -100.0f);
+  CHECK(boost == -24.0f);
+
+  // A Spotify change while AirPlay plays: stored for Spotify only, AirPlay's -24 still applies.
+  sw.setGains(7.0f, nan, nan);
+  CHECK(boost == -24.0f);
+  CHECK(sw.selectFolder(0) && boost == 7.0f);  // Spotify's new gain
+  CHECK(sw.selectFolder(3) && boost == -24.0f);  // AirPlay's gain kept across the entry
+
+  // A two-argument call leaves the AirPlay gain alone: a Local change is applied on Local only.
+  sw.setGains(nan, 3.0f);
+  CHECK(sw.selectFolder(1) && boost == 3.0f);
+  CHECK(sw.selectFolder(3) && boost == -24.0f);
+
+  // Leaving AirPlay and wrapping around: the Spotify gain (7) is what Spotify plays with.
+  sw.setGains(nan, nan, 5.0f);
+  CHECK(sw.selectFolder(0) && boost == 7.0f);
+  CHECK(sw.selectFolder(3) && boost == 5.0f);
+  sw.nextFolder();
+  CHECK(sw.folder() == 0 && boost == 7.0f);
+}
+
 int main(int argc, char** argv) {
   g_assets = argc > 1 ? argv[1] : "tests/assets/music";
   testDecoders();
@@ -1123,6 +1573,11 @@ int main(int argc, char** argv) {
   testAirPlayToggle(r);
   testLiveGainsAndSelect(r);
   testInputEnabled(r);
+  testAirPlayControls();
+  testAirPlayDisableKeepsSender();
+  testAirPlaySkipGate();
+  testAirPlayPauseCarry();
+  testAirPlayGain(r);
   std::system(("rm -rf '" + r.substr(0, r.rfind('/')) + "'").c_str());
   if (g_fail) {
     std::fprintf(stderr, "%d check(s) failed\n", g_fail);

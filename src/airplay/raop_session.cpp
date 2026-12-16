@@ -122,6 +122,30 @@ bool isKnownMethod(const std::string& m) {
          m == "FLUSH" || m == "TEARDOWN" || m == "GET_PARAMETER" || m == "SET_PARAMETER";
 }
 
+// Trim ASCII spaces and tabs only (the DACP header padding).
+std::string_view trimSpaceTab(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  return s;
+}
+
+bool isValidDacpId(std::string_view s) {
+  if (s.empty() || s.size() > 32) return false;
+  for (char c : s) {
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+    if (!ok) return false;
+  }
+  return true;
+}
+
+bool isValidActiveRemote(std::string_view s) {
+  if (s.empty() || s.size() > 16) return false;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+  }
+  return true;
+}
+
 // True when value is empty (header absent) or ASCII digits only. A CSeq
 // with anything else (CR, LF, spaces, letters) is never echoed back, so
 // header injection and response splitting through CSeq are impossible.
@@ -171,6 +195,25 @@ std::string RaopSession::handleRequest(const rtsp::Request& req) {
   const std::string& m = req.method;
 
   const bool cseqValid = isValidCSeq(cseq);
+
+  // DACP capture: after the CSeq and Closed checks, before dispatch, so a
+  // valid pair arriving on any request (even split across requests) is
+  // reported once per change. Invalid values are ignored per field and
+  // never replace the last valid ones.
+  if (cseqValid && state_ != SessionState::Closed) {
+    const std::string dacpRaw = req.header("DACP-ID");
+    const std::string_view dacp = trimSpaceTab(dacpRaw);
+    if (isValidDacpId(dacp)) dacpId_.assign(dacp);
+    const std::string remoteRaw = req.header("Active-Remote");
+    const std::string_view remote = trimSpaceTab(remoteRaw);
+    if (isValidActiveRemote(remote)) activeRemote_.assign(remote);
+    if (!dacpId_.empty() && !activeRemote_.empty() &&
+        (dacpId_ != reportedDacpId_ || activeRemote_ != reportedActiveRemote_)) {
+      reportedDacpId_ = dacpId_;
+      reportedActiveRemote_ = activeRemote_;
+      if (cb_.onDacp) cb_.onDacp(dacpId_, activeRemote_);
+    }
+  }
   std::string appleResponse;
   Reply r;
   if (!cseqValid) {
@@ -312,6 +355,10 @@ RaopSession::Reply RaopSession::handleSetParameter(const rtsp::Request& req) {
 }
 
 RaopSession::Reply RaopSession::handleTeardown() {
+  dacpId_.clear();
+  activeRemote_.clear();
+  reportedDacpId_.clear();
+  reportedActiveRemote_.clear();
   state_ = SessionState::Closed;
   if (cb_.onTeardown) cb_.onTeardown();
   Reply r;

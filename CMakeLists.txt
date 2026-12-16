@@ -144,6 +144,7 @@ if(SR_WITH_TLS)
   target_sources(radio305-core PRIVATE
     src/airplay/raop_crypto.cpp
     src/airplay/raop_session.cpp
+    src/airplay/dacp.cpp
     src/source/airplay_source.cpp)
   target_compile_definitions(radio305-core PRIVATE SR_WITH_TLS=1)
   target_link_libraries(radio305-core PRIVATE mbedtls mbedx509 mbedcrypto)
@@ -363,6 +364,12 @@ target_include_directories(mdns_responder_test PRIVATE src)
 target_link_libraries(mdns_responder_test PRIVATE Threads::Threads)
 add_test(NAME mdns_responder COMMAND mdns_responder_test)
 
+add_executable(airplay_dacp_test tests/airplay_dacp_test.cpp src/airplay/dacp.cpp src/mdns/mdns.cpp
+  src/platform/platform.cpp)
+target_include_directories(airplay_dacp_test PRIVATE src)
+target_link_libraries(airplay_dacp_test PRIVATE Threads::Threads)
+add_test(NAME airplay_dacp COMMAND airplay_dacp_test)
+
 if(SR_WITH_TLS)
 add_executable(airplay_crypto_test tests/airplay_crypto_test.cpp src/airplay/raop_crypto.cpp)
 target_include_directories(airplay_crypto_test PRIVATE src)
@@ -379,7 +386,7 @@ add_executable(airplay_source_test tests/airplay_source_test.cpp
   src/source/airplay_source.cpp
   src/airplay/rtsp.cpp src/airplay/rtp.cpp src/airplay/sdp.cpp
   src/airplay/dmap.cpp src/airplay/jitter.cpp src/airplay/alac.cpp
-  src/airplay/raop_crypto.cpp src/airplay/raop_session.cpp
+  src/airplay/raop_crypto.cpp src/airplay/raop_session.cpp src/airplay/dacp.cpp
   src/mdns/mdns.cpp src/mdns/mdns_responder.cpp
   src/audio/pcm_pipeline.cpp
   src/art/cover_art.cpp src/platform/platform.cpp)

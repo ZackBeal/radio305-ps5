@@ -84,6 +84,7 @@ int32_t SettingsMenu::valueOf(const SettingsValues& v, RowKind kind) {
     case RowKind::Volume: return v.volume;
     case RowKind::SpotifyGain: return v.boostDb;
     case RowKind::LocalGain: return v.musicBoostDb;
+    case RowKind::AirPlayGain: return v.airplayBoostDb;
     case RowKind::SpotifyInput: return v.spotifyInput ? 1 : 0;
     case RowKind::LocalInput: return v.localInput ? 1 : 0;
     case RowKind::DlnaInput: return v.dlnaInput ? 1 : 0;
@@ -101,6 +102,7 @@ void SettingsMenu::assignValue(SettingsValues& v, RowKind kind, int32_t value) {
     case RowKind::Volume: v.volume = int32_t(value); break;
     case RowKind::SpotifyGain: v.boostDb = int32_t(value); break;
     case RowKind::LocalGain: v.musicBoostDb = int32_t(value); break;
+    case RowKind::AirPlayGain: v.airplayBoostDb = int32_t(value); break;
     case RowKind::SpotifyInput: v.spotifyInput = value != 0; break;
     case RowKind::LocalInput: v.localInput = value != 0; break;
     case RowKind::DlnaInput: v.dlnaInput = value != 0; break;
@@ -115,7 +117,7 @@ void SettingsMenu::assignValue(SettingsValues& v, RowKind kind, int32_t value) {
 SettingsMenu::SettingsMenu(GameMemory& mem, uint64_t blockBase, SettingsAddrs addrs, SettingsValues initial,
                            SettingsMenuOptions opts)
     : mem_(mem), blockBase_(blockBase), addrs_(addrs), opts_(std::move(opts)) {
-  // Row order is the menu order: volumes, inputs, covers, then wheel options.
+  // Row order is the menu order: volumes and their gains, inputs, covers, then wheel options.
   const auto nextSortKey = [this]() { return uint32_t(rows_.size()) + 1; };
   rows_.push_back({RowKind::Volume, "Radio Volume", "Radio volume (0 to 100)", SR_TYPE_UINT32, SR_WIDGET_SLIDER,
                    nextSortKey(), 0, 100, 5, 0});
@@ -123,6 +125,8 @@ SettingsMenu::SettingsMenu(GameMemory& mem, uint64_t blockBase, SettingsAddrs ad
                    SR_WIDGET_SLIDER, nextSortKey(), -24, 18, 1, 0});
   rows_.push_back({RowKind::LocalGain, "Local Music Gain (dB)", "Gain for local music playback in decibels",
                    SR_TYPE_INT32, SR_WIDGET_SLIDER, nextSortKey(), -24, 18, 1, 0});
+  rows_.push_back({RowKind::AirPlayGain, "AirPlay Gain (dB)", "Gain for AirPlay playback in decibels", SR_TYPE_INT32,
+                   SR_WIDGET_SLIDER, nextSortKey(), -24, 18, 1, 0});
   rows_.push_back({RowKind::SpotifyInput, "Spotify Input",
                    "Enable Spotify via Soloist on Radio 305 (switch inputs on the radio wheel)", SR_TYPE_BOOL,
                    SR_WIDGET_TOGGLE, nextSortKey(), 0, 1, 1, 0});
@@ -667,6 +671,7 @@ bool SettingsMenu::step(double now, const SettingsValues& hostLive, SettingsValu
           case RowKind::Volume: *outMask |= kChangedVolume; break;
           case RowKind::SpotifyGain: *outMask |= kChangedBoostDb; break;
           case RowKind::LocalGain: *outMask |= kChangedMusicBoostDb; break;
+          case RowKind::AirPlayGain: *outMask |= kChangedAirPlayBoostDb; break;
           case RowKind::SpotifyInput: *outMask |= kChangedSpotifyInput; break;
           case RowKind::LocalInput: *outMask |= kChangedLocalInput; break;
           case RowKind::DlnaInput: *outMask |= kChangedDlnaInput; break;

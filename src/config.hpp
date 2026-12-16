@@ -40,6 +40,7 @@
 //   boost_db=6                Spotify's make-up gain in dB, with a peak limiter (-24..18; 0 = off):
 //                             Spotify is mastered quieter than GTA's stations
 //   music_boost_db=0          the same for your music files
+//   airplay_boost_db=6        the same for AirPlay (fixed unity digital volume)
 //
 // The wheel
 //   wheel_hint=1              the "[L2] [R2] Skip   Both: Input" line under the song
@@ -94,6 +95,7 @@ struct Config {
   std::string spotifyFolder = "Spotify";
   std::string localName = "Local";
   float musicBoostDb = 0.0f;
+  float airplayBoostDb = 6.0f;  // AirPlay make-up gain before the game, with a peak limiter
   std::string dns;  // DNS server for cover downloads (the payload has no resolver)
   bool dlna = false;                    // dlna=1: enable DLNA MediaRenderer input (opt-in, default off)
   int dlnaPort = 9205;                  // dlna_port=9205: HTTP/SOAP port for DLNA renderer

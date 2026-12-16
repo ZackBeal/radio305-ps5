@@ -52,6 +52,9 @@ struct SessionCallbacks {
   std::function<void(std::string_view mime, const uint8_t* data, size_t len)> onCover;
   std::function<void(float volumeDb)> onVolume;
   std::function<void()> onTeardown;
+  // Fires when a valid DACP-ID / Active-Remote pair is first complete or
+  // either value changes. Both values are already validated and trimmed.
+  std::function<void(const std::string& dacpId, const std::string& activeRemote)> onDacp;
 };
 
 class RaopSession {
@@ -91,6 +94,10 @@ class RaopSession {
   SessionCallbacks cb_;
   SessionState state_ = SessionState::Init;
   SdpInfo sdp_;
+  std::string dacpId_;
+  std::string activeRemote_;
+  std::string reportedDacpId_;
+  std::string reportedActiveRemote_;
 };
 
 }  // namespace sr::airplay

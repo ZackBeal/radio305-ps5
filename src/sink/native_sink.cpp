@@ -852,6 +852,7 @@ void NativeSink::stepSettings(double now) {
       if (mask & SettingsMenu::kChangedVolume) pendingSettingsVals_.volume = changed.volume;
       if (mask & SettingsMenu::kChangedBoostDb) pendingSettingsVals_.boostDb = changed.boostDb;
       if (mask & SettingsMenu::kChangedMusicBoostDb) pendingSettingsVals_.musicBoostDb = changed.musicBoostDb;
+      if (mask & SettingsMenu::kChangedAirPlayBoostDb) pendingSettingsVals_.airplayBoostDb = changed.airplayBoostDb;
       if (mask & SettingsMenu::kChangedSpotifyInput) pendingSettingsVals_.spotifyInput = changed.spotifyInput;
       if (mask & SettingsMenu::kChangedLocalInput) pendingSettingsVals_.localInput = changed.localInput;
       if (mask & SettingsMenu::kChangedDlnaInput) pendingSettingsVals_.dlnaInput = changed.dlnaInput;

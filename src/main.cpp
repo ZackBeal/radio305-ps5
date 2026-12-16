@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -448,6 +449,7 @@ int main(int argc, char** argv) {
         info.connected = st.connected;
         info.playing = st.playing;
         info.paused = st.paused;
+        info.canSkip = st.canSkip;
         info.title = st.title;
         info.artist = st.artist;
         info.album = st.album;
@@ -485,7 +487,9 @@ int main(int argc, char** argv) {
       airplaySrc->setCallbacks(airplayOnStatus, airplayOnCover);
       if (sw) {
         sr::AirPlaySource* raw = airplaySrc.get();
+        // raw is the receiver's controls too (next, previous, pause go to the sender over DACP).
         sw->setAirPlay(
+            raw,
             [raw, &airplayActiveFlag](bool on) {
               airplayActiveFlag.store(on);
               raw->setActive(on);
@@ -508,7 +512,7 @@ int main(int argc, char** argv) {
       std::lock_guard<std::mutex> lock(airplayMu);
       if (sw) {
         if (switching) sw->setInputEnabled(sr::FolderKind::AirPlay, false);
-        sw->setAirPlay(nullptr);
+        sw->setAirPlay(nullptr, nullptr);  // unbind before the receiver is stopped and destroyed
       }
       airplayActiveFlag.store(false);
 #ifdef SR_WITH_TLS
@@ -567,7 +571,8 @@ int main(int argc, char** argv) {
         if (auto* s = stations.load()) s->onFileTrack(np);
       });
       sw = std::make_unique<sr::StationSwitch>(*lib, *files, pipe, meta, std::move(show),
-                                               sr::StationSwitch::Gains{cfg.boostDb, cfg.musicBoostDb}, coverPath);
+                                               sr::StationSwitch::Gains{cfg.boostDb, cfg.musicBoostDb, cfg.airplayBoostDb},
+                                               coverPath);
       const std::string device = soloistDeviceName();
       sw->setConnectHint(device.empty() ? "Pick this console in Spotify" : "In Spotify, play on \"" + device + "\"");
       spotifyMeta = {&sw->spotifyMeta()};
@@ -590,6 +595,7 @@ int main(int argc, char** argv) {
     std::mutex settingsMu;
     int settingsBoostDb = int(std::lround(cfg.boostDb));
     int settingsMusicBoostDb = int(std::lround(cfg.musicBoostDb));
+    int settingsAirPlayBoostDb = int(std::lround(cfg.airplayBoostDb));
     if (sw) {
       sw->setSpotify(spotify, &net.muted);
       stations = sw.get();
@@ -645,6 +651,7 @@ int main(int argc, char** argv) {
         initial.volume = native->volume();
         initial.boostDb = int(std::lround(cfg.boostDb));
         initial.musicBoostDb = int(std::lround(cfg.musicBoostDb));
+        initial.airplayBoostDb = int(std::lround(cfg.airplayBoostDb));
         initial.spotifyInput = sw ? sw->inputEnabled(sr::FolderKind::Spotify) : cfg.spotify;
         initial.localInput = sw ? sw->inputEnabled(sr::FolderKind::Files) : cfg.music;
         initial.dlnaInput = sw ? sw->inputEnabled(sr::FolderKind::Dlna) : cfg.dlna;
@@ -653,13 +660,14 @@ int main(int argc, char** argv) {
         initial.wheelHint = native->hint();
         initial.liveLabel = native->liveLabel();
         initial.coverSource = covers ? int32_t(covers->source()) : 0;
-        std::function<sr::SettingsValues()> readLive = [&settingsMu, &settingsBoostDb, &settingsMusicBoostDb, native,
-                                                        &sw, &covers, &cfg] {
+        std::function<sr::SettingsValues()> readLive = [&settingsMu, &settingsBoostDb, &settingsMusicBoostDb,
+                                                        &settingsAirPlayBoostDb, native, &sw, &covers, &cfg] {
           std::lock_guard<std::mutex> l(settingsMu);
           sr::SettingsValues v;
           v.volume = native->volume();
           v.boostDb = settingsBoostDb;
           v.musicBoostDb = settingsMusicBoostDb;
+          v.airplayBoostDb = settingsAirPlayBoostDb;
           v.spotifyInput = sw ? sw->inputEnabled(sr::FolderKind::Spotify) : cfg.spotify;
           v.localInput = sw ? sw->inputEnabled(sr::FolderKind::Files) : cfg.music;
           v.dlnaInput = sw ? sw->inputEnabled(sr::FolderKind::Dlna) : cfg.dlna;
@@ -671,9 +679,9 @@ int main(int argc, char** argv) {
           return v;
         };
         native->setSettingsConfig(std::move(opts), initial, readLive,
-                                  [readLive, &settingsMu, &settingsBoostDb, &settingsMusicBoostDb, &cfgPath, native,
-                                   &sw, &covers, &startDlna, &stopDlna, &startAirPlay,
-                                   &stopAirPlay](const sr::SettingsValues& v, uint32_t mask) {
+                                  [readLive, &settingsMu, &settingsBoostDb, &settingsMusicBoostDb,
+                                   &settingsAirPlayBoostDb, &cfgPath, native, &sw, &covers, &startDlna, &stopDlna,
+                                   &startAirPlay, &stopAirPlay](const sr::SettingsValues& v, uint32_t mask) {
           // Only the fields the mask names: v is a snapshot from when the sink thread
           // polled the game, so applying an unmasked field could revert a newer host change.
           const sr::SettingsValues live = readLive();
@@ -685,18 +693,34 @@ int main(int argc, char** argv) {
           const bool boostChanged = (mask & sr::SettingsMenu::kChangedBoostDb) && v.boostDb != live.boostDb;
           const bool musicBoostChanged =
               (mask & sr::SettingsMenu::kChangedMusicBoostDb) && v.musicBoostDb != live.musicBoostDb;
-          if (boostChanged || musicBoostChanged) {
-            float boostDb = 0, musicBoostDb = 0;
+          const bool airPlayBoostChanged =
+              (mask & sr::SettingsMenu::kChangedAirPlayBoostDb) && v.airplayBoostDb != live.airplayBoostDb;
+          if (boostChanged || musicBoostChanged || airPlayBoostChanged) {
+            // NaN leaves a gain unchanged in setGains; do not overwrite unchanged
+            // gains with the rounded integers held in SettingsValues.
+            const float unchanged = std::numeric_limits<float>::quiet_NaN();
+            float boostDb = unchanged, musicBoostDb = unchanged, airPlayBoostDb = unchanged;
             {
               std::lock_guard<std::mutex> l(settingsMu);
-              if (boostChanged) settingsBoostDb = v.boostDb;
-              if (musicBoostChanged) settingsMusicBoostDb = v.musicBoostDb;
-              boostDb = float(settingsBoostDb), musicBoostDb = float(settingsMusicBoostDb);
+              if (boostChanged) {
+                settingsBoostDb = v.boostDb;
+                boostDb = float(settingsBoostDb);
+              }
+              if (musicBoostChanged) {
+                settingsMusicBoostDb = v.musicBoostDb;
+                musicBoostDb = float(settingsMusicBoostDb);
+              }
+              if (airPlayBoostChanged) {
+                settingsAirPlayBoostDb = v.airplayBoostDb;
+                airPlayBoostDb = float(settingsAirPlayBoostDb);
+              }
             }
-            if (sw) sw->setGains(boostDb, musicBoostDb);
+            if (sw) sw->setGains(boostDb, musicBoostDb, airPlayBoostDb);
             if (boostChanged) updates.emplace_back("boost_db", std::to_string(v.boostDb));
             if (musicBoostChanged)
               updates.emplace_back("music_boost_db", std::to_string(v.musicBoostDb));
+            if (airPlayBoostChanged)
+              updates.emplace_back("airplay_boost_db", std::to_string(v.airplayBoostDb));
           }
           if (mask & sr::SettingsMenu::kChangedSpotifyInput) {
             if (sw) sw->setInputEnabled(sr::FolderKind::Spotify, v.spotifyInput);

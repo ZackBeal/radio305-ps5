@@ -59,7 +59,7 @@ bool isFloatValue(const std::string& raw) {
 
 bool isValidConfigValue(const std::string& key, const std::string& value) {
   if (key == "volume" || key == "net_port" || key == "dlna_port" || key == "airplay_port") return isIntValue(value);
-  if (key == "boost_db" || key == "music_boost_db") return isFloatValue(value);
+  if (key == "boost_db" || key == "music_boost_db" || key == "airplay_boost_db") return isFloatValue(value);
   if (key == "cover_source") {
     const std::string v = trim(value);
     return v == "deezer" || v == "musicbrainz";
@@ -127,6 +127,7 @@ bool Config::set(const std::string& key, const std::string& v) {
     airplayPort = static_cast<uint16_t>(p < 0 ? 1 : p > 65535 ? 65535 : p);
   } else if (key == "airplay_name") airplayName = trim(v);
   else if (key == "airplay_bind") airplayBind = v;
+  else if (key == "airplay_boost_db") airplayBoostDb = float(std::atof(v.c_str()));
   else if (key == "radio_dir") radioDir = v;
   else if (key == "spotify_folder") spotifyFolder = v;
   else if (key == "local_name") localName = v;
@@ -172,6 +173,7 @@ void Config::clamp() {
   fit(volume, 0, 100, "volume");
   fit(boostDb, -24.0f, 18.0f, "boost_db");
   fit(musicBoostDb, -24.0f, 18.0f, "music_boost_db");
+  fit(airplayBoostDb, -24.0f, 18.0f, "airplay_boost_db");
   fit(netPort, 1, 65535, "net_port");
   fit(dlnaPort, 1, 65535, "dlna_port");
   if (airplayPort == 0) airplayPort = 9206;  // empty or non-numeric via atoi: use the default

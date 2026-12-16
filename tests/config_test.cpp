@@ -139,6 +139,19 @@ int main() {
     assert(direct.airplayName == "Living Room");
     assert(direct.set("airplay_bind", "192.168.1.10"));
     assert(direct.airplayBind == "192.168.1.10");
+    // airplay_boost_db: default +6, parses like boost_db/music_boost_db, clamped to [-24, 18].
+    assert(direct.airplayBoostDb == 6.0f);
+    assert(direct.set("airplay_boost_db", "-3.5"));
+    assert(direct.airplayBoostDb == -3.5f);
+    assert(direct.set("airplay_boost_db", "-99"));
+    direct.clamp();
+    assert(direct.airplayBoostDb == -24.0f);
+    assert(direct.set("airplay_boost_db", "99"));
+    direct.clamp();
+    assert(direct.airplayBoostDb == 18.0f);
+    assert(direct.set("airplay_boost_db", "6"));
+    direct.clamp();
+    assert(direct.airplayBoostDb == 6.0f);
     assert(direct.set("airplay", "0"));
     assert(!direct.airplay);
     // Invalid port/bind clamping in clamp().
@@ -231,12 +244,14 @@ int main() {
                              {"airplay_port", "9206"},
                              {"boost_db", "-3.5"},
                              {"music_boost_db", "6"},
+                             {"airplay_boost_db", "4.5"},
                              {"cover_source", "musicbrainz"},
                              {"live_label", "watch"},
                              {"settings_menu", "0"}},
                             &err));
     assert(readAll(path) ==
            "volume=42\nnet_port=9204\ndlna_port=9205\nairplay=1\nairplay_port=9206\nboost_db=-3.5\nmusic_boost_db=6\n"
+           "airplay_boost_db=4.5\n"
            "cover_source=musicbrainz\nlive_label=watch\nsettings_menu=0\n");
     assert(updateConfigFile(path, {{"cover_source", "deezer"}, {"live_label", "0"}, {"settings_menu", "1"}}, &err));
     assert(readAll(path).find("cover_source=deezer\n") != std::string::npos);
@@ -300,6 +315,8 @@ int main() {
         {{"airplay", ""}},
         {{"boost_db", "loud"}},
         {{"music_boost_db", ""}},
+        {{"airplay_boost_db", "loud"}},
+        {{"airplay_boost_db", "nan"}},
         {{"boost_db", "nan"}},
         {{"cover_source", "spotify"}},
         {{"cover_source", ""}},

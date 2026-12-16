@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -191,26 +190,6 @@ void ntpNow(uint8_t* out) {
   const auto frac = static_cast<uint32_t>(nanos * 4294967296ull / 1000000000ull);
   putBe32(out, sec);
   putBe32(out + 4, frac);
-}
-
-// AirPlay volume (dB, already clamped to [-144, 0] by the parser): -144 or
-// below is mute, otherwise linear gain 10^(dB/20), clamped to [0, 1].
-float gainFromDb(float db) {
-  if (!(db > -144.0f)) return 0.0f;
-  const float g = std::pow(10.0f, db / 20.0f);
-  if (g > 1.0f) return 1.0f;
-  if (g < 0.0f) return 0.0f;
-  return g;
-}
-
-void applyGain(std::vector<int16_t>& pcm, float gain) {
-  if (gain >= 1.0f) return;
-  for (int16_t& s : pcm) {
-    long v = std::lrint(static_cast<float>(s) * gain);
-    if (v > 32767) v = 32767;
-    if (v < -32768) v = -32768;
-    s = static_cast<int16_t>(v);
-  }
 }
 
 // A source rate outside this range (or a channel count other than 1 or 2)
@@ -415,16 +394,37 @@ bool AirPlaySource::start() {
                       "vs=105.1",  "am=AirPort4,107", "ek=1",  "sf=0x4",    "da=true"};
     mc.mdnsPort = cfg_.mdnsPort;
     mdns_ = std::make_unique<sr::mdns::MdnsResponder>();
+    // The sender's DACP service is resolved from these responses: wired before the socket starts.
+    mdns_->setResponseCallback([this](const uint8_t* pkt, size_t len, uint32_t srcIpNet) {
+      dacp_.onMdnsResponse(pkt, len, srcIpNet);
+    });
     if (!mdns_->start(mc)) {
       logf("airplay: mDNS advertisement failed, RTSP still runs");
       mdns_.reset();
     }
   }
 
+  // DACP: queries go out on the mDNS responder (when it runs) and resolution sets canSkip.
+  // Callbacks are wired before the worker starts. Neither callback holds a lock of ours
+  // when it calls out: updateStatus releases mu_ before it notifies.
+  dacp_.setCallbacks(
+      [this](const std::string& qname, uint32_t peerNet) {
+        sr::mdns::MdnsResponder* m = mdns_.get();
+        if (!cfg_.advertiseMdns || m == nullptr) return;
+        m->sendQuery(sr::mdns::buildQuery(qname, sr::mdns::kTypeSrv, false), 0);  // multicast
+        m->sendQuery(sr::mdns::buildQuery(qname, sr::mdns::kTypeSrv, true), peerNet);  // unicast (QU)
+      },
+      [this](bool ready) {
+        updateStatus([this, ready](AirPlayStatus&) { dacpReady_ = ready; });
+      });
+
+  // Both workers start inside the try: a thread-creation failure unwinds DACP and mDNS too.
   try {
+    dacp_.start();
     rtspThread_ = std::thread(&AirPlaySource::rtspLoop, this);
   } catch (const std::exception& e) {
-    logf("airplay: failed to start RTSP thread: %s", e.what());
+    logf("airplay: failed to start a worker thread: %s", e.what());
+    dacp_.stop();  // safe even when dacp_.start() never ran
     if (mdns_) {
       mdns_->stop();
       mdns_.reset();
@@ -444,6 +444,11 @@ void AirPlaySource::stop() {
   std::lock_guard<std::mutex> lk(stopMu_);
   if (!running_.load()) return;
   stopping_.store(true);
+  // Order matters: the mDNS feed is cut first, then the DACP worker (its queries need mDNS)
+  // is joined, then mDNS itself. The RTSP thread goes last, and its own DACP session
+  // teardown runs inside that join, so no callback outlives stop().
+  if (mdns_) mdns_->setResponseCallback(nullptr);
+  dacp_.stop();
   if (mdns_) {
     mdns_->stop();  // sends the byebye and joins its thread
     mdns_.reset();
@@ -461,7 +466,13 @@ void AirPlaySource::setActive(bool active) { active_.store(active); }
 void AirPlaySource::setPaused(bool paused) {
   paused_.store(paused);
   updateStatus([paused](AirPlayStatus& st) { st.paused = paused; });
+  // Mirrors the pause on the sending device. Non-blocking; no-op without a DACP session.
+  dacp_.sendCommand(paused ? "pause" : "play");
 }
+
+void AirPlaySource::next() { dacp_.sendCommand("nextitem"); }
+
+void AirPlaySource::previous() { dacp_.sendCommand("previtem"); }
 
 std::string AirPlaySource::localIp() const {
   {
@@ -487,6 +498,8 @@ void AirPlaySource::updateStatus(const std::function<void(AirPlayStatus&)>& muta
   {
     std::lock_guard<std::mutex> lk(mu_);
     mutate(status_);
+    // Derived here so every path agrees: skipping needs a live connection and DACP.
+    status_.canSkip = status_.connected && dacpReady_;
     snap = status_;
     seq = ++statusSeq_;
   }
@@ -625,7 +638,8 @@ AirPlaySource::Pending AirPlaySource::serveConnection(Pending pending) {
     ::close(pending.fd);
     return Pending{};
   }
-  gain_.store(1.0f);  // a new session starts at 0 dB, AirPlay's default
+  // paused_ is changed only by setPaused: a pause outlives its sender, so a new session
+  // never plays (or shows as playing) while the listener has the input paused.
 
   ap::SessionConfig sc;
   sc.localIpv4 = ipv4Bytes(localIp());
@@ -687,6 +701,9 @@ AirPlaySource::Pending AirPlaySource::serveConnection(Pending pending) {
       if (hasSeq) conn.jitter.flush(seq);
     }
     conn.recording.store(true);
+    // paused_ is left alone: RECORD never resumes playback, only setPaused(false) does.
+    // iOS may only advertise its DACP service by now: give resolution a fresh budget.
+    dacp_.refresh();
     updateStatus([](AirPlayStatus& st) { st.playing = true; });
     if (active_.load()) pipe_.requestFlush();
   };
@@ -723,10 +740,17 @@ AirPlaySource::Pending AirPlaySource::serveConnection(Pending pending) {
     }
     setCover(std::move(rgba));
   };
-  cb.onVolume = [this](float db) { gain_.store(gainFromDb(db)); };
+  // cb.onVolume deliberately left unset: the sender's volume slider is ignored
+  // (fixed unity digital PCM, like Spotify), but RaopSession still answers
+  // SET_PARAMETER volume with 200 OK so the sender stays happy.
   cb.onTeardown = [this, &conn]() {
     conn.recording.store(false);
+    dacp_.clearSession();  // fires onReady(false): canSkip drops with it
     updateStatus([](AirPlayStatus& st) { st.playing = false; });
+  };
+  // The DACP identity of the sender. Its port comes from mDNS, or from the test override.
+  cb.onDacp = [this, &conn](const std::string& dacpId, const std::string& activeRemote) {
+    dacp_.setSession(conn.peerNet, dacpId, activeRemote, cfg_.dacpPortOverride);
   };
 
   ap::RaopSession session(sc, std::move(cb));
@@ -782,6 +806,7 @@ AirPlaySource::Pending AirPlaySource::serveConnection(Pending pending) {
 
   ::close(fd);
   conn.closeUdp();
+  dacp_.clearSession();  // no remote control once this sender is gone (or superseded)
   if (conn.announced) resetConnection();
   return next;
 }
@@ -908,7 +933,6 @@ void AirPlaySource::emit(Conn& c, std::vector<int16_t>& pcm) {
   // Gated: while inactive or paused the decoded audio is dropped, never queued.
   if (pcm.empty() || !active_.load() || paused_.load()) return;
   if (!validSourceFormat(c.sourceRate, c.channels)) return;
-  applyGain(pcm, gain_.load());
   std::vector<int16_t> out;
   if (c.resampler) {
     out = resampleTo48k(*c.resampler, c.sourceRate, pcm);

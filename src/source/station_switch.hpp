@@ -15,12 +15,14 @@
 // onDlnaCover from whoever feeds the renderer. This class stays decoupled from the DLNA
 // renderer itself: it only sees a controllable, an active flag and the state below.
 // The AirPlay input follows the same shape through showAirPlay, fed by onAirPlayState /
-// onAirPlayCover from whoever feeds the receiver. This class stays decoupled from the
-// AirPlay receiver itself: it only sees an active flag and the state below.
+// onAirPlayCover from whoever feeds the receiver. This class sees the receiver only as a
+// Controllable (next, previous, pause go to the sender), an active flag and the state below;
+// Skip is offered while the sender is playing and canSkip (its remote-control link is up).
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,8 +38,11 @@ namespace sr {
 
 class StationSwitch final : public Controllable {
  public:
+  // The make-up gain of each input kind: Spotify, the music (Files and DLNA), and AirPlay.
   struct Gains {
-    float spotifyDb = 6.0f, musicDb = 0.0f;
+    float spotifyDb = 6.0f;
+    float musicDb = 0.0f;
+    float airplayDb = 6.0f;
   };
   // Whoever shows the station in the game (NativeSink). Any may be empty.
   struct Display {
@@ -65,6 +70,7 @@ class StationSwitch final : public Controllable {
     std::string title;
     std::string artist;
     std::string album;
+    bool canSkip = false;  // the sender takes remote commands (DACP): Skip is offered while playing
   };
   StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipeline& pipe, std::vector<MetadataSink*> outs,
                 Display display, Gains gains, std::string spotifyCoverPath);
@@ -94,9 +100,12 @@ class StationSwitch final : public Controllable {
     std::lock_guard<std::mutex> lk(mx_);
     return cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isDlna();
   }
-  // The AirPlay receiver's active flag (receives true exactly while an AirPlay folder is
-  // current). deviceName is shown in "pick ..." while waiting. Set before start(), like setDlna.
-  void setAirPlay(std::function<void(bool)> setActive, std::string deviceName = "Radio 305");
+  // The AirPlay receiver's controls (next/previous/pause go to the sender), its active flag
+  // (receives true exactly while an AirPlay folder is current), and the name shown in
+  // "pick ..." while waiting. Pass nullptr, nullptr to unbind (before the receiver is destroyed).
+  // Set before start(), like setDlna; may also be called live.
+  void setAirPlay(Controllable* control, std::function<void(bool)> setActive,
+                  std::string displayName = "AirPlay");
   void onAirPlayState(const AirPlayInfo& info);                 // the receiver's playback state
   void onAirPlayCover(const CoverImage& rgba);                  // its current picture (empty = none)
   bool airPlayActive() const {
@@ -108,6 +117,9 @@ class StationSwitch final : public Controllable {
   // FilePlayer's track callback.
   void onFileTrack(const NowPlaying& np);
 
+  // Thread-safety: the public calls below may be made from any thread (the wheel, the settings
+  // worker, the receivers' sessions). Lock order: ctlMx_, then mx_; the AirPlay receiver is
+  // only called with mx_ released, since its callbacks re-enter onAirPlayState (takes mx_).
   void start(int k);  // the folder to start on (no Spotify pause/flush)
   // Switch to folder index: false if out of bounds, its input is disabled, or it is an
   // empty Files folder (as nextFolder skips them); true if selected, or already active.
@@ -119,9 +131,11 @@ class StationSwitch final : public Controllable {
   void setInputEnabled(FolderKind kind, bool on);
   bool inputEnabled(FolderKind kind) const;
   size_t enabledFolderCount() const;  // folders that could be entered right now
-  // The make-up gains (live-changeable): each clamped to [-24, 18] dB; the active input's
-  // gain is applied at once.
-  void setGains(float spotifyDb, float musicDb);
+  // The make-up gains (live-changeable): each clamped to [-24, 18] dB; a NaN leaves that input's
+  // gain as it is. The active input's gain is applied at once. The AirPlay gain defaults to NaN,
+  // so two-argument callers change Spotify and the music only.
+  void setGains(float spotifyDb, float musicDb,
+                float airplayDb = std::numeric_limits<float>::quiet_NaN());
   size_t activeFolder() const;
   int folder() const {
     std::lock_guard<std::mutex> lk(mx_);
@@ -153,12 +167,26 @@ class StationSwitch final : public Controllable {
   void showSpotify(bool force);  // mx_ held, the Spotify input on
   void showDlna(bool force);     // mx_ held, the DLNA input on
   void showAirPlay(bool force);  // mx_ held, the AirPlay input on
+  // The *Locked bodies of the public calls: mx_ held, ctlMx_ held by the caller. AirPlay pauses
+  // they need are queued in airPlayQueue_ and drained by the caller after mx_ is released.
+  void startLocked(int k);
+  bool selectFolderLocked(size_t index);
+  void nextFolderLocked();
+  void setInputEnabledLocked(FolderKind kind, bool on);
+  void setPausedLocked(bool p);
+  // mx_ held: the AirPlay input is being left. inputOff (the input itself is disabled): the sender
+  // is not paused, and no resume is armed.
+  void pauseAirPlayForLeaveLocked(bool inputOff);
+  void drainAirPlay(std::vector<bool>& pauses);          // ctlMx_ held, mx_ released
   bool kindEnabledLocked(FolderKind kind) const;          // mx_ held
   bool folderEligibleLocked(size_t i) const;              // mx_ held: kind on and able to play
   int firstEligibleLocked() const;                        // mx_ held: -1 when none is eligible
   int nextEligibleLocked() const;                         // mx_ held: next after cur_ (first when idle)
-  void enterIdleLocked();                                 // mx_ held: silent idle, cur_ = -1
-  void switchLocked(int k);                               // mx_ held: k eligible, enter it (pause/flush/remember)
+  // mx_ held: silent idle, cur_ = -1. airPlayOff: the AirPlay input is being disabled, so the
+  // sender is left playing (see pauseAirPlayForLeaveLocked).
+  void enterIdleLocked(bool airPlayOff = false);
+  // mx_ held: k eligible, enter it (pause/flush/remember). airPlayOff as for enterIdleLocked.
+  void switchLocked(int k, bool airPlayOff = false);
   void runArt();  // the songs' embedded covers, off the audio threads (latest song wins)
 
   const MusicLibrary& lib_;
@@ -171,6 +199,9 @@ class StationSwitch final : public Controllable {
   std::string spotifyCoverPath_;
   SpotifyMeta spotifyMeta_{*this};
 
+  // Taken before mx_ by every public call that can reach the AirPlay receiver. It also keeps
+  // airPlay_ alive for the call: setAirPlay(nullptr, nullptr) waits for an in-flight call.
+  std::mutex ctlMx_;
   mutable std::mutex mx_;
   int cur_ = 0;  // -1 = silent idle (allDisabled_, no folder entered)
   bool enabled_[4] = {true, true, true, true};  // by FolderKind (Files, Spotify, Dlna, AirPlay), under mx_
@@ -181,10 +212,13 @@ class StationSwitch final : public Controllable {
   std::string dlnaDeviceName_ = "Radio 305";
   DlnaInfo dlnaInfo_;
   std::vector<uint8_t> dlnaCover_;
+  Controllable* airPlay_ = nullptr;        // written under ctlMx_ and mx_, read under ctlMx_
   std::function<void(bool)> airPlaySetActive_;
-  std::string airPlayDeviceName_ = "Radio 305";
+  std::string airPlayDeviceName_ = "AirPlay";
   AirPlayInfo airPlayInfo_;
   CoverImage airPlayCover_;
+  bool resumeAirPlay_ = false;             // mx_: we paused the sender on the way out; resume on return
+  std::vector<bool> airPlayQueue_;         // mx_: setPaused values for airPlay_, sent after mx_ is released
   std::atomic<bool>* netMuted_ = nullptr;
   bool userPaused_ = false;      // setPaused(true)
   bool spotifyPlaying_ = false;  // Soloist's last playback_state

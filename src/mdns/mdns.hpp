@@ -5,12 +5,51 @@
 // gratuitous-announce/byebye packets, parses incoming queries, and builds
 // responses. Pure bytes in/out (DNS wire format, RFC 1035); the caller owns
 // the sockets (multicast 224.0.0.251:5353) and threads.
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace sr::mdns {
+
+constexpr uint16_t kTypeA = 1;
+constexpr uint16_t kTypePtr = 12;
+constexpr uint16_t kTypeTxt = 16;
+constexpr uint16_t kTypeSrv = 33;
+
+struct SrvRecord {
+  std::string name;
+  std::string target;
+  uint16_t port = 0;
+  uint32_t ttl = 0;
+};
+
+struct ARecord {
+  std::string name;
+  std::array<uint8_t, 4> ip{};
+  uint32_t ttl = 0;
+};
+
+struct ParsedResponse {
+  std::vector<SrvRecord> srvs;
+  std::vector<ARecord> addrs;
+};
+
+// ASCII case-insensitive comparison, ignoring one optional trailing '.'.
+bool dnsNameEquals(std::string_view a, std::string_view b);
+
+// Build a one-question mDNS query packet. Returns {} if the name is
+// invalid or empty, a label exceeds 63 bytes, or the encoded name would
+// exceed 255 bytes. The QCLASS is IN, with the unicast-response bit
+// (0x8000) set when unicastResponse is true.
+std::vector<uint8_t> buildQuery(std::string_view qname, uint16_t qtype,
+                                bool unicastResponse = false);
+
+// Parse a response packet (QR bit set), extracting SRV and A records
+// from the answer, authority, and additional sections. Malformed or
+// truncated records stop the walk; records already collected are kept.
+ParsedResponse parseResponse(const uint8_t* pkt, size_t len);
 
 struct Service {
   std::string instance;       // "MyBox" (human-visible)

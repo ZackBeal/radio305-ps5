@@ -36,6 +36,7 @@ volume=100
 # Spotify is mastered quieter than GTA's stations: +6 dB with a peak limiter
 boost_db=6
 music_boost_db=0
+airplay_boost_db=6
 
 # ---- the wheel ----
 wheel_hint=1

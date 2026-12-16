@@ -14,6 +14,15 @@
 
 namespace sr {
 
+namespace {
+// The make-up gain an input plays with: Spotify, AirPlay, or the music (Files and DLNA).
+float gainFor(const MusicFolder& f, const StationSwitch::Gains& g) {
+  if (f.isSpotify()) return g.spotifyDb;
+  if (f.isAirPlay()) return g.airplayDb;
+  return g.musicDb;
+}
+}  // namespace
+
 StationSwitch::StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipeline& pipe,
                              std::vector<MetadataSink*> outs, Display display, Gains gains,
                              std::string spotifyCoverPath)
@@ -148,10 +157,16 @@ void StationSwitch::onDlnaCover(const std::vector<uint8_t>& rgba) {
   if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isDlna() && rgba.empty()) showDlna(true);  // back to the fallback picture
 }
 
-void StationSwitch::setAirPlay(std::function<void(bool)> setActive, std::string deviceName) {
+void StationSwitch::setAirPlay(Controllable* control, std::function<void(bool)> setActive, std::string displayName) {
+  std::lock_guard<std::mutex> ctl(ctlMx_);  // waits out an in-flight call on the old receiver
   std::lock_guard<std::mutex> lk(mx_);
+  airPlay_ = control;
   airPlaySetActive_ = std::move(setActive);
-  airPlayDeviceName_ = deviceName.empty() ? "Radio 305" : std::move(deviceName);
+  airPlayDeviceName_ = displayName.empty() ? "AirPlay" : std::move(displayName);
+  if (!control) {  // unbound: nothing left to resume, nothing queued for it
+    resumeAirPlay_ = false;
+    airPlayQueue_.clear();
+  }
   // Called under mx_ like the display callbacks: the receiver's setActive only records the
   // flag (an atomic on its side), so it cannot re-enter here.
   if (airPlaySetActive_)
@@ -159,9 +174,12 @@ void StationSwitch::setAirPlay(std::function<void(bool)> setActive, std::string 
 }
 
 // ---- AirPlay side: cached always, shown only while an AirPlay folder is tuned ----
+// Called from the receiver's callbacks, possibly re-entrantly from a call we made into it:
+// it takes mx_ only, and never ctlMx_.
 void StationSwitch::onAirPlayState(const AirPlayInfo& info) {
   std::lock_guard<std::mutex> lk(mx_);
   airPlayInfo_ = info;
+  if (!info.connected) resumeAirPlay_ = false;  // a sender that left has nothing to resume
   if (!info.playing && !info.paused) airPlayCover_.clear();  // idle again: its picture goes with it
   if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isAirPlay()) {
     for (auto* m : outs_) m->onPlaybackState(info.playing && !info.paused);
@@ -274,7 +292,8 @@ void StationSwitch::showAirPlay(bool force) {
   }
   if (display_.setName && (force || name != shownName_)) display_.setName(name);
   shownName_ = name;
-  if (display_.setSkippable) display_.setSkippable(false);
+  // Skip only while the sender is playing and takes remote commands (DACP ready).
+  if (display_.setSkippable) display_.setSkippable(airPlayInfo_.playing && airPlayInfo_.canSkip);
   const std::string text = np.title + "\n" + np.artist;
   if (force || text != shownText_)
     for (auto* m : outs_) m->onNowPlaying(np);
@@ -301,6 +320,29 @@ void StationSwitch::onFileTrack(const NowPlaying& np) {
     }
     artCv_.notify_one();
   }
+}
+
+// ---- AirPlay controls: called with mx_ held (the queue) and without it (the calls) ----
+void StationSwitch::pauseAirPlayForLeaveLocked(bool inputOff) {
+  // The AirPlay input itself is being disabled: the sender keeps playing, and the session is
+  // torn down by the receiver's owner. Nothing is armed to resume.
+  if (inputOff) {
+    resumeAirPlay_ = false;
+    return;
+  }
+  // Only a sender that is playing and takes remote commands is paused: the listener is leaving
+  // its audio, and it resumes when they come back (enter). Not if it is already paused.
+  if (!airPlay_ || !airPlayInfo_.connected || !airPlayInfo_.playing || airPlayInfo_.paused || !airPlayInfo_.canSkip)
+    return;
+  airPlayQueue_.push_back(true);
+  resumeAirPlay_ = true;
+}
+
+void StationSwitch::drainAirPlay(std::vector<bool>& pauses) {
+  // Called with ctlMx_ held and mx_ released: the receiver's callbacks re-enter onAirPlayState.
+  Controllable* ap = airPlay_;
+  for (const bool p : pauses)
+    if (ap) ap->setPaused(p);
 }
 
 // ---- switching ----
@@ -337,7 +379,7 @@ int StationSwitch::nextEligibleLocked() const {
   return -1;
 }
 
-void StationSwitch::enterIdleLocked() {
+void StationSwitch::enterIdleLocked(bool airPlayOff) {
   // Stop whichever input is being left, then silence everything: this is the clean
   // state when no input is enabled (or none has anything to play).
   if (cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isSpotify() && spotifyPlaying_ &&
@@ -347,6 +389,8 @@ void StationSwitch::enterIdleLocked() {
   }
   files_.activate(-1);  // stop the file player (also the Files way out)
   if (dlnaSetActive_) dlnaSetActive_(false);
+  if (cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isAirPlay())
+    pauseAirPlayForLeaveLocked(airPlayOff);
   if (airPlaySetActive_) airPlaySetActive_(false);
   if (netMuted_) *netMuted_ = true;
   pipe_.requestFlush();  // the old folder's buffered audio must not play under the idle label
@@ -365,10 +409,12 @@ void StationSwitch::enterIdleLocked() {
   shownPic_ = 1;
 }
 
-void StationSwitch::switchLocked(int k) {
+void StationSwitch::switchLocked(int k, bool airPlayOff) {
   if (k < 0 || size_t(k) >= lib_.folders().size()) return;
   const bool wasSpotify =
       cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isSpotify();
+  const bool wasAirPlay =
+      cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isAirPlay();
   const std::string from =
       cur_ >= 0 && size_t(cur_) < lib_.folders().size() ? lib_.folders()[size_t(cur_)].shown : "";
   logf("radio: folder %d \"%s\" -> %d \"%s\"", cur_, from.c_str(), k, lib_.folders()[size_t(k)].shown.c_str());
@@ -376,6 +422,7 @@ void StationSwitch::switchLocked(int k) {
     spotify_->setPaused(true);
     resumeSpotify_ = true;
   }
+  if (wasAirPlay) pauseAirPlayForLeaveLocked(airPlayOff);
   pipe_.requestFlush();  // the old folder's buffered audio must not play under the new name
   enter(k, true);
   if (!rememberPath_.empty())
@@ -393,7 +440,7 @@ void StationSwitch::enter(int k, bool announce) {
   const MusicFolder& f = lib_.folders()[size_t(k)];
   cur_ = k;
   allDisabled_ = false;
-  if (display_.setBoostDb) display_.setBoostDb(f.isSpotify() ? gains_.spotifyDb : gains_.musicDb);
+  if (display_.setBoostDb) display_.setBoostDb(gainFor(f, gains_));
   if (f.isSpotify()) {
     files_.activate(-1);
     if (dlnaSetActive_) dlnaSetActive_(false);
@@ -418,6 +465,16 @@ void StationSwitch::enter(int k, bool announce) {
     if (netMuted_) *netMuted_ = true;
     if (dlnaSetActive_) dlnaSetActive_(false);
     if (airPlaySetActive_) airPlaySetActive_(true);
+    // The sender's pause follows the wheel. With the wheel paused it is held paused, even
+    // across a sender that reconnected. Otherwise a pause left on the sender is cleared: we
+    // paused it on the way out, or a local pause outlived an earlier session. DACP is a no-op
+    // while disconnected, so a leftover pause is cleared locally then.
+    if (userPaused_) {
+      if (airPlay_) airPlayQueue_.push_back(true);
+    } else if (airPlay_ && (airPlayInfo_.paused || (resumeAirPlay_ && airPlayInfo_.connected))) {
+      airPlayQueue_.push_back(false);
+    }
+    resumeAirPlay_ = false;
     shownPic_ = 0;
     if (announce) showAirPlay(true);  // what the receiver is playing, or "Waiting for AirPlay"
   } else {
@@ -437,7 +494,17 @@ void StationSwitch::enter(int k, bool announce) {
 }
 
 void StationSwitch::start(int k) {
-  std::lock_guard<std::mutex> lk(mx_);
+  std::lock_guard<std::mutex> ctl(ctlMx_);
+  std::vector<bool> pauses;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    startLocked(k);
+    pauses.swap(airPlayQueue_);
+  }
+  drainAirPlay(pauses);
+}
+
+void StationSwitch::startLocked(int k) {
   if (k < 0 || size_t(k) >= lib_.folders().size()) k = 0;
   if (folderEligibleLocked(size_t(k))) {
     enter(k, true);  // the requested folder (no Spotify pause/flush, as before)
@@ -450,13 +517,14 @@ void StationSwitch::start(int k) {
     enterIdleLocked();  // nothing eligible: clean silent idle
 }
 
-void StationSwitch::setGains(float spotifyDb, float musicDb) {
+void StationSwitch::setGains(float spotifyDb, float musicDb, float airplayDb) {
   std::lock_guard<std::mutex> lk(mx_);
   if (!std::isnan(spotifyDb)) gains_.spotifyDb = std::clamp(spotifyDb, -24.0f, 18.0f);
   if (!std::isnan(musicDb)) gains_.musicDb = std::clamp(musicDb, -24.0f, 18.0f);
+  if (!std::isnan(airplayDb)) gains_.airplayDb = std::clamp(airplayDb, -24.0f, 18.0f);
   // Apply the active input's gain at once (the display forwards it to the leveler).
   if (display_.setBoostDb && cur_ >= 0 && size_t(cur_) < lib_.folders().size())
-    display_.setBoostDb(lib_.folders()[size_t(cur_)].isSpotify() ? gains_.spotifyDb : gains_.musicDb);
+    display_.setBoostDb(gainFor(lib_.folders()[size_t(cur_)], gains_));
 }
 
 size_t StationSwitch::activeFolder() const {
@@ -465,7 +533,19 @@ size_t StationSwitch::activeFolder() const {
 }
 
 bool StationSwitch::selectFolder(size_t index) {
-  std::lock_guard<std::mutex> lk(mx_);
+  std::lock_guard<std::mutex> ctl(ctlMx_);
+  std::vector<bool> pauses;
+  bool ok = false;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    ok = selectFolderLocked(index);
+    pauses.swap(airPlayQueue_);
+  }
+  drainAirPlay(pauses);
+  return ok;
+}
+
+bool StationSwitch::selectFolderLocked(size_t index) {
   if (index >= lib_.folders().size()) return false;
   const int k = int(index);
   if (k == cur_) return true;
@@ -475,7 +555,17 @@ bool StationSwitch::selectFolder(size_t index) {
 }
 
 void StationSwitch::nextFolder() {
-  std::lock_guard<std::mutex> lk(mx_);
+  std::lock_guard<std::mutex> ctl(ctlMx_);
+  std::vector<bool> pauses;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    nextFolderLocked();
+    pauses.swap(airPlayQueue_);
+  }
+  drainAirPlay(pauses);
+}
+
+void StationSwitch::nextFolderLocked() {
   const int k = nextEligibleLocked();  // skips disabled inputs and empty Files folders
   if (k >= 0)
     switchLocked(k);
@@ -499,7 +589,17 @@ size_t StationSwitch::enabledFolderCount() const {
 }
 
 void StationSwitch::setInputEnabled(FolderKind kind, bool on) {
-  std::lock_guard<std::mutex> lk(mx_);
+  std::lock_guard<std::mutex> ctl(ctlMx_);
+  std::vector<bool> pauses;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    setInputEnabledLocked(kind, on);
+    pauses.swap(airPlayQueue_);
+  }
+  drainAirPlay(pauses);
+}
+
+void StationSwitch::setInputEnabledLocked(FolderKind kind, bool on) {
   if (size_t(kind) >= 4) return;
   enabled_[size_t(kind)] = on;
   if (cur_ < 0) {
@@ -516,35 +616,63 @@ void StationSwitch::setInputEnabled(FolderKind kind, bool on) {
   if (lib_.folders()[size_t(cur_)].kind != kind) return;  // leaving a different input: unaffected
   // The active input was disabled: enter() on the next eligible folder stops the old
   // input (Spotify paused in switchLocked, DLNA/AirPlay deactivated, files deactivated
-  // there), or there is none left and silent idle stops it instead.
+  // there), or there is none left and silent idle stops it instead. Disabling AirPlay
+  // itself leaves its sender playing (the receiver's owner tears the session down).
+  const bool airPlayOff = kind == FolderKind::AirPlay;
   const int k = nextEligibleLocked();
   if (k >= 0)
-    switchLocked(k);
+    switchLocked(k, airPlayOff);
   else
-    enterIdleLocked();
+    enterIdleLocked(airPlayOff);
 }
 
 void StationSwitch::next() {
-  std::lock_guard<std::mutex> lk(mx_);
-  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to skip in
-  if (lib_.folders()[size_t(cur_)].isSpotify()) {
-    if (spotify_) spotify_->next();
-  } else if (!lib_.folders()[size_t(cur_)].isDlna() && !lib_.folders()[size_t(cur_)].isAirPlay()) {
-    // DLNA/AirPlay: transport is the casting app's (or the sending device's)
-    files_.next();
+  std::lock_guard<std::mutex> ctl(ctlMx_);
+  Controllable* forward = nullptr;  // the receiver: called once mx_ is released
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to skip in
+    if (lib_.folders()[size_t(cur_)].isSpotify()) {
+      if (spotify_) spotify_->next();
+    } else if (lib_.folders()[size_t(cur_)].isAirPlay()) {
+      // Only while the sender is connected and takes remote commands (DACP): else nothing answers.
+      if (airPlayInfo_.connected && airPlayInfo_.canSkip) forward = airPlay_;  // the sender's "nextitem"
+    } else if (!lib_.folders()[size_t(cur_)].isDlna()) {
+      // DLNA: transport is the casting app's
+      files_.next();
+    }
   }
+  if (forward) forward->next();
 }
 void StationSwitch::previous() {
-  std::lock_guard<std::mutex> lk(mx_);
-  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to skip in
-  if (lib_.folders()[size_t(cur_)].isSpotify()) {
-    if (spotify_) spotify_->previous();
-  } else if (!lib_.folders()[size_t(cur_)].isDlna() && !lib_.folders()[size_t(cur_)].isAirPlay()) {
-    files_.previous();
+  std::lock_guard<std::mutex> ctl(ctlMx_);
+  Controllable* forward = nullptr;  // the receiver: called once mx_ is released
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to skip in
+    if (lib_.folders()[size_t(cur_)].isSpotify()) {
+      if (spotify_) spotify_->previous();
+    } else if (lib_.folders()[size_t(cur_)].isAirPlay()) {
+      // Only while the sender is connected and takes remote commands (DACP): else nothing answers.
+      if (airPlayInfo_.connected && airPlayInfo_.canSkip) forward = airPlay_;  // the sender's "previtem"
+    } else if (!lib_.folders()[size_t(cur_)].isDlna()) {
+      files_.previous();
+    }
   }
+  if (forward) forward->previous();
 }
 void StationSwitch::setPaused(bool p) {
-  std::lock_guard<std::mutex> lk(mx_);
+  std::lock_guard<std::mutex> ctl(ctlMx_);
+  std::vector<bool> pauses;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    setPausedLocked(p);
+    pauses.swap(airPlayQueue_);
+  }
+  drainAirPlay(pauses);
+}
+
+void StationSwitch::setPausedLocked(bool p) {
   userPaused_ = p;  // remembered even in silent idle, and applied when an input is entered
   if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;
   if (lib_.folders()[size_t(cur_)].isSpotify()) {
@@ -553,7 +681,8 @@ void StationSwitch::setPaused(bool p) {
     if (dlna_) dlna_->setPaused(p);
     showDlna(false);
   } else if (lib_.folders()[size_t(cur_)].isAirPlay()) {
-    showAirPlay(false);  // transport is the sending device's; the wheel pause only names it
+    showAirPlay(false);  // the wheel's pause names it; the sender is paused after mx_ is released
+    airPlayQueue_.push_back(p);
   } else {
     files_.setPaused(p);
   }

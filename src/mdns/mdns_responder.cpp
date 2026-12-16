@@ -53,6 +53,35 @@ MdnsResponder::~MdnsResponder() {
   stop();
 }
 
+void MdnsResponder::setResponseCallback(ResponseFn cb) {
+  std::lock_guard<std::mutex> cbLock(cbMu_);
+  responseCb_ = std::move(cb);
+}
+
+bool MdnsResponder::sendQuery(const std::vector<uint8_t>& pkt, uint32_t unicastIpNet,
+                              uint16_t port) {
+  if (pkt.empty()) return false;
+  // Hold fdMu_ across the send so stop() cannot close (and the OS cannot
+  // reuse) fd_ underneath us.
+  std::lock_guard<std::mutex> fdLock(fdMu_);
+  if (fd_ < 0) return false;
+  uint16_t targetPort = port;
+  if (targetPort == 0) targetPort = cfg_.mdnsPort;
+  if (targetPort == 0) targetPort = boundPort_.load();
+  if (targetPort == 0) targetPort = kMdnsPort;
+  sockaddr_in dest{};
+  dest.sin_family = AF_INET;
+  dest.sin_port = htons(targetPort);  // no :: prefix: htons is a macro on PS5
+  if (unicastIpNet == 0) {
+    dest.sin_addr.s_addr = htonl(0xE00000FBu);  // 224.0.0.251
+  } else {
+    dest.sin_addr.s_addr = unicastIpNet;  // already network byte order
+  }
+  const ssize_t sent = ::sendto(fd_, pkt.data(), pkt.size(), 0,
+                                reinterpret_cast<const sockaddr*>(&dest), sizeof dest);
+  return sent == static_cast<ssize_t>(pkt.size());
+}
+
 bool MdnsResponder::start(const Config& cfg) {
   std::lock_guard<std::mutex> lifecycleLock(lifecycleMu_);
   if (running_.load()) return true;
@@ -71,9 +100,12 @@ bool MdnsResponder::start(const Config& cfg) {
       return false;
     }
     thread_.join();
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
+    {
+      std::lock_guard<std::mutex> fdLock(fdMu_);
+      if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+      }
     }
     boundPort_.store(0);
   }
@@ -137,7 +169,12 @@ bool MdnsResponder::start(const Config& cfg) {
   }
 
   cfg_ = cfg;
-  fd_ = fd;
+  {
+    // Publish fd_ under fdMu_ only after cfg_ is fully assigned, so a
+    // concurrent sendQuery() either sees fd_ < 0 or sees a complete cfg_.
+    std::lock_guard<std::mutex> fdLock(fdMu_);
+    fd_ = fd;
+  }
   boundPort_.store(port);
   stopping_.store(false);
   running_.store(true);
@@ -147,7 +184,10 @@ bool MdnsResponder::start(const Config& cfg) {
     logf("mdns: responder thread creation failed: %s", std::strerror(errno));
     running_.store(false);
     boundPort_.store(0);
-    fd_ = -1;
+    {
+      std::lock_guard<std::mutex> fdLock(fdMu_);
+      if (fd_ == fd) fd_ = -1;
+    }
     ::close(fd);
     return false;
   }
@@ -175,11 +215,16 @@ void MdnsResponder::stop() {
   if (thread_.joinable()) thread_.join();
   running_.store(false);
 
-  if (fd_ >= 0) {
-    const std::vector<uint8_t> bye = byebyePacket(cfg_.service);
-    if (!bye.empty()) sendPacket(fd_, bye, multicastDest(cfg_));
-    ::close(fd_);
-    fd_ = -1;
+  {
+    // Hold fdMu_ across the byebye send and the close so a concurrent
+    // sendQuery() cannot send on a closing (or just-reused) descriptor.
+    std::lock_guard<std::mutex> fdLock(fdMu_);
+    if (fd_ >= 0) {
+      const std::vector<uint8_t> bye = byebyePacket(cfg_.service);
+      if (!bye.empty()) sendPacket(fd_, bye, multicastDest(cfg_));
+      ::close(fd_);
+      fd_ = -1;
+    }
   }
   boundPort_.store(0);
 }
@@ -225,14 +270,25 @@ void MdnsResponder::run() {
       const ssize_t n = ::recvfrom(fd, buf.data(), buf.size(), 0,
                                    reinterpret_cast<sockaddr*>(&from), &fromLen);
       if (n > 0) {
-        const auto questions =
-            incomingQuestions(buf.data(), static_cast<size_t>(n));
-        for (const std::string& question : questions) {
-          const std::vector<uint8_t> reply = respondTo(cfg_.service, question);
-          if (reply.empty()) continue;
-          // Multicast mode answers the group; unicast/test mode (no group
-          // join) answers the sender directly so a local querier sees it.
-          sendPacket(fd, reply, cfg_.joinMulticast ? mcast : from);
+        if (static_cast<size_t>(n) >= 12 && (buf[2] & 0x80) != 0) {
+          // A response packet: hand it to the callback (copied under
+          // cbMu_, invoked outside the lock) instead of dropping it.
+          ResponseFn cb;
+          {
+            std::lock_guard<std::mutex> cbLock(cbMu_);
+            cb = responseCb_;
+          }
+          if (cb) cb(buf.data(), static_cast<size_t>(n), from.sin_addr.s_addr);
+        } else {
+          const auto questions =
+              incomingQuestions(buf.data(), static_cast<size_t>(n));
+          for (const std::string& question : questions) {
+            const std::vector<uint8_t> reply = respondTo(cfg_.service, question);
+            if (reply.empty()) continue;
+            // Multicast mode answers the group; unicast/test mode (no group
+            // join) answers the sender directly so a local querier sees it.
+            sendPacket(fd, reply, cfg_.joinMulticast ? mcast : from);
+          }
         }
       }
     }

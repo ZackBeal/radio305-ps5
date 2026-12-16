@@ -403,7 +403,7 @@ sr::SettingsAddrs makeAddrs() {
 }
 sr::SettingsValues initialValues() {
   sr::SettingsValues v;
-  v.volume = 80; v.boostDb = 3; v.musicBoostDb = -2;
+  v.volume = 80; v.boostDb = 3; v.musicBoostDb = -2; v.airplayBoostDb = 5;
   v.spotifyInput = true; v.localInput = true; v.dlnaInput = false; v.airplayInput = false;
   v.wheelIcon = true; v.wheelHint = true; v.liveLabel = 2; v.coverSource = 1;
   return v;
@@ -419,11 +419,12 @@ SettingsShared* sharedState() {
 }
 void setMgrHash(uint32_t h) { put32(kMgrOff + 0x22C, h); }
 uint64_t textSave(int i) { uint64_t v = 0; std::memcpy(&v, g_arena + kTextSaveOff + size_t(i) * 8, 8); return v; }
-const char* kTitles[11] = {"Radio Volume", "Spotify Gain (dB)", "Local Music Gain (dB)", "Spotify Input",
+const char* kTitles[12] = {"Radio Volume", "Spotify Gain (dB)", "Local Music Gain (dB)", "AirPlay Gain (dB)", "Spotify Input",
                            "Local Music Input", "DLNA Input", "AirPlay Input", "Online Covers", "Wheel Album Art",
                            "Wheel Button Hint", "Live Label Mode"};
-const char* kDescs[11] = {"Radio volume (0 to 100)", "Gain for Spotify playback in decibels",
+const char* kDescs[12] = {"Radio volume (0 to 100)", "Gain for Spotify playback in decibels",
                           "Gain for local music playback in decibels",
+                          "Gain for AirPlay playback in decibels",
                           "Enable Spotify via Soloist on Radio 305 (switch inputs on the radio wheel)",
                           "Enable local music folders on Radio 305 (switch inputs on the radio wheel)",
                           "Enable DLNA MediaRenderer casting on Radio 305 (default off)",
@@ -435,8 +436,8 @@ using TextFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 using QueryFn = const void* (*)(const void*, uint32_t);
 
 void checkRow0Attrs() {
-  CHECK(g_rows.size() == 11);
-  if (g_rows.size() != 11) return;
+  CHECK(g_rows.size() == 12);
+  if (g_rows.size() != 12) return;
   for (size_t i = 0; i < g_rows.size(); ++i) {
     const RecordedRow& r = g_rows[i];
     CHECK(r.shapeOk);
@@ -457,28 +458,28 @@ void checkRow0Attrs() {
   CHECK(d0->memberType == SR_TYPE_UINT32 && g_rows[0].widgetKind == SR_WIDGET_SLIDER);
   CHECK(g_rows[0].uMin == 0 && g_rows[0].uMax == 100 && g_rows[0].uStep == 5);
   CHECK(g_rows[0].attrPtr[SR_ATTR_SMIN] == nullptr);
-  const int gainRows[] = {1, 2};
+  const int gainRows[] = {1, 2, 3};
   for (int i : gainRows) {
     const auto* d = static_cast<const SettingsRowDesc*>(g_rows[size_t(i)].provider);
     CHECK(d->memberType == SR_TYPE_INT32 && g_rows[size_t(i)].widgetKind == SR_WIDGET_SLIDER);
     CHECK(g_rows[size_t(i)].sMin == -24 && g_rows[size_t(i)].sMax == 18 && g_rows[size_t(i)].sStep == 1);
     CHECK(g_rows[size_t(i)].attrPtr[SR_ATTR_UMIN] == nullptr);
   }
-  const int boolRows[] = {3, 4, 5, 6, 8, 9};
+  const int boolRows[] = {4, 5, 6, 7, 9, 10};
   for (int i : boolRows) {
     const auto* d = static_cast<const SettingsRowDesc*>(g_rows[size_t(i)].provider);
     CHECK(d->memberType == SR_TYPE_BOOL && g_rows[size_t(i)].widgetKind == SR_WIDGET_TOGGLE);
     CHECK(g_rows[size_t(i)].attrPtr[SR_ATTR_UMIN] == nullptr && g_rows[size_t(i)].attrPtr[SR_ATTR_SMIN] == nullptr);
   }
-  const int stepperRows[] = {7, 10};
+  const int stepperRows[] = {8, 11};
   for (int i : stepperRows) {
     const auto* d = static_cast<const SettingsRowDesc*>(g_rows[size_t(i)].provider);
     CHECK(d->memberType == SR_TYPE_UINT32 && g_rows[size_t(i)].widgetKind == SR_WIDGET_STEPPER);
     CHECK(g_rows[size_t(i)].uMin == 0 && g_rows[size_t(i)].uMax == 2 && g_rows[size_t(i)].uStep == 1);
     CHECK(g_rows[size_t(i)].attrPtr[SR_ATTR_SMIN] == nullptr);
   }
-  CHECK(g_rows[7].widgetAux == sr::SettingsMenu::joaat("R305_COVERS"));
-  CHECK(g_rows[10].widgetAux == sr::SettingsMenu::joaat("R305_LIVELABEL"));
+  CHECK(g_rows[8].widgetAux == sr::SettingsMenu::joaat("R305_COVERS"));
+  CHECK(g_rows[11].widgetAux == sr::SettingsMenu::joaat("R305_LIVELABEL"));
 }
 void populate(uint64_t tabVa, uint32_t tabHash, void* enumSource, void* enumDesc) {
   setMgrHash(tabHash);
@@ -520,7 +521,7 @@ void testRegisterPreservation() {
   populate4(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head, kArg3, kArg4);
   CHECK(g_stockTabCalls == 1 && g_stockTabAdder == enumSource && g_stockTabEnum == &chain.head &&
         g_stockTabArg3 == kArg3 && g_stockTabArg4 == kArg4);
-  CHECK(g_rows.size() == 11);
+  CHECK(g_rows.size() == 12);
   CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx));
   CHECK(g_lastAddRowCtx != enumSource);
   // text_lookup miss: all six SysV arg registers must survive the stub and the
@@ -573,7 +574,7 @@ void testReuseReattach() {
     chain.init(SR_SETTINGS_AUDIO_TAB_HASH, va(kMgrOff), fakeAddRowVa());
     populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
     CHECK(g_stockTabCalls == 1 && g_stockTabAdder == enumSource && g_stockTabEnum == &chain.head);
-    CHECK(g_rows.size() == 11);
+    CHECK(g_rows.size() == 12);
     CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx));
     CHECK(g_lastAddRowCtx != enumSource);
     const auto textCall = reinterpret_cast<TextFn>(reinterpret_cast<void*>(va(kTextLookupOff)));
@@ -645,7 +646,7 @@ void testChangedMaskIsolation() {
     CHECK(menu.step(300.0, live, out, &mask));
     CHECK(mask == sr::SettingsMenu::kChangedVolume);
     CHECK(out.volume == 42);
-    CHECK(out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
+    CHECK(out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb && out.airplayBoostDb == live.airplayBoostDb &&
           out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
           out.dlnaInput == live.dlnaInput && out.airplayInput == live.airplayInput &&
           out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
@@ -661,12 +662,12 @@ void testChangedMaskIsolation() {
     sharedState()->audioCalls = 1;  // step() only accepts game edits after Audio populate.
     sr::SettingsValues live = initialValues();
     sr::SettingsValues out = live;
-    sharedState()->values[5] = 1;
+    sharedState()->values[6] = 1;
     uint32_t mask = 0xFFFFFFFFu;
     CHECK(menu.step(400.0, live, out, &mask));
     CHECK(mask == sr::SettingsMenu::kChangedDlnaInput);
     CHECK(out.dlnaInput == true);
-    CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
+    CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb && out.airplayBoostDb == live.airplayBoostDb &&
           out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
           out.airplayInput == live.airplayInput && out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
           out.liveLabel == live.liveLabel && out.coverSource == live.coverSource);
@@ -681,12 +682,12 @@ void testChangedMaskIsolation() {
     sharedState()->audioCalls = 1;  // step() only accepts game edits after Audio populate.
     sr::SettingsValues live = initialValues();
     sr::SettingsValues out = live;
-    sharedState()->values[6] = 1;
+    sharedState()->values[7] = 1;
     uint32_t mask = 0xFFFFFFFFu;
     CHECK(menu.step(425.0, live, out, &mask));
     CHECK(mask == sr::SettingsMenu::kChangedAirPlayInput);
     CHECK(out.airplayInput == true);
-    CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
+    CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb && out.airplayBoostDb == live.airplayBoostDb &&
           out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
           out.dlnaInput == live.dlnaInput && out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
           out.liveLabel == live.liveLabel && out.coverSource == live.coverSource);
@@ -701,18 +702,101 @@ void testChangedMaskIsolation() {
     sharedState()->audioCalls = 1;  // step() only accepts game edits after Audio populate.
     sr::SettingsValues live = initialValues();
     sr::SettingsValues out = live;
-    sharedState()->values[7] = 2;
+    sharedState()->values[8] = 2;
     uint32_t mask = 0xFFFFFFFFu;
     CHECK(menu.step(450.0, live, out, &mask));
     CHECK(mask == sr::SettingsMenu::kChangedCoverSource);
     CHECK(out.coverSource == 2);
-    CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
+    CHECK(out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb && out.airplayBoostDb == live.airplayBoostDb &&
           out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
           out.dlnaInput == live.dlnaInput && out.airplayInput == live.airplayInput &&
           out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint &&
           out.liveLabel == live.liveLabel);
     menu.remove(false);
   }
+}
+
+// The AirPlay Gain (dB) slider on row 3: an in-range game edit reads back as is and sets only its
+// own mask bit; out-of-range edits clamp to [-24, 18] and the clamp is written back to the game;
+// a host value is written to the game and not reported; the row's bounds are -24..18 step 1.
+void testAirPlayGainSlider() {
+  setupArena(false);
+  LocalMemory local;
+  sr::SettingsMenu menu(local, va(kBlockOff), makeAddrs(), initialValues(), makeOpts());
+  CHECK(menu.install(false) && menu.status() == sr::SettingsMenu::Status::Active);
+  CHECK(sr::SettingsMenu::kChangedAirPlayBoostDb == (1u << 11));
+  CHECK(sharedState()->values[3] == 5);  // installed from the initial value
+  CHECK(sharedState()->rows[3].sMin == -24 && sharedState()->rows[3].sMax == 18 && sharedState()->rows[3].sStep == 1);
+  sharedState()->audioCalls = 1;  // step() only accepts game edits after Audio populate.
+  int32_t* vals = sharedState()->values;
+  sr::SettingsValues live = initialValues();
+  sr::SettingsValues out = live;
+  uint32_t mask = 0;
+  auto unchangedExceptAirPlayGain = [&]() {
+    return out.volume == live.volume && out.boostDb == live.boostDb && out.musicBoostDb == live.musicBoostDb &&
+           out.spotifyInput == live.spotifyInput && out.localInput == live.localInput &&
+           out.dlnaInput == live.dlnaInput && out.airplayInput == live.airplayInput &&
+           out.wheelIcon == live.wheelIcon && out.wheelHint == live.wheelHint && out.liveLabel == live.liveLabel &&
+           out.coverSource == live.coverSource;
+  };
+  // In range: -12 reads back as is, only this row's bit is set, the others are untouched.
+  const int32_t neg = -12;
+  std::memcpy(&vals[3], &neg, 4);
+  out = live;
+  CHECK(menu.step(700.0, live, out, &mask));
+  CHECK(mask == sr::SettingsMenu::kChangedAirPlayBoostDb && out.airplayBoostDb == -12 && unchangedExceptAirPlayGain());
+  live.airplayBoostDb = -12;  // what the settings handler stores
+  // Above the range: 999 clamps to 18 and the clamp is written back to the game.
+  const int32_t big = 999;
+  std::memcpy(&vals[3], &big, 4);
+  out = live;
+  mask = 0;
+  CHECK(menu.step(701.0, live, out, &mask));
+  CHECK(mask == sr::SettingsMenu::kChangedAirPlayBoostDb && out.airplayBoostDb == 18 && vals[3] == 18);
+  live.airplayBoostDb = 18;
+  // Below the range: -999 clamps to -24.
+  const int32_t small = -999;
+  std::memcpy(&vals[3], &small, 4);
+  out = live;
+  mask = 0;
+  CHECK(menu.step(702.0, live, out, &mask));
+  CHECK(mask == sr::SettingsMenu::kChangedAirPlayBoostDb && out.airplayBoostDb == -24 && vals[3] == -24);
+  live.airplayBoostDb = -24;
+  // Host-side change (from the Spotify or the wheel side): written to the game, not reported.
+  live.airplayBoostDb = 9;
+  out = live;
+  mask = 0xFFFFFFFFu;
+  CHECK(!menu.step(703.0, live, out, &mask) && mask == 0);
+  CHECK(vals[3] == 9 && out.airplayBoostDb == 9);
+  // The host value is now the game's: a later poll with nothing new changes nothing.
+  out = live;
+  mask = 0xFFFFFFFFu;
+  CHECK(!menu.step(704.0, live, out, &mask) && mask == 0 && vals[3] == 9);
+  menu.remove(false);
+}
+
+// Without online covers the Audio tab has 11 rows: the AirPlay gain is still the fourth one.
+void testNoCoversRowCount() {
+  setupArena(false);
+  LocalMemory local;
+  sr::SettingsMenuOptions opts = makeOpts();
+  opts.hasOnlineCovers = false;
+  sr::SettingsMenu menu(local, va(kBlockOff), makeAddrs(), initialValues(), opts);
+  CHECK(menu.install(false) && menu.status() == sr::SettingsMenu::Status::Active);
+  CHECK(sharedState()->rowCount == 11);
+  static uint8_t enumSourceBuf[16] = {};
+  void* enumSource = enumSourceBuf;
+  static FakeClosureChain chain;
+  resetCounters();
+  chain.init(SR_SETTINGS_AUDIO_TAB_HASH, va(kMgrOff), fakeAddRowVa());
+  populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
+  CHECK(g_rows.size() == 11);
+  if (g_rows.size() == 11) {
+    CHECK(g_rows[3].title == sr::SettingsMenu::joaat("AirPlay Gain (dB)"));
+    CHECK(g_rows[3].sMin == -24 && g_rows[3].sMax == 18 && g_rows[3].sStep == 1);
+    for (const RecordedRow& r : g_rows) CHECK(r.title != sr::SettingsMenu::joaat("Online Covers"));
+  }
+  menu.remove(false);
 }
 
 void testTeardownZeroGuard() {
@@ -735,11 +819,12 @@ void testTeardownZeroGuard() {
     out.wheelHint = true;
     out.liveLabel = 1;
     out.coverSource = 1;
+    out.airplayBoostDb = 11;
   };
   auto outUntouched = [&]() {
     return out.volume == 7 && out.boostDb == -7 && out.musicBoostDb == 9 && !out.spotifyInput && !out.localInput &&
            out.dlnaInput && out.airplayInput && out.wheelIcon && out.wheelHint && out.liveLabel == 1 &&
-           out.coverSource == 1;
+           out.coverSource == 1 && out.airplayBoostDb == 11;
   };
   // Before Audio populate (audioCalls == 0): zeroed values must not look like user edits.
   std::memset(sharedState()->values, 0, sizeof sharedState()->values);
@@ -780,7 +865,7 @@ void testUnmatchedCapture() {
     resetCounters();
     chain.init(SR_SETTINGS_AUDIO_TAB_HASH, va(kMgrOff), fakeAddRowVa());
     populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
-    CHECK(g_rows.size() == 11);
+    CHECK(g_rows.size() == 12);
     CHECK(sharedState()->audioCalls == 1 && sharedState()->unmatchedIdx == 0);
     CHECK(textCall(0x1111, 0xD00D1001u, 0x3333, 0x4444) == kStockSentinel);
     CHECK(sharedState()->unmatchedIdx == 1 && sharedState()->unmatchedRing[0] == 0xD00D1001u);
@@ -871,7 +956,7 @@ void testClosureChainGuard() {
   chain.init(SR_SETTINGS_AUDIO_TAB_HASH, mgrVa, addRowFnVa);
   populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
   CHECK(g_stockTabCalls == 1 && g_stockTabAdder == enumSource && g_stockTabEnum == &chain.head);
-  CHECK(g_rows.size() == 11);
+  CHECK(g_rows.size() == 12);
   CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx) && g_lastAddRowCtx != enumSource);
   // Wrong invoke: skip fakeAddRow, still call stock, and do not call the wrong fn.
   resetCounters();
@@ -921,7 +1006,7 @@ int runMain() {
     chain.init(SR_SETTINGS_AUDIO_TAB_HASH, mgrVa, fakeAddRowVa());
     populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
     CHECK(g_stockTabCalls == 1 && g_stockTabAdder == enumSource && g_stockTabEnum == &chain.head);
-    CHECK(g_rows.size() == 11);
+    CHECK(g_rows.size() == 12);
     CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx));
     CHECK(g_lastAddRowCtx != enumSource);
     if (!g_rows.empty())
@@ -965,7 +1050,7 @@ int runMain() {
       using Dtor = void (*)(void*);
       std::vector<std::pair<uint32_t, const char*>> want;
       want.push_back({sr::SettingsMenu::joaat("Radio 305"), "Radio 305"});
-      for (int i = 0; i < 11; ++i) {
+      for (int i = 0; i < 12; ++i) {
         want.push_back({sr::SettingsMenu::joaat(kTitles[i]), kTitles[i]});
         want.push_back({sr::SettingsMenu::joaat(kDescs[i]), kDescs[i]});
       }
@@ -1002,8 +1087,8 @@ int runMain() {
       int32_t* vals = sharedState()->values;
       auto slot = [&](int i) { return reinterpret_cast<uint8_t*>(&vals[i]); };
       // BOOL: a 1-byte GTA write turning Wheel Icon off.
-      *slot(8) = 0;
-      CHECK(menu.step(100.0, live, out) && out.wheelIcon == false && vals[8] == 0);
+      *slot(9) = 0;
+      CHECK(menu.step(100.0, live, out) && out.wheelIcon == false && vals[9] == 0);
       live.wheelIcon = false;
       // UINT32 out of range: 999 clamps to 100 and raw memory is clamped back.
       const int32_t v999 = 999;
@@ -1022,11 +1107,17 @@ int runMain() {
       out = live;
       CHECK(menu.step(103.0, live, out) && out.musicBoostDb == 18 && vals[2] == 18);
       live.musicBoostDb = 18;
+      // INT32 gain on the AirPlay row (index 3): a negative value in range reads back as is.
+      const int32_t airNeg = -9;
+      std::memcpy(slot(3), &airNeg, 4);
+      out = live;
+      CHECK(menu.step(103.5, live, out) && out.airplayBoostDb == -9 && vals[3] == -9);
+      live.airplayBoostDb = -9;
       // Host-side change: coverSource=2 is written back to the game slot, not reported.
       live.coverSource = 2;
       out = live; out.coverSource = -777;
       CHECK(!menu.step(104.0, live, out));
-      CHECK(vals[7] == 2 && out.coverSource == -777);
+      CHECK(vals[8] == 2 && out.coverSource == -777);
     }
     menu.remove(false);
     CHECK(menu.status() == sr::SettingsMenu::Status::Removed);
@@ -1049,7 +1140,7 @@ int runMain() {
     chain.init(SR_SETTINGS_AUDIO_TAB_HASH, mgrVa, fakeAddRowVa());
     populate(va(kTabPopulateOff), SR_SETTINGS_AUDIO_TAB_HASH, enumSource, &chain.head);
     CHECK(g_foreignTabCalls == 1 && g_foreignTabAdder == enumSource && g_foreignTabEnum == &chain.head);
-    CHECK(g_stockTabCalls == 1 && g_rows.size() == 11);
+    CHECK(g_stockTabCalls == 1 && g_rows.size() == 12);
     CHECK(g_lastAddRowCtx == static_cast<void*>(&chain.adderCtx) && g_lastAddRowCtx != enumSource);
     const uint32_t titleHash = sr::SettingsMenu::joaat(kTitles[0]);
     CHECK(textCall(1, titleHash, 3, 4) != 0 && g_foreignTextCalls == 0);  // hit: ours
@@ -1103,7 +1194,7 @@ int runMain() {
   }
   {
     setupArena(false);
-    put32(kPoolHdrOff + 0x10, 120);  // used 120 + 11 rows >= cap 128: pool full
+    put32(kPoolHdrOff + 0x10, 120);  // used 120 + 12 rows >= cap 128: pool full
     sr::SettingsMenu menu(local, blockVa, makeAddrs(), initialValues(), makeOpts());
     CHECK(!menu.install(false) && menu.status() == sr::SettingsMenu::Status::Refused);
   }
@@ -1146,6 +1237,8 @@ int runMain() {
   testClosureChainGuard();
   testReuseReattach();
   testChangedMaskIsolation();
+  testAirPlayGainSlider();
+  testNoCoversRowCount();
   testTeardownZeroGuard();
   testUnmatchedCapture();
   testPatchAndEnableRollbacks();

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -502,7 +503,9 @@ int main() {
       std::mutex m;
       std::condition_variable cv;
       std::vector<std::pair<uint32_t, bool>> airplay;
+      std::vector<std::pair<uint32_t, int32_t>> gains;  // (mask, airplayBoostDb) per AirPlay gain edit
       bool hostAirplay = false;
+      int32_t hostGain = 6;  // SettingsValues' default: what the host holds for the AirPlay gain
     };
     auto seen = std::make_shared<Seen>();
     NativeSink ss(gs, ks, sigs(setSigs));
@@ -514,18 +517,25 @@ int main() {
           std::lock_guard<std::mutex> l(seen->m);
           SettingsValues v;
           v.airplayInput = seen->hostAirplay;
+          v.airplayBoostDb = seen->hostGain;
           return v;
         },
         [seen](const SettingsValues& v, uint32_t mask) {
           std::lock_guard<std::mutex> l(seen->m);
           seen->hostAirplay = v.airplayInput;
           if (mask & SettingsMenu::kChangedAirPlayInput) seen->airplay.push_back({mask, v.airplayInput});
+          if (mask & SettingsMenu::kChangedAirPlayBoostDb) {
+            seen->hostGain = v.airplayBoostDb;
+            seen->gains.push_back({mask, v.airplayBoostDb});
+          }
           seen->cv.notify_all();
         });
     PcmPipeline ps(48000, {48000, 2});
     CHECK(ss.prepare(ps));
     const uint64_t dataVa = BLK + SR_OFF_SETTINGS_DATA;
-    const uint64_t airplayVa = dataVa + offsetof(SettingsShared, values) + 6 * sizeof(int32_t);
+    // The AirPlay Input is row 7 and the AirPlay Gain (dB) row 3 of the Audio tab.
+    const uint64_t airplayVa = dataVa + offsetof(SettingsShared, values) + 7 * sizeof(int32_t);
+    const uint64_t gainVa = dataVa + offsetof(SettingsShared, values) + 3 * sizeof(int32_t);
     ss.step(10);    // installs the mixer only (step returns right after install)
     ss.step(11.1);  // installs the settings menu; its first poll there sees no edit yet
     CHECK(ss.installed());
@@ -553,6 +563,26 @@ int main() {
     {
       std::lock_guard<std::mutex> l(seen->m);
       CHECK(seen->airplay.size() >= 2 && !seen->airplay[1].second);
+    }
+    // The AirPlay Gain (dB) row: its edit reaches the settings callback with its own mask bit and
+    // the value, without touching the AirPlay Input; the game keeps the value the host stored.
+    auto waitGain = [&seen](size_t n) {
+      std::unique_lock<std::mutex> l(seen->m);
+      return seen->cv.wait_for(l, std::chrono::seconds(5), [&seen, n] { return seen->gains.size() >= n; });
+    };
+    gs.put<int32_t>(gainVa, -9);
+    CHECK(waitGain(1));
+    {
+      std::lock_guard<std::mutex> l(seen->m);
+      CHECK(seen->gains.size() == 1 && seen->gains[0].first == SettingsMenu::kChangedAirPlayBoostDb);
+      CHECK(seen->gains.size() == 1 && seen->gains[0].second == -9);
+      CHECK(seen->airplay.size() == 2);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));  // a few polls: no write-back
+    CHECK(gs.get<int32_t>(gainVa) == -9);
+    {
+      std::lock_guard<std::mutex> l(seen->m);
+      CHECK(seen->gains.size() == 1);
     }
     ss.stop();
   }

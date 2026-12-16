@@ -45,6 +45,7 @@ struct SettingsValues {
   int32_t volume = 100;          // 0..100
   int32_t boostDb = 0;           // -24..+18
   int32_t musicBoostDb = 0;      // -24..+18
+  int32_t airplayBoostDb = 6;    // -24..+18
   bool spotifyInput = true;      // spotify=1|0
   bool localInput = true;        // music=1|0
   bool dlnaInput = false;        // dlna=1|0
@@ -77,6 +78,7 @@ class SettingsMenu {
   static constexpr uint32_t kChangedLiveLabel = 1u << 8;
   static constexpr uint32_t kChangedCoverSource = 1u << 9;
   static constexpr uint32_t kChangedAirPlayInput = 1u << 10;
+  static constexpr uint32_t kChangedAirPlayBoostDb = 1u << 11;
 
   enum class Status { Idle, Active, Retryable, Refused, Removed };
 
@@ -105,6 +107,7 @@ class SettingsMenu {
     Volume,
     SpotifyGain,
     LocalGain,
+    AirPlayGain,
     SpotifyInput,
     LocalInput,
     DlnaInput,
