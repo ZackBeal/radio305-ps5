@@ -4,6 +4,28 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.1.0-alpha.1] - 2026-12-15
+
+Pre-release from the `alpha` branch, built on v1.0.6 (`main` and `dev`). The 1.0.5 and 1.0.6 entries are not written in this file yet; see their tags.
+
+### Added
+- **AirPlay 1 (RAOP) input**, native in `radio305-core.elf` (no slx or Soloist): mDNS discovery on UDP 5353, RTSP on `airplay_port` (9206), RSA/AES stream decryption, ALAC and L16 audio, DMAP track metadata and album art on the wheel. Opt-in with `airplay=1` or the **AirPlay Input** row.
+- **AirPlay remote control** over DACP (iOS and macOS senders): L2/R2 skip the track, and L2 + R2 pauses or resumes the sender when you switch inputs.
+- **AirPlay Gain (dB)** (`airplay_boost_db`, default 6, range -24..18). AirPlay uses a fixed unity digital volume, so the phone's volume slider does not change the level, as with Spotify Connect.
+- **DLNA MediaRenderer input** (opt-in `dlna=1`), native in `radio305-core.elf`: MP3, WAV (PCM or float) and raw L16, DIDL-Lite metadata, chunked HTTP.
+- **In-game Settings section** in Pause > Settings > Audio, titled Radio 305: up to 12 live rows (volumes and gains, input switches, Online Covers, wheel album art and hint, Live Label Mode), saved to `config.txt` as they change. `settings_menu=0` hides it.
+- Config keys: `spotify`, `settings_menu`, `airplay`, `airplay_port`, `airplay_name`, `airplay_bind`, `airplay_boost_db`, `dlna`, `dlna_port`, `dlna_name`, `dlna_bind`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
+### Changed
+- Supervision hardening: the sink sends a progress heartbeat, shutdown has a 5 s deadline, stop intent is recorded, and `kill-payloads` fails closed.
+- Bootstrap and decoder hardening for untrusted input: bounds checks in the MP3 and DLNA paths and in the vendored ALAC decoder, bootstrap retry, and atomic config writes (`config.txt` is replaced by rename, keeping its comments and unknown keys).
+
+### Tested
+- Live-verified on PS5 firmware 4.03 with GTA VI PPSA38500 01.002.001, alongside FGNG.
+
+### Known limits
+- AirPlay is AirPlay 1 (RAOP) only. DLNA plays only MP3, WAV and raw L16.
+
 ## [1.0.4] - 2026-12-12
 
 ### Changed

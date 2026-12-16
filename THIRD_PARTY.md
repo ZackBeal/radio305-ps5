@@ -9,8 +9,10 @@ This project's own code is [GPL-3.0-or-later](LICENSE). The components below kee
 | [dr_mp3, dr_flac, dr_wav](https://github.com/mackron/dr_libs) (mackron) | decoding your local music | public domain or MIT-0 (dual) |
 | [stb_vorbis, stb_image](https://github.com/nothings/stb) (nothings) | Ogg Vorbis decoding; reading cover images | public domain or MIT (dual) |
 | [nlohmann/json](https://github.com/nlohmann/json) 3.11.2 | Soloist's WebSocket messages | MIT |
+| [Apple ALAC](https://github.com/macosforge/alac) reference decoder, locally modified (`src/third_party/alac/`) | decoding AirPlay's Apple Lossless audio | Apache-2.0 (`src/third_party/alac/LICENSE`) |
+| AirPort Express RSA key data from [mikebrady/shairport-sync](https://github.com/mikebrady/shairport-sync) v4.3.7 (`src/airplay/raop_key.hpp`, key data only) | AirPlay 1 challenge signing and session key unwrap | MIT |
 
-The license text for each is in the header of its file.
+The license text for each is in the header of its file, except ALAC, whose license is `src/third_party/alac/LICENSE`. The locally modified ALAC files carry modification notices at the top; see [PROVENANCE.md](src/third_party/PROVENANCE.md).
 
 ## Fetched at build time (not in the repository)
 
@@ -20,7 +22,7 @@ The license text for each is in the header of its file.
 | Mozilla CA certificate data via [curl.se](https://curl.se/ca/certs.html) | TLS trust roots, embedded in `radio305.elf` and written to `/data/soloist/ca-bundle.pem` | MPL-2.0 | `scripts/fetch-ca-bundle.sh` (pinned dated bundle), SHA-256 checked |
 | [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) v0.50 | cross-compiling the payloads; its runtime libraries are linked into them | see the SDK's repository (not summarised here) | the CI downloads the release zip and checks its SHA-256; local builds use your own copy |
 
-Release binaries therefore contain Mbed TLS and parts of the SDK; whoever distributes them must meet those licenses (notices and corresponding source). See [docs/RELEASING.md](docs/RELEASING.md).
+Release binaries therefore contain Mbed TLS, the vendored ALAC decoder and parts of the SDK; whoever distributes them must meet those licenses (notices and corresponding source). See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Not included, never redistributed
 

@@ -6,18 +6,22 @@
 
 **Your music on the GTA VI radio wheel.**
 
-Play music from console folders or USB, or stream Spotify through your own Soloist client, on a custom GTA VI station named for Miami's area code.
+Play music from console folders or USB, stream Spotify through your own Soloist client, or cast from AirPlay and DLNA apps, on a custom GTA VI station named for Miami's area code.
 
 > **Tested with: PS5 firmware 4.03, GTA VI PPSA38500 01.002.001.** Other firmware or game versions may not work.
+>
+> **Pre-release: 1.1.0-alpha.1**, from the `alpha` branch. It adds AirPlay 1, DLNA and an in-game Settings section. See the [changelog](CHANGELOG.md).
 
 ## What makes it different
 
 - **Native playback.** Everything runs on the console, with no PC needed for playback. Audio goes through GTA VI's radio mixer, keeping its spatial audio, ducking and pause behavior.
+- **Phone and PC inputs.** AirPlay 1 and DLNA run inside the core payload, so they work without Soloist or Spotify.
 - **Built into the wheel.** The hidden Thrillbilly station shows the active input's name, live song text and album art on its wheel icon. L2/R2 skip tracks or switch inputs right on the wheel.
 - **Album art that finds itself.** Spotify's cover follows every track. Local songs use their embedded cover, then the folder's picture, then (opt-in) one fetched automatically from Deezer or MusicBrainz and cached, so even a bare folder of MP3s gets artwork on the wheel.
 - **Checked against the running game.** Radio 305 validates its built-in signature table live and requires live checks on custom tables by default. It never stops the game or attaches a debugger (`ptrace`).
-- **No code caves.** Nothing is written into padding in the game's code: Radio 305 maps its own memory block in the game and runs from there. It changes only one pointer in the radio's player table and an 8-byte jump at one function's entry, both undone on exit. The one-shot bootstrap that creates the block runs once from an unused data gap, which is wiped right after.
-- **Clean shutdown.** On normal exit it restores the station, artwork and mixer hook it owns. It steps aside if another mod hooks the same now-playing function. Coexistence with frame generation has been tested.
+- **No code caves.** Nothing is written into padding in the game's code: Radio 305 maps its own memory block in the game and runs from there. It changes only one pointer in the radio's player table and an 8-byte jump at the entry of each function it hooks (the now-playing function, and two for the Settings rows), all undone on exit. The one-shot bootstrap that creates the block runs once from an unused data gap, which is wiped right after.
+- **Clean shutdown.** On normal exit it restores the station, artwork, Settings rows and mixer hook it owns. It steps aside if another mod hooks the same now-playing function. Coexistence with frame generation has been tested.
+- **Settings in the game.** Pause > Settings > Audio has a Radio 305 section for volumes, gains, inputs, covers and wheel options. Changes apply at once and are saved to `config.txt`.
 
 <p align="center">
   <img src="docs/images/wheel.gif" alt="The radio wheel open on Radio 305: R2 skips through Spotify songs, the title, artist and album art update live, then L2+R2 switches to the Local input" width="640">
@@ -25,7 +29,7 @@ Play music from console folders or USB, or stream Spotify through your own Soloi
 
 ## Install
 
-**You need** a PS5 running homebrew, with **kstuff** and **elfldr** listening on port 9021 (Payload Manager and the usual autoloaders start it), and GTA VI 01.002.001. Never let the console update its firmware. Local music needs nothing else.
+**You need** a PS5 running homebrew, with **kstuff** and **elfldr** listening on port 9021 (Payload Manager and the usual autoloaders start it), and GTA VI 01.002.001. Never let the console update its firmware. Local music, AirPlay and DLNA need nothing else.
 
 ### 1. Get `radio305.elf`
 
@@ -46,7 +50,7 @@ On its first run it creates `/data/radio305` (with `music/`) and `/data/soloist`
 
 ### 3. Play
 
-Put songs (MP3, FLAC, WAV, Ogg) in `/data/radio305/music/` over FTP, or in a `radio/` folder on a USB drive. In the game, open the radio wheel and pick the last station. **L2 + R2** switches inputs, **R2 / L2** skip.
+Put songs (MP3, FLAC, WAV, Ogg) in `/data/radio305/music/` over FTP, or in a `radio/` folder on a USB drive. In the game, open the radio wheel and pick the last station. **L2 + R2** switches inputs, **R2 / L2** skip. AirPlay and DLNA appear as inputs once you turn them on (see below).
 
 ### Add Spotify (optional)
 
@@ -63,6 +67,14 @@ Needs your own **Spotify Premium** account, **Soloist for Linux x86-64** (tested
 
 Keep the key and `/data/soloist/data` private.
 
+### Stream from your phone or PC (optional)
+
+AirPlay and DLNA are off by default. Turn them on with `airplay=1` or `dlna=1` in `config.txt`, or with **AirPlay Input** and **DLNA Input** in the in-game Settings section. They run inside `radio305-core.elf`: no Soloist, slx or Spotify account needed.
+
+- **AirPlay 1 (RAOP).** The console appears as **Radio 305** (set `airplay_name` to change it) in the AirPlay list of an iPhone, iPad or Mac on the same network. Audio sent to it plays on the station through the AirPlay input, with the track's title, artist and artwork. On iOS and macOS senders, L2 and R2 skip the track on the sender too (DACP), and L2 + R2 pauses or resumes the sender when you switch inputs.
+- **DLNA.** The console is a DLNA MediaRenderer named **Radio 305** (`dlna_name`). A DLNA app on your network can cast MP3, WAV (PCM or float) and raw L16 to it. The casting app is the remote.
+- The phone's volume slider doesn't change the level, as with Spotify Connect. Set **Radio Volume** and **AirPlay Gain (dB)** on the console instead.
+
 ### Stop, restart, update
 
 - After a console reboot, load `radio305.elf` again (or let Autoload do it).
@@ -71,7 +83,7 @@ Keep the key and `/data/soloist/data` private.
 
 ## Network access
 
-Local music works offline by default. Spotify and opt-in cover lookup for local songs need outbound internet access. `dns=auto` and `SLX_DNS=auto` use the console's DNS settings. See [network access](docs/CONFIGURATION.md#network-access) for the full outbound table and firewall setup.
+Local music works offline by default. Spotify and opt-in cover lookup for local songs need outbound internet access. AirPlay and DLNA only use your local network. `dns=auto` and `SLX_DNS=auto` use the console's DNS settings. See [network access](docs/CONFIGURATION.md#network-access) for the full outbound table and firewall setup.
 
 ## In the game
 
@@ -84,18 +96,19 @@ The station is **Thrillbilly Mud Club Radio**, a station the game hides: the pay
 | **L2 + R2** together | next input: Spotify → your music folders → Spotify (empty folders are skipped) |
 
 - Taps fire on release. A trigger already held when the wheel opens, or held longer than 1.5 s, never skips.
-- **Inputs:** Spotify, then the songs directly in `/data/radio305/music` (shown as “Local”), then one input per subfolder there and in `radio/` on USB. Local files can be MP3, FLAC, WAV or Ogg Vorbis. Leaving Spotify pauses it; coming back resumes it. The last input is remembered. See [optional files](docs/CONFIGURATION.md#optional-files) for folder names, covers, shuffle and tags.
-- **Album art:** Spotify's cover follows each track on the wheel icon. Local songs use their embedded cover, then their folder's picture, then (opt-in) one looked up online, then a plain "no artwork" picture.
+- **Inputs:** Spotify, then the songs directly in `/data/radio305/music` (shown as “Local”), then one input per subfolder there and in `radio/` on USB drives, then DLNA and AirPlay while they're on. Local files can be MP3, FLAC, WAV or Ogg Vorbis. Leaving Spotify pauses it; coming back resumes it. The last input is remembered. See [optional files](docs/CONFIGURATION.md#optional-files) for folder names, covers, shuffle and tags.
+- **Album art:** Spotify's cover follows each track on the wheel icon. Local songs use their embedded cover, then their folder's picture, then (opt-in) one looked up online, then a plain “no artwork” picture. AirPlay shows the artwork the sender provides.
+- **Settings:** Pause > Settings > Audio has a **Radio 305** section (up to 12 rows). See [the Settings menu](docs/CONFIGURATION.md#in-game-settings-menu).
 
 ## How it works
 
 ![Radio 305 audio flow: radio305.elf starts slx.elf and radio305-core.elf; Spotify via Soloist (optional), local music from console folders or USB, and planned inputs such as YouTube and internet radio feed the core, which plays through the GTA VI radio mixer on the hidden station.](docs/audio-flow.svg)
 
-`radio305.elf` carries the two other payloads and starts them: `slx.elf` runs Spotify's own Soloist client, unmodified, and `radio305-core.elf` plays every input through the game's radio. See [Architecture](docs/ARCHITECTURE.md) for the details.
+`radio305.elf` carries the two other payloads and starts them: `slx.elf` runs Spotify's own Soloist client, unmodified, and `radio305-core.elf` plays every input through the game's radio. AirPlay and DLNA run inside `radio305-core.elf`, so they don't start `slx.elf`. See [Architecture](docs/ARCHITECTURE.md) for the details.
 
 ## Configuration
 
-See [Configuration](docs/CONFIGURATION.md) for radio settings, `slx.conf` and optional files, or start with the [example config](examples/radio305.config.txt). See [Architecture](docs/ARCHITECTURE.md) for the components and audio flow.
+See [Configuration](docs/CONFIGURATION.md) for radio settings (including AirPlay, DLNA and the in-game Settings section), `slx.conf` and optional files, or start with the [example config](examples/radio305.config.txt). See [Architecture](docs/ARCHITECTURE.md) for the components and audio flow.
 
 ## Troubleshooting
 
@@ -107,6 +120,8 @@ Logs over FTP: `/data/radio305/radio305.log` (older output in `.log.1`), `/data/
 | Station there, no sound | Tune to the station and check the selected input. For Spotify, check that the app is playing on Radio 305. |
 | The phone hangs on "connecting", or the console stops being the active device | Force-stop the Spotify app on the phone and pick the console again. |
 | The phone doesn't see the console | Check that Soloist is running (`slx.log`) and that the phone and console are on the same network. |
+| The phone or app doesn't see AirPlay or DLNA | Look for `airplay:` or `dlna:` in `radio305.log` (for example, a port that is already in use). Both need the same local network. |
+| No Radio 305 section in Pause > Settings > Audio | Set `settings_menu=1`, and look for `native: settings menu installed` in `radio305.log` (`refused` or `not ready yet` mean it isn't there yet or can't be used). |
 
 See [more troubleshooting](docs/CONFIGURATION.md#troubleshooting) for artwork, controls, underruns and recovery after a crash.
 
@@ -125,19 +140,22 @@ The engine takes any source that delivers PCM audio, so self-hosted music server
 - Rest mode (suspend/resume with the game running) hasn't been tested.
 - Soloist builds expire. Check `slx.log` for `client expires in N days`; replace `/data/soloist/soloist` with a current Linux x86-64 build when needed. Newer versions may require loader changes.
 - Music files have no per-song loudness levelling.
+- AirPlay is AirPlay 1 (RAOP) only. DLNA plays MP3, WAV (PCM or float) and raw L16.
+- 1.1.0-alpha.1 is a pre-release on the `alpha` branch. AirPlay, DLNA and the Settings section are live-tested on one console.
 - `radio_station=vault` (The Vault Radio) is unproven.
 
 ## Credits and licenses
 
 Copyright (C) 2026 ZackBeal. Original project code is licensed under [GPL-3.0-or-later](LICENSE). Developed with AI assistance. Components with their own licenses are listed in [THIRD_PARTY.md](THIRD_PARTY.md) and [src/third_party/PROVENANCE.md](src/third_party/PROVENANCE.md).
 
-- **VI-Patch** by ZiZc3 and contributors: the first Custom station for GTA VI. Its behaviour pointed the way for the station unlock, the wheel label refresh and the folder system. It is used for leads only; **no VI-Patch code is used** in this project (the vendored decoder files are upstream public-domain libraries; see [THIRD_PARTY.md](THIRD_PARTY.md)).
+- **VI-Patch** by ZiZc3 and contributors: the first Custom station for GTA VI. Its behaviour pointed the way for the station unlock, the wheel label refresh and the folder system. It is used for leads only; **no VI-Patch code is used** in this project (the vendored dr_libs and stb files are upstream public-domain libraries; see [THIRD_PARTY.md](THIRD_PARTY.md)).
 - **mackron/dr_libs** (dr_mp3, dr_flac, dr_wav) and **nothings/stb** (stb_vorbis, stb_image), public domain.
 - **nlohmann/json** (MIT), **Mbed TLS** (Apache-2.0 or GPL-2.0-or-later).
+- **Apple ALAC** reference decoder (Apache-2.0, locally modified) and **shairport-sync** AirPort Express key data (MIT), for AirPlay.
 - **ps5-payload-sdk** (John Törnblom and contributors), elfldr, kstuff.
 
 Spotify Soloist is a separate product. It is not bundled and this license does not cover it.
 
 ## Disclaimer
 
-This is a personal, educational project. It is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Spotify or Sony. All trademarks belong to their respective owners. The payloads contain no game assets or Spotify software. You need your own copy of the game and, if you use Spotify, your own account. You are responsible for following the applicable terms.
+This is a personal, educational project. It is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Spotify or Sony. AirPlay is a trademark of Apple Inc. All trademarks belong to their respective owners. The payloads contain no game assets or Spotify software. You need your own copy of the game and, if you use Spotify, your own account. You are responsible for following the applicable terms.

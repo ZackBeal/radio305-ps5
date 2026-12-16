@@ -88,6 +88,7 @@ jobs:
           SHA-256: $ca_sha
           EOF
             for notice in LICENSE THIRD_PARTY.md src/third_party/PROVENANCE.md \
+                          src/third_party/alac/LICENSE \
                           port/slx/LICENSE port/slx/THIRD_PARTY.md third_party/mbedtls/LICENSE; do
               printf '\n--- %s ---\n\n' "$notice"
               cat "$notice" || exit 1
@@ -119,5 +120,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           sha256sum --check SHA256SUMS
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+          prerelease_args=()
+          case "$TAG" in
+            *-*) prerelease_args+=(--prerelease) ;;
+          esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${prerelease_args[@]}" \
             radio305.elf radio305-core.elf slx.elf NOTICES.txt SHA256SUMS
