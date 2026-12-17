@@ -642,6 +642,45 @@ void testDacpHeaders() {
   std::printf("dacp headers (announce, split, record update, invalid, duplicate, teardown): ok\n");
 }
 
+// The DACP pair is latched only by an accepted (2xx/3xx) request on a live
+// session: refused requests (4xx, or any request on a closed session) never
+// replace the remote-control identity, not even by leaving a half pair behind.
+void testDacpLatchOnlyOnAccepted() {
+  auto dacp = [](const char* id, const char* remote) {
+    return Headers{{"DACP-ID", id}, {"Active-Remote", remote}};
+  };
+  {
+    Recorder rec;
+    ap::RaopSession s(makeConfig(), wire(rec));
+    // RECORD in Init is refused (455): the pair is not latched or reported.
+    assert(statusOf(sendRaw(s, makeRequest("RECORD", "1", dacp("aaa", "111")))) == 455);
+    assert(rec.dacps == 0);
+    // An unknown method is refused (405): not latched either.
+    assert(statusOf(sendRaw(s, makeRequest("FOO", "2", dacp("bbb", "222")))) == 405);
+    assert(rec.dacps == 0);
+    // An accepted request with only a DACP-ID stores it but reports nothing:
+    // the refused pair left no Active-Remote behind.
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "3", {{"DACP-ID", "ccc"}}))) == 200);
+    assert(rec.dacps == 0);
+    // An accepted request with both headers is reported.
+    assert(statusOf(sendRaw(s, makeRequest("OPTIONS", "4", dacp("ccc", "333")))) == 200);
+    assert(rec.dacps == 1);
+    assert(rec.dacpId == "ccc");
+    assert(rec.activeRemote == "333");
+  }
+  {
+    // A closed session ignores a valid pair on a refused request.
+    Recorder rec;
+    ap::RaopSession s(makeConfig(), wire(rec));
+    assert(statusOf(sendRaw(s, makeRequest("ANNOUNCE", "1", {}, sdpBody("", "")))) == 200);
+    assert(statusOf(sendRaw(s, makeRequest("TEARDOWN", "2"))) == 200);
+    assert(s.closed());
+    assert(statusOf(sendRaw(s, makeRequest("RECORD", "3", dacp("ddd", "444")))) == 455);
+    assert(rec.dacps == 0);
+  }
+  std::printf("dacp latch only on accepted requests: ok\n");
+}
+
 void testErrorPaths(TestRng& rng) {
   // An unknown method is 405 with CSeq echoed and no state change.
   {
@@ -870,6 +909,7 @@ int main() {
   testEncryptedLifecycle(rng);
   testUnencryptedAnnounce();
   testDacpHeaders();
+  testDacpLatchOnlyOnAccepted();
   testErrorPaths(rng);
   std::printf("airplay_session_test: all passed\n");
   return 0;

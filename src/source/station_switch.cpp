@@ -3,12 +3,20 @@
 #include "station_switch.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <exception>
+#include <mutex>
+#include <set>
+#include <string>
+#include <string_view>
 
 #include "../art/cover_art.hpp"
 #include "../art/no_artwork.hpp"
+#include "../art/online_covers_cancel.hpp"
 #include "../platform/platform.hpp"
 #include "embedded_art.hpp"
 
@@ -21,6 +29,26 @@ float gainFor(const MusicFolder& f, const StationSwitch::Gains& g) {
   if (f.isAirPlay()) return g.airplayDb;
   return g.musicDb;
 }
+// Write a small state file, checking fwrite/fclose: on a short write or close
+// error, remove the partial file and log one line per path.
+void writeFileChecked(const std::string& path, std::string_view data) {
+  if (path.empty()) return;
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return;
+  const bool shortWrite = !data.empty() && std::fwrite(data.data(), 1, data.size(), f) != data.size();
+  const bool closeErr = std::fclose(f) != 0;
+  if (shortWrite || closeErr) {
+    static std::mutex logMx;
+    static std::set<std::string> logged;
+    bool first = false;
+    {
+      std::lock_guard<std::mutex> l(logMx);
+      first = logged.insert(path).second;
+    }
+    std::remove(path.c_str());
+    if (first) logf("station_switch: short write to %s", path.c_str());
+  }
+}
 }  // namespace
 
 StationSwitch::StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipeline& pipe,
@@ -28,6 +56,7 @@ StationSwitch::StationSwitch(const MusicLibrary& lib, FilePlayer& files, PcmPipe
                              std::string spotifyCoverPath)
     : lib_(lib), files_(files), pipe_(pipe), outs_(std::move(outs)), display_(std::move(display)), gains_(gains),
       spotifyCoverPath_(std::move(spotifyCoverPath)) {
+  online_covers_cancel::resetStop();
   if (display_.folderPicture) {
     try {
       artThread_ = std::thread(&StationSwitch::runArt, this);
@@ -45,6 +74,7 @@ StationSwitch::~StationSwitch() {
     std::lock_guard<std::mutex> l(artMx_);
     artStop_ = true;
   }
+  online_covers_cancel::requestStop();  // wake a lookup in its retry pause before joining
   artCv_.notify_all();
   if (artThread_.joinable()) artThread_.join();
 }
@@ -122,18 +152,23 @@ void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
   if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onCoverArt(const std::vector<uint8_t>& rgba) {
-  std::lock_guard<std::mutex> lk(s_.mx_);
-  s_.spotifyCover_ = rgba;
-  if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify() && s_.link_ == SourceLink::Ready && !s_.spotifyNp_.title.empty()) {
-    for (auto* m : s_.outs_) m->onCoverArt(rgba);
-    s_.shownPic_ = 2;
-  }
-  // Remembered for the Spotify folder's picture at the next game start.
-  if (!s_.spotifyCoverPath_.empty() && rgba.size() == kIconBytes)
-    if (FILE* f = std::fopen(s_.spotifyCoverPath_.c_str(), "wb")) {
-      std::fwrite(rgba.data(), 1, rgba.size(), f);
-      std::fclose(f);
+  bool notify = false;
+  std::vector<uint8_t> cover;
+  {
+    std::lock_guard<std::mutex> lk(s_.mx_);
+    s_.spotifyCover_ = rgba;
+    cover = rgba;  // local copy: callbacks and file I/O run outside mx_
+    if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify() && s_.link_ == SourceLink::Ready && !s_.spotifyNp_.title.empty()) {
+      notify = true;
+      s_.shownPic_ = 2;
     }
+  }
+  // Callbacks and the 64 KB cache write run outside mx_ (never hold the lock over I/O).
+  if (notify)
+    for (auto* m : s_.outs_) m->onCoverArt(cover);
+  // Remembered for the Spotify folder's picture at the next game start.
+  if (!s_.spotifyCoverPath_.empty() && cover.size() == kIconBytes)
+    writeFileChecked(s_.spotifyCoverPath_, std::string_view(reinterpret_cast<const char*>(cover.data()), cover.size()));
 }
 
 // ---- DLNA side: cached always, shown only while a DLNA folder is tuned ----
@@ -426,10 +461,7 @@ void StationSwitch::switchLocked(int k, bool airPlayOff) {
   pipe_.requestFlush();  // the old folder's buffered audio must not play under the new name
   enter(k, true);
   if (!rememberPath_.empty())
-    if (FILE* f = std::fopen(rememberPath_.c_str(), "wb")) {
-      std::fprintf(f, "%s\n", lib_.folders()[size_t(k)].shown.c_str());
-      std::fclose(f);
-    }
+    writeFileChecked(rememberPath_, lib_.folders()[size_t(k)].shown + "\n");
 }
 
 void StationSwitch::enter(int k, bool announce) {

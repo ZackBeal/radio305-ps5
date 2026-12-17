@@ -8,6 +8,7 @@
 // Covers come from i.scdn.co over HTTPS when a CA bundle is readable (else plain HTTP); names
 // are resolved with a tiny DNS client against `dns` (the payload sandbox has no resolver).
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -37,6 +38,7 @@ class SoloistLink final : public Controllable {
   void command(const char* name);
   void fetchCover(std::string url);
   void setLink(SourceLink l);  // to the sinks, on change
+  void waitStop(int ms);       // cancelable sleep: returns early once running_ is cleared
 
   std::string host_;
   uint16_t port_ = 9090;
@@ -44,6 +46,9 @@ class SoloistLink final : public Controllable {
   std::vector<MetadataSink*> meta_;
   std::thread thread_;
   std::atomic<bool> running_{true};
+  std::mutex stopMu_;
+  std::condition_variable stopCv_;  // wakes the reconnect/backoff waits on stop
+  int backoffMs_ = 2000;            // capped exponential reconnect delay
   std::mutex wsMx_;
   int fd_ = -1;  // guarded by wsMx_ for writes
   std::string lastKey_, lastStatus_, lastCover_;

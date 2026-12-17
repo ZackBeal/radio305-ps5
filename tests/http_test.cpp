@@ -19,6 +19,10 @@ int main() {
   CHECK(parseUrl("http://example.org", u) && !u.https && u.port == 80 && u.path == "/");
   CHECK(parseUrl("http://example.org:8080/a?b=c", u) && u.port == 8080 && u.host == "example.org" && u.path == "/a?b=c");
   CHECK(!parseUrl("ftp://example.org/", u) && !parseUrl("http:///x", u) && !parseUrl("http://h:99999/", u));
+  // Ports are strict decimal in 1..65535: no trailing junk, no overflow.
+  CHECK(!parseUrl("http://h:80abc/", u) && !parseUrl("http://h:0/", u) && !parseUrl("http://h:65536/", u) &&
+        !parseUrl("http://h:99999999999999/", u) && !parseUrl("http://h:/", u));
+  CHECK(parseUrl("https://h:443/x", u) && u.https && u.port == 443 && u.host == "h" && u.path == "/x");
   parseUrl("https://coverartarchive.org/release-group/x/front-250", u);
   CHECK(resolveLocation(u, "http://archive.org/download/a.jpg") == "http://archive.org/download/a.jpg");
   CHECK(resolveLocation(u, "/other") == "https://coverartarchive.org/other");

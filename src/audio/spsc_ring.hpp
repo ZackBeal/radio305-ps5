@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -56,6 +57,17 @@ class SpscFrameRing {
     tail_.store(tail + n, std::memory_order_release);
     return n;
   }
+
+  // Consumer-only tail accessors used by the flush-boundary skip: read the
+  // producer's current write position, read the consumer tail, and publish an
+  // advanced tail.
+  uint64_t headAcquire() const {
+    return static_cast<uint64_t>(head_.load(std::memory_order_acquire));
+  }
+  uint64_t tailRelaxed() const {
+    return static_cast<uint64_t>(tail_.load(std::memory_order_relaxed));
+  }
+  void setTailRelease(uint64_t t) { tail_.store(t, std::memory_order_release); }
 
   // Consumer only. Drops up to n frames.
   size_t discard(size_t n) {

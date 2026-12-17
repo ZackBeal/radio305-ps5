@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -28,12 +29,58 @@ std::string trim(const std::string& s) {
   return s.substr(b, e - b + 1);
 }
 
-// A key is known exactly when Config::set() accepts it. The probe value is
-// empty, which set() accepts for every known key (radio_station included)
-// without logging.
+// Keys accepted by Config::set() (kept in sync with its branches below).
 bool isKnownConfigKey(const std::string& key) {
-  Config probe;
-  return probe.set(key, "");
+  static const char* const keys[] = {
+      "source", "sink", "wav", "title", "artist", "cover", "volume", "boost_db", "net_port", "net_bind",
+      "soloist_ws", "dns", "music", "spotify", "sigs", "sigs_unchecked", "wheel_hint", "wheel_icon",
+      "online_covers", "ca_bundle", "cover_source", "live_label", "song_line", "settings_menu", "radio_station",
+      "dlna", "dlna_port", "dlna_name", "dlna_bind", "airplay", "airplay_port", "airplay_name", "airplay_bind",
+      "airplay_boost_db", "radio_dir", "spotify_folder", "local_name", "music_boost_db"};
+  for (const char* k : keys)
+    if (key == k) return true;
+  return false;
+}
+
+bool isBoolStr(const std::string& v) { return v == "0" || v == "1"; }
+
+bool parseIntClamped(const std::string& key, const std::string& raw, int& out) {
+  const std::string v = trim(raw);
+  char* end = nullptr;
+  errno = 0;
+  const long n = v.empty() ? 0 : std::strtol(v.c_str(), &end, 10);
+  if (v.empty() || end == v.c_str() || !end || *end != '\0') {
+    logf("config: bad int for %s='%s', keeping current", key.c_str(), raw.c_str());
+    return false;
+  }
+  out = n < INT_MIN ? INT_MIN : n > INT_MAX ? INT_MAX : int(n);
+  return true;
+}
+
+void parseBool(bool& dst, const std::string& key, const std::string& v) {
+  if (isBoolStr(v)) dst = v == "1";
+  else logf("config: bad bool for %s='%s', keeping default %d", key.c_str(), v.c_str(), dst ? 1 : 0);
+}
+
+bool checkConfigRange(const std::string& key, const std::string& value, std::string& msg) {
+  const std::string v = trim(value);
+  const auto out = [&](const char* range) {
+    msg = "config: value " + value + " for " + key + " out of range " + range;
+    return false;
+  };
+  char* end = nullptr;
+  errno = 0;
+  if (key == "volume" || key == "net_port" || key == "dlna_port" || key == "airplay_port") {
+    const long lo = key == "volume" ? 0 : 1, hi = key == "volume" ? 100 : 65535;
+    const long n = std::strtol(v.c_str(), &end, 10);
+    const bool numeric = !v.empty() && end != v.c_str() && end && *end == '\0';
+    if (numeric && (errno == ERANGE || n < lo || n > hi)) return out(key == "volume" ? "[0..100]" : "[1..65535]");
+  } else if (key == "boost_db" || key == "music_boost_db" || key == "airplay_boost_db") {
+    const float f = std::strtof(v.c_str(), &end);
+    const bool numeric = !v.empty() && end != v.c_str() && end && *end == '\0' && std::isfinite(f);
+    if (numeric && (errno == ERANGE || f < -24.0f || f > 18.0f)) return out("[-24..18]");
+  }
+  return true;
 }
 
 // Whole-string numeric checks for the keys updateConfigFile may write, so a
@@ -58,7 +105,15 @@ bool isFloatValue(const std::string& raw) {
 }
 
 bool isValidConfigValue(const std::string& key, const std::string& value) {
-  if (key == "volume" || key == "net_port" || key == "dlna_port" || key == "airplay_port") return isIntValue(value);
+  if (key == "volume") {
+    if (!isIntValue(value)) return false;
+    const std::string v = trim(value);
+    char* end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v.c_str(), &end, 10);
+    return end != v.c_str() && end && *end == '\0' && errno != ERANGE && n >= 0 && n <= 100;
+  }
+  if (key == "net_port" || key == "dlna_port" || key == "airplay_port") return isIntValue(value);
   if (key == "boost_db" || key == "music_boost_db" || key == "airplay_boost_db") return isFloatValue(value);
   if (key == "cover_source") {
     const std::string v = trim(value);
@@ -68,9 +123,9 @@ bool isValidConfigValue(const std::string& key, const std::string& value) {
     const std::string v = trim(value);
     return v == "0" || v == "1" || v == "watch";
   }
-  if (key == "wheel_hint" || key == "wheel_icon" || key == "settings_menu" || key == "spotify" || key == "airplay") {
-    const std::string v = trim(value);
-    return v == "0" || v == "1";
+  if (key == "wheel_hint" || key == "wheel_icon" || key == "settings_menu" || key == "spotify" || key == "airplay" ||
+      key == "dlna" || key == "online_covers" || key == "song_line" || key == "sigs_unchecked" || key == "music") {
+    return isBoolStr(value);
   }
   return true;
 }
@@ -83,31 +138,44 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "title") title = v;
   else if (key == "artist") artist = v;
   else if (key == "cover") cover = v;
-  else if (key == "volume") volume = std::atoi(v.c_str());
+  else if (key == "volume") {
+    int n = 0;
+    if (parseIntClamped(key, v, n)) volume = n;
+  }
   else if (key == "boost_db") boostDb = float(std::atof(v.c_str()));
-  else if (key == "net_port") netPort = std::atoi(v.c_str());
+  else if (key == "net_port") {
+    int n = 0;
+    if (parseIntClamped(key, v, n)) netPort = n;
+  }
   else if (key == "net_bind") netBind = v;
   else if (key == "soloist_ws") soloistWs = v;
   else if (key == "dns") dns = v;
-  else if (key == "music") music = v != "0";
-  else if (key == "spotify") spotify = v != "0";
+  else if (key == "music") parseBool(music, key, v);
+  else if (key == "spotify") parseBool(spotify, key, v);
   else if (key == "sigs") sigs = v;
-  else if (key == "sigs_unchecked") sigsUnchecked = v == "1";
-  else if (key == "wheel_hint") wheelHint = v != "0";
-  else if (key == "wheel_icon") wheelIcon = v != "0";
-  else if (key == "online_covers") onlineCovers = v == "1";
+  else if (key == "sigs_unchecked") parseBool(sigsUnchecked, key, v);
+  else if (key == "wheel_hint") parseBool(wheelHint, key, v);
+  else if (key == "wheel_icon") parseBool(wheelIcon, key, v);
+  else if (key == "online_covers") parseBool(onlineCovers, key, v);
   else if (key == "ca_bundle") caBundle = v;
   else if (key == "cover_source") coverSource = v == "musicbrainz" ? v : "deezer";
   else if (key == "live_label") liveLabel = v == "0" ? 0 : v == "watch" ? 1 : 2;
-  else if (key == "song_line") songLine = v == "1";
-  else if (key == "settings_menu") settingsMenu = v != "0";
+  else if (key == "song_line") parseBool(songLine, key, v);
+  else if (key == "settings_menu") parseBool(settingsMenu, key, v);
   else if (key == "radio_station") {
     if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
     else if (v == "vault") radioStation = 0x914C61B6u;
     else {
+      const std::string s = trim(v);
       char* end = nullptr;
-      const unsigned long h = std::strtoul(v.c_str(), &end, 16);
-      if (!end || *end || !h || h > 0xFFFFFFFFul) {
+      errno = 0;
+      unsigned long long h = 0;
+      bool bad = s.empty() || s[0] == '-';
+      if (!bad) {
+        h = std::strtoull(s.c_str(), &end, 16);
+        if (end == s.c_str() || !end || *end != '\0' || errno == ERANGE || h > 0xFFFFFFFFull) bad = true;
+      }
+      if (bad) {
         logf("config: radio_station=%s: not thrillbilly, vault or a hex hash; using thrillbilly", v.c_str());
         radioStation = 0xFD094486u;
       } else {
@@ -115,16 +183,20 @@ bool Config::set(const std::string& key, const std::string& v) {
       }
     }
   }
-  else if (key == "dlna") dlna = v == "1";
-  else if (key == "dlna_port") dlnaPort = std::atoi(v.c_str());
+  else if (key == "dlna") parseBool(dlna, key, v);
+  else if (key == "dlna_port") {
+    int n = 0;
+    if (parseIntClamped(key, v, n)) dlnaPort = n;
+  }
   else if (key == "dlna_name") dlnaName = v;
   else if (key == "dlna_bind") dlnaBind = v;
-  else if (key == "airplay") airplay = v == "1";
+  else if (key == "airplay") parseBool(airplay, key, v);
   else if (key == "airplay_port") {
     // Keep 0 for clamp() to turn into the default port; clamp the rest
     // before the narrowing cast so negatives do not wrap around.
-    const int p = std::atoi(v.c_str());
-    airplayPort = static_cast<uint16_t>(p < 0 ? 1 : p > 65535 ? 65535 : p);
+    int p = 0;
+    if (parseIntClamped(key, v, p))
+      airplayPort = static_cast<uint16_t>(p < 0 ? 1 : p > 65535 ? 65535 : p);
   } else if (key == "airplay_name") airplayName = trim(v);
   else if (key == "airplay_bind") airplayBind = v;
   else if (key == "airplay_boost_db") airplayBoostDb = float(std::atof(v.c_str()));
@@ -153,10 +225,23 @@ Config Config::load(int argc, char** argv) {
     }
     logf("config: read %s", path.c_str());
   }
-  for (int i = 1; i + 1 < argc; i += 2) {
-    std::string k = argv[i];
-    if (k.rfind("--", 0) == 0 && c.set(k.substr(2), argv[i + 1])) continue;
-    logf("args: ignoring '%s'", argv[i]);
+  for (int i = 1; i < argc;) {
+    const std::string k = argv[i];
+    if (k.rfind("--", 0) == 0 && i + 1 < argc) {
+      if (c.set(k.substr(2), argv[i + 1])) {
+        i += 2;
+        continue;
+      }
+      logf("args: ignoring '%s'", argv[i]);
+      i += 2;
+      continue;
+    }
+    if (k.rfind("--", 0) == 0) {
+      logf("args: ignoring '%s'", argv[i]);
+    } else {
+      logf("config: ignoring stray arg '%s'", argv[i]);
+    }
+    ++i;
   }
   c.clamp();
   return c;
@@ -200,6 +285,28 @@ void Config::clamp() {
       airplayBind.clear();
     }
   }
+  if (!dns.empty() && dns != "auto") {
+    in_addr dnsAddr{};
+    if (inet_pton(AF_INET, dns.c_str(), &dnsAddr) != 1) {
+      logf("config: dns='%s' is not 'auto', empty or an IPv4 address: using auto", dns.c_str());
+      dns.clear();
+    }
+  }
+  if (!soloistWs.empty()) {
+    const size_t colon = soloistWs.rfind(':');
+    bool ok = colon != std::string::npos && colon > 0 && colon + 1 < soloistWs.size();
+    if (ok) {
+      const std::string portStr = soloistWs.substr(colon + 1);
+      char* end = nullptr;
+      errno = 0;
+      const long p = std::strtol(portStr.c_str(), &end, 10);
+      ok = end != portStr.c_str() && end && *end == '\0' && errno != ERANGE && p >= 1 && p <= 65535;
+    }
+    if (!ok) {
+      logf("config: soloist_ws='%s' is not <host>:<port>: using 127.0.0.1:9090", soloistWs.c_str());
+      soloistWs = "127.0.0.1:9090";
+    }
+  }
 }
 
 bool updateConfigFile(const std::string& path,
@@ -228,6 +335,8 @@ bool updateConfigFile(const std::string& path,
       return fail("updateConfigFile: value for '" + key + "' contains CR/LF");
     }
     if (!isKnownConfigKey(key)) return fail("updateConfigFile: unknown config key '" + key + "'");
+    std::string rangeMsg;
+    if (!checkConfigRange(key, value, rangeMsg)) return fail(rangeMsg);
     if (!isValidConfigValue(key, value)) {
       return fail("updateConfigFile: invalid value '" + value + "' for '" + key + "'");
     }

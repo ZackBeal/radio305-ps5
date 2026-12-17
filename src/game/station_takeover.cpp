@@ -269,7 +269,7 @@ StationTakeover::Status StationTakeover::stepStation(double now) {
   if (e == NoTrackHook::Entry::Foreign) {
     if (!release(g)) return wait("another mod took the station's song line: the unlock goes back once the radio wheel closes"), Status::SteppedAside;
     aside_ = true;
-    return wait("another mod manages the station (VI-Patch?)"), Status::SteppedAside;
+    return wait("another mod manages the station"), Status::SteppedAside;
   }
   if (releasing_) {  // its hook went again before we were done: the station is ours as before
     logf("takeover: the other mod's hook is gone: taking the station again");
@@ -318,11 +318,11 @@ bool StationTakeover::release(const Mgr& g) {
   if (!releasing_) {
     releasing_ = true, active_ = false;
     if (!s_.nText && !s_.unlocked) {
-      logf("takeover: another mod hooks the game's now-playing function (VI-Patch?): standing aside, nothing written");
+      logf("takeover: another mod hooks the game's now-playing function: standing aside, nothing written");
       return songRestored;
     }
     const int back = restoreText();
-    logf("takeover: another mod hooked the game's now-playing function (VI-Patch?) while the station was ours: "
+    logf("takeover: another mod hooked the game's now-playing function while the station was ours: "
          "standing aside; name text back on %d of %u object(s), the hook is theirs now",
          back, s_.nText);
   }

@@ -21,7 +21,6 @@ PcmPipeline::PcmPipeline(uint32_t inRate, AudioFormat out, uint32_t bufferMs)
 }
 
 size_t PcmPipeline::pushInput(const uint8_t* data, size_t bytes) {
-  if (flushPending_.load(std::memory_order_acquire)) return 0;
   std::lock_guard<std::mutex> l(pushMu_);
   if (resetResampler_.exchange(false)) resampler_.reset();
 
@@ -48,16 +47,32 @@ size_t PcmPipeline::pushInput(const uint8_t* data, size_t bytes) {
 }
 
 void PcmPipeline::requestFlush() {
-  flushPending_.store(true, std::memory_order_release);
+  // No producer gate: snapshot the ring's write position under pushMu_ so the
+  // boundary covers every write published before this flush; the producer keeps
+  // accepting audio while the consumer skips everything below the boundary.
+  // A pull that was already in progress when requestFlush() was called may
+  // return samples from below the new boundary: intentional, we do not promise
+  // retroactive cancellation of an in-flight pull call.
+  std::lock_guard<std::mutex> l(pushMu_);
+  const uint64_t head = ring_.headAcquire();
+  flushBoundary_.store(head, std::memory_order_release);
   resetResampler_.store(true, std::memory_order_release);
+  flushGen_.fetch_add(1, std::memory_order_acq_rel);
   stats_.flushes.fetch_add(1, std::memory_order_release);
 }
 
 size_t PcmPipeline::pull(int16_t* out, size_t frames) {
   lastPullNs_.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-  if (flushPending_.load(std::memory_order_acquire)) {
-    ring_.discard(ring_.readable());
-    flushPending_.store(false, std::memory_order_release);
+  // A pull already in progress when requestFlush() was called may return
+  // samples from below the new boundary (intentional, no retroactive
+  // cancellation). Advance the consumer-owned tail to the boundary snapshot,
+  // bounded by the acquired head, so stale audio can't leak past this pull.
+  const uint64_t boundary = flushBoundary_.load(std::memory_order_acquire);
+  const uint64_t head = ring_.headAcquire();
+  uint64_t tail = ring_.tailRelaxed();
+  if (tail < boundary) {
+    tail = std::min(boundary, head);
+    ring_.setTailRelease(tail);
   }
   const size_t got = ring_.read(out, frames);
   if (got < frames) {
@@ -70,9 +85,16 @@ size_t PcmPipeline::pull(int16_t* out, size_t frames) {
 
 size_t PcmPipeline::pullAvailable(int16_t* out, size_t maxFrames) {
   lastPullNs_.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-  if (flushPending_.load(std::memory_order_acquire)) {
-    ring_.discard(ring_.readable());
-    flushPending_.store(false, std::memory_order_release);
+  // A pull already in progress when requestFlush() was called may return
+  // samples from below the new boundary (intentional, no retroactive
+  // cancellation). Advance the consumer-owned tail to the boundary snapshot,
+  // bounded by the acquired head, so stale audio can't leak past this pull.
+  const uint64_t boundary = flushBoundary_.load(std::memory_order_acquire);
+  const uint64_t head = ring_.headAcquire();
+  uint64_t tail = ring_.tailRelaxed();
+  if (tail < boundary) {
+    tail = std::min(boundary, head);
+    ring_.setTailRelease(tail);
   }
   const size_t got = ring_.read(out, maxFrames);
   stats_.framesOut.fetch_add(got, std::memory_order_relaxed);

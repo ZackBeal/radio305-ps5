@@ -59,27 +59,45 @@ struct Shared {
   std::mutex mu;  // exchange() runs one at a time (art threads only; nothing is in a hurry)
   bool ready = false;
   std::string caPath, why;
-  mbedtls_entropy_context entropy;
-  mbedtls_ctr_drbg_context drbg;
-  mbedtls_x509_crt ca;
+  mbedtls_entropy_context* entropy = nullptr;
+  mbedtls_ctr_drbg_context* drbg = nullptr;
+  mbedtls_x509_crt* ca = nullptr;
+  static void freeCtx(mbedtls_x509_crt* c, mbedtls_ctr_drbg_context* d, mbedtls_entropy_context* e) {
+    if (c) mbedtls_x509_crt_free(c);
+    if (d) mbedtls_ctr_drbg_free(d);
+    if (e) mbedtls_entropy_free(e);
+    delete c;
+    delete d;
+    delete e;
+  }
+  ~Shared() { freeCtx(ca, drbg, entropy); }
   bool init(const std::string& path) {
     if (ready && path == caPath) return true;
-    if (!ready) {
-      if (psa_crypto_init() != PSA_SUCCESS) return why = "psa_crypto_init failed", false;
-      mbedtls_entropy_init(&entropy);
-      mbedtls_entropy_add_source(&entropy, osEntropy, nullptr, 32, MBEDTLS_ENTROPY_SOURCE_STRONG);
-      mbedtls_ctr_drbg_init(&drbg);
-      static const unsigned char pers[] = "radio305";
-      if (const int rc = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, pers, sizeof pers - 1))
-        return why = err("random generator", rc), false;
-      mbedtls_x509_crt_init(&ca);
-    } else {
-      mbedtls_x509_crt_free(&ca);
-      mbedtls_x509_crt_init(&ca);
-    }
-    const int rc = mbedtls_x509_crt_parse_file(&ca, path.c_str());
-    if (rc < 0 || !ca.version) return why = err(("CA bundle " + path).c_str(), rc), false;
-    caPath = path, ready = true;
+    mbedtls_entropy_context* newEntropy = new mbedtls_entropy_context{};
+    mbedtls_ctr_drbg_context* newDrbg = new mbedtls_ctr_drbg_context{};
+    mbedtls_x509_crt* newCa = new mbedtls_x509_crt{};
+    mbedtls_entropy_init(newEntropy);
+    mbedtls_ctr_drbg_init(newDrbg);
+    mbedtls_x509_crt_init(newCa);
+    const auto fail = [&](const std::string& w) {
+      freeCtx(newCa, newDrbg, newEntropy);
+      ready = false;
+      why = w;
+      return false;
+    };
+    if (psa_crypto_init() != PSA_SUCCESS) return fail("psa_crypto_init failed");
+    mbedtls_entropy_add_source(newEntropy, osEntropy, nullptr, 32, MBEDTLS_ENTROPY_SOURCE_STRONG);
+    static const unsigned char pers[] = "radio305";
+    if (const int rc = mbedtls_ctr_drbg_seed(newDrbg, mbedtls_entropy_func, newEntropy, pers, sizeof pers - 1))
+      return fail(err("random generator", rc));
+    const int rc = mbedtls_x509_crt_parse_file(newCa, path.c_str());
+    if (rc < 0 || !newCa->version) return fail(err(("CA bundle " + path).c_str(), rc));
+    freeCtx(ca, drbg, entropy);
+    entropy = newEntropy;
+    drbg = newDrbg;
+    ca = newCa;
+    caPath = path;
+    ready = true;
     return true;
   }
 };
@@ -102,8 +120,8 @@ bool exchange(int fd, const std::string& host, const std::string& caFile, const 
   int rc = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
   if (!rc) {
     mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_ca_chain(&conf, &s.ca, nullptr);
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &s.drbg);
+    mbedtls_ssl_conf_ca_chain(&conf, s.ca, nullptr);
+    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, s.drbg);
     rc = mbedtls_ssl_setup(&ssl, &conf);
   }
   if (!rc) rc = mbedtls_ssl_set_hostname(&ssl, host.c_str());
@@ -133,15 +151,25 @@ bool exchange(int fd, const std::string& host, const std::string& caFile, const 
     }
     if (off == request.size()) {
       unsigned char buf[16384];
+      bool readOk = false;
       for (;;) {
         rc = mbedtls_ssl_read(&ssl, buf, sizeof buf);
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE ||
             rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
           continue;
-        if (rc <= 0 || reply.size() > (8u << 20)) break;  // 0 / close_notify / error: the reply ends
-        reply.insert(reply.end(), buf, buf + rc);
+        if (rc > 0) {
+          reply.insert(reply.end(), buf, buf + rc);
+          if (reply.size() > (8u << 20)) {  // intentional bound on the reply
+            readOk = true;
+            break;
+          }
+          continue;
+        }
+        // Clean end only; a truncated stream (any other error) is not a complete reply.
+        readOk = (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY);
+        break;
       }
-      ok = !reply.empty();
+      ok = readOk && !reply.empty();
       if (!ok) why = host + ": " + err("TLS read", rc);
       mbedtls_ssl_close_notify(&ssl);
     } else {

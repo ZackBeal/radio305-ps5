@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +44,20 @@ int tcpConnect(uint32_t ipv4 /* network order */, uint16_t port, int timeoutMs) 
   // SO_SNDTIMEO does not bound connect() on the PS5 (an unanswered SYN waits ~75 s),
   // so connect non-blocking and wait with poll.
   const int fl = fcntl(fd, F_GETFL, 0);
-  fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  if (fl < 0) {
+    const int e = errno;
+    logf("http: tcpConnect fcntl(F_GETFL) failed: %s", std::strerror(e));
+    close(fd);
+    errno = e;
+    return -1;
+  }
+  if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+    const int e = errno;
+    logf("http: tcpConnect fcntl(F_SETFL) failed: %s", std::strerror(e));
+    close(fd);
+    errno = e;
+    return -1;
+  }
   if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a)) {
     int err = errno;
     if (err == EINPROGRESS) {
@@ -54,12 +68,19 @@ int tcpConnect(uint32_t ipv4 /* network order */, uint16_t port, int timeoutMs) 
       else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el)) err = errno;
     }
     if (err) {
+      (void)fcntl(fd, F_SETFL, fl);
       close(fd);
       errno = err;
       return -1;
     }
   }
-  fcntl(fd, F_SETFL, fl);
+  if (fcntl(fd, F_SETFL, fl) < 0) {
+    const int e = errno;
+    logf("http: tcpConnect restoring fcntl(F_SETFL) failed: %s", std::strerror(e));
+    close(fd);
+    errno = e;
+    return -1;
+  }
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   return fd;
@@ -108,8 +129,15 @@ std::vector<uint32_t> dnsAll(const std::string& server, const std::string& name)
     pollfd pf{fd, POLLIN, 0};
     if (poll(&pf, 1, 2000) <= 0) continue;
     uint8_t r[1500];
-    const ssize_t rl = recv(fd, r, sizeof r, 0);
-    if (rl < 12 || r[0] != q[0] || r[1] != q[1] || (r[3] & 0xf)) continue;
+    sockaddr_in from{};
+    socklen_t fromlen = sizeof from;
+    const ssize_t rl = recvfrom(fd, r, sizeof r, 0, reinterpret_cast<sockaddr*>(&from), &fromlen);
+    if (rl < 12) continue;
+    // Accept only the server we asked, a response (QR set), matching ID, RCODE 0.
+    if (from.sin_addr.s_addr != a.sin_addr.s_addr || from.sin_port != a.sin_port) continue;
+    if (r[0] != q[0] || r[1] != q[1]) continue;
+    if (!(r[2] & 0x80)) continue;
+    if (r[3] & 0xf) continue;
     const int an = r[6] << 8 | r[7];
     size_t o = n;
     for (int i = 0; i < an && o + 12 <= size_t(rl); ++i) {
@@ -144,8 +172,11 @@ bool parseUrl(const std::string& url, Url& u) {
   u.path = slash == std::string::npos ? "/" : url.substr(slash);
   const size_t colon = host.find(':');
   if (colon != std::string::npos) {
-    const int p = std::atoi(host.c_str() + colon + 1);
-    if (p <= 0 || p > 65535) return false;
+    const char* s = host.c_str() + colon + 1;
+    char* end = nullptr;
+    errno = 0;
+    const long p = std::strtol(s, &end, 10);
+    if (errno || !end || end == s || *end != '\0' || p <= 0 || p > 65535) return false;
     u.port = uint16_t(p), host.resize(colon);
   }
   u.host = host;
@@ -185,6 +216,49 @@ bool parseResponse(const std::vector<uint8_t>& raw, int& status, std::string& lo
 }
 
 namespace {
+// A complete-enough HTTP reply: the headers are present, and when a
+// non-chunked Content-Length is given, the body has not been truncated.
+bool httpReplyComplete(const std::string& host, const std::vector<uint8_t>& raw, std::string& why) {
+  static const uint8_t sep[] = {'\r', '\n', '\r', '\n'};
+  const auto end = std::search(raw.begin(), raw.end(), sep, sep + 4);
+  if (end == raw.end()) {
+    why = host + ": incomplete HTTP headers";
+    return false;
+  }
+  const size_t hdrEnd = size_t(end - raw.begin());
+  const std::string head(raw.begin(), end);
+  bool hasCl = false, chunked = false;
+  unsigned long long cl = 0;
+  for (size_t p = head.find("\r\n"); p != std::string::npos;) {
+    const size_t q = head.find("\r\n", p + 2);
+    const std::string line = head.substr(p + 2, q == std::string::npos ? std::string::npos : q - p - 2);
+    if (line.size() >= 15 && strncasecmp(line.c_str(), "content-length:", 15) == 0) {
+      const char* s = line.c_str() + 15;
+      while (*s == ' ' || *s == '\t') ++s;
+      char* e = nullptr;
+      errno = 0;
+      const unsigned long long n = std::strtoull(s, &e, 10);
+      if (*s != '-' && e != s && errno != ERANGE) {
+        while (*e == ' ' || *e == '\t') ++e;
+        if (*e == '\0') hasCl = true, cl = n;
+      }
+    } else if (line.size() >= 18 && strncasecmp(line.c_str(), "transfer-encoding:", 18) == 0) {
+      std::string v = line.substr(18);
+      for (auto& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+      if (v.find("chunked") != std::string::npos) chunked = true;
+    }
+    p = q;
+  }
+  if (hasCl && !chunked) {
+    const size_t bodyLen = raw.size() - (hdrEnd + 4);
+    if (bodyLen < cl) {
+      why = host + ": truncated reply (" + std::to_string(bodyLen) + " of " + std::to_string(cl) + " bytes)";
+      return false;
+    }
+  }
+  return true;
+}
+
 // One request to one URL, every address the name has (two rounds, 4 s connect timeout each).
 bool fetchOnce(const std::string& dns, const Url& u, const HttpOptions& o, std::vector<uint8_t>& raw, std::string& why) {
   const std::string req = "GET " + u.path + " HTTP/1.0\r\nHost: " + u.host + "\r\nUser-Agent: " + o.userAgent +
@@ -205,17 +279,39 @@ bool fetchOnce(const std::string& dns, const Url& u, const HttpOptions& o, std::
       }
       raw.clear();
       bool ok;
+      bool recvTimedOut = false;
       if (u.https) {
         ok = tls::exchange(fd, u.host, o.caFile, req, raw, why);
       } else {
         ok = sendAll(fd, req.data(), req.size());
-        uint8_t buf[16384];
-        ssize_t r;
-        while (ok && (r = recv(fd, buf, sizeof buf, 0)) > 0 && raw.size() < (8u << 20)) raw.insert(raw.end(), buf, buf + r);
         if (!ok) why = u.host + ": send failed";
+        else {
+          uint8_t buf[16384];
+          for (;;) {
+            if (raw.size() >= (8u << 20)) break;
+            const ssize_t r = recv(fd, buf, sizeof buf, 0);
+            if (r > 0) {
+              raw.insert(raw.end(), buf, buf + r);
+              continue;
+            }
+            if (r == 0) break;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) recvTimedOut = true;
+            else why = u.host + ": recv failed errno " + std::to_string(errno);
+            ok = false;
+            break;
+          }
+        }
       }
       close(fd);
-      if (ok && raw.size() >= 12) return true;
+      if (recvTimedOut) {
+        why = u.host + " (" + ipt + "): recv timed out";
+        continue;
+      }
+      if (ok && raw.size() >= 12) {
+        if (httpReplyComplete(u.host, raw, why)) return true;
+        ok = false;
+      }
       if (ok) why = u.host + " (" + ipt + ") sent no reply";
     }
   }

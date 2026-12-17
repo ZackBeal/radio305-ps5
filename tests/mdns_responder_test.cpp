@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -63,6 +64,19 @@ std::vector<uint8_t> makeQuery(const std::string& dotted) {
   for (char c : encodedName(dotted)) q.push_back(static_cast<uint8_t>(c));
   put16(0x000C);  // QTYPE PTR
   put16(0x0001);  // QCLASS IN
+  return q;
+}
+
+// A query packet with one PTR question per name (QDCOUNT = names.size()).
+std::vector<uint8_t> makeMultiQuery(const std::vector<std::string>& dotted) {
+  std::vector<uint8_t> q = {0x00, 0x00,                                      // ID
+                            0x00, 0x00,                                      // flags: query
+                            0x00, static_cast<uint8_t>(dotted.size()),       // QDCOUNT
+                            0x00, 0x00, 0x00, 0x00, 0x00, 0x00};            // AN/NS/AR
+  for (const std::string& name : dotted) {
+    for (char c : encodedName(name)) q.push_back(static_cast<uint8_t>(c));
+    q.insert(q.end(), {0x00, 0x0C, 0x00, 0x01});  // QTYPE PTR, QCLASS IN
+  }
   return q;
 }
 
@@ -303,6 +317,87 @@ int main() {
     assert(scoped.start(testConfig()));
     assert(scoped.running());
     assert(scoped.boundPort() != 0);
+  }
+
+  // A response callback that calls stop() on the responder thread, while an
+  // external stop() holds the lifecycle lock and joins that thread, must not
+  // deadlock: the self-stop returns at once and the join completes.
+  {
+    MdnsResponder racer;
+    assert(racer.start(testConfig()));
+    const uint16_t racePort = racer.boundPort();
+    assert(racePort != 0);
+    std::atomic<int> raceCb{0};
+    racer.setResponseCallback([&racer, &raceCb](const uint8_t*, size_t, uint32_t) {
+      raceCb.fetch_add(1);
+      // Keep the callback in flight while the external stop() takes the lock and joins.
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      racer.stop();  // must not block on the lifecycle lock
+    });
+    std::vector<uint8_t> racePkt = makeQuery("_dacp._tcp.local");
+    racePkt[2] = static_cast<uint8_t>(racePkt[2] | 0x80);  // a response packet
+    const int raceClient = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(raceClient >= 0);
+    assert(sendToLocal(raceClient, racePort, racePkt));
+    ::close(raceClient);
+    const auto raceDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (raceCb.load() < 1 && std::chrono::steady_clock::now() < raceDeadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(raceCb.load() == 1);
+    auto ext = std::async(std::launch::async, [&racer] { racer.stop(); });
+    // On a deadlock, assert aborts here (the future's destructor never runs).
+    assert(ext.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    assert(!racer.running());
+    assert(racer.boundPort() == 0);
+  }
+
+  // Reply suppression: distinct questions in one query packet are all answered
+  // (the rate cap gates the packet, not each question); the same question asked
+  // again within 1 s gets no reply; after 1 s it is answered again.
+  {
+    MdnsResponder rr;
+    assert(rr.start(testConfig()));
+    const uint16_t rrPort = rr.boundPort();
+    assert(rrPort != 0);
+    const int rc = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(rc >= 0);
+
+    const std::vector<std::string> three = {"_raop._tcp.local", "TestBox._raop._tcp.local",
+                                            "TestBox.local"};
+    assert(sendToLocal(rc, rrPort, makeMultiQuery(three)));
+    // Collect the three replies and measure the 1-s suppression window from the
+    // first reply (the responder has a 250 ms announce burst before it processes
+    // incoming queries, so measuring from send-time would be too tight).
+    int got = 0;
+    auto firstReply = std::chrono::steady_clock::time_point::min();
+    const auto collectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (got < 3 && std::chrono::steady_clock::now() < collectDeadline) {
+      if (!recvWithTimeout(rc, 100).empty()) {
+        if (firstReply == std::chrono::steady_clock::time_point::min())
+          firstReply = std::chrono::steady_clock::now();
+        ++got;
+      }
+    }
+    assert(got == 3);
+    assert(firstReply != std::chrono::steady_clock::time_point::min());
+
+    // The same question about 100 ms later (within 1 s of the first answer): silent.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    assert(sendToLocal(rc, rrPort, makeQuery("_raop._tcp.local")));
+    assert(recvWithTimeout(rc, 300).empty());
+
+    // Once more than 1 s has passed since the first reply, it is answered again.
+    std::this_thread::sleep_for(firstReply + std::chrono::milliseconds(1200) -
+                                std::chrono::steady_clock::now());
+    assert(sendToLocal(rc, rrPort, makeQuery("_raop._tcp.local")));
+    std::vector<uint8_t> again;
+    const auto againDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (again.empty() && std::chrono::steady_clock::now() < againDeadline)
+      again = recvWithTimeout(rc, 200);
+    assert(!again.empty());
+
+    ::close(rc);
+    rr.stop();
   }
 
   std::printf("ok\n");

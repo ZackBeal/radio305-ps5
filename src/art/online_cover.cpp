@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ZackBeal
 #include "online_cover.hpp"
+#include "online_covers_cancel.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "../platform/platform.hpp"
@@ -181,6 +185,7 @@ std::string OnlineCovers::deezerCover(const std::string& text, const std::string
 
 bool OnlineCovers::find(const std::string& artist, const std::string& title, std::vector<uint8_t>& image) {
   image.clear();
+  if (online_covers_cancel::stopping()) return false;
   const Source src = source();
   if (src == Source::None) return false;
   if (title.empty() || !fetch_) return false;
@@ -197,9 +202,14 @@ bool OnlineCovers::find(const std::string& artist, const std::string& title, std
   }
   // the network failed lately (offline, or unreachable from here): no long retries per song
   if (nowS() < retryAt) return false;
+  if (online_covers_cancel::stopping()) return false;
   bool answered = true;
   const bool ok = src == Source::Deezer ? findDeezer(artist, title, image, answered)
                                             : findMusicBrainz(artist, title, image, answered);
+  if (online_covers_cancel::stopping()) {
+    image.clear();  // stopped mid-lookup: no partial answer, no cache/log write
+    return false;
+  }
   if (!ok) return false;  // offline (a pause is set) or an odd answer: not remembered
   if (image.empty() && !answered) return false;  // an odd answer: not remembered, asked again next time
   ensureDir(dir_.c_str());
@@ -227,23 +237,27 @@ bool OnlineCovers::findMusicBrainz(const std::string& artist, const std::string&
   };
   // the original release first (strict search); compilations etc. only if it finds nothing with a cover
   for (int strict = 1; strict >= 0 && image.empty(); --strict) {
+    if (online_covers_cancel::stopping()) return false;
     now = nowS();
     double last;
     {
       std::lock_guard<std::mutex> l(mu_);
       last = lastSearch_;
     }
-    if (now - last < 1.1) std::this_thread::sleep_for(std::chrono::duration<double>(1.1 - (now - last)));
+    if (now - last < 1.1 && !online_covers_cancel::waitSeconds(1.1 - (now - last))) return false;
     {
       std::lock_guard<std::mutex> l(mu_);
       lastSearch_ = now = nowS();
     }
     status = 0;
     const auto body = fetch_(searchUrl(artist, title, strict != 0), &status);  // (503 = MusicBrainz throttling)
+    if (online_covers_cancel::stopping()) return false;
     if (body.empty()) return offline("MusicBrainz");
     for (const auto& rg : releaseGroups(std::string(body.begin(), body.end()), 3, artist)) {
+      if (online_covers_cancel::stopping()) return false;
       status = 0;
       image = fetch_(coverUrl(rg), &status);
+      if (online_covers_cancel::stopping()) return false;
       if (!image.empty()) break;
       if (status != 404) answered = false;  // 404 = this release group has no front cover: the next one
       if (!status) return offline("the Cover Art Archive");
@@ -266,15 +280,19 @@ bool OnlineCovers::findDeezer(const std::string& artist, const std::string& titl
   };
   std::string url;
   for (int strict = 1; strict >= 0 && url.empty(); --strict) {
+    if (online_covers_cancel::stopping()) return false;
     status = 0;
     const auto body = fetch_(deezerUrl(artist, title, strict != 0), &status);
+    if (online_covers_cancel::stopping()) return false;
     if (body.empty()) return offline("Deezer");
     url = deezerCover(std::string(body.begin(), body.end()), artist);
     if (artist.empty()) break;  // the loose query is the same one
   }
   if (url.empty()) return true;  // none found
+  if (online_covers_cancel::stopping()) return false;
   status = 0;
   image = fetch_(url, &status);
+  if (online_covers_cancel::stopping()) return false;
   if (image.empty()) {
     if (!status) return offline("Deezer's image server");
     answered = false;

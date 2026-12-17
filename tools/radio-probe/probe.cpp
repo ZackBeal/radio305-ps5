@@ -150,7 +150,7 @@ void checks(sr::GameMemory& m) {
     // the game's code, into that mod's own block.
     const bool hooked = slot0 >= kBase + 0x8F692DC && slot0 < kBase + 0x10000000;
     check(hooked, "wave player vtable slot 0", "(%#llx: %s; GenerateFrame is %#llx)", (unsigned long long)slot0,
-          hooked ? "already hooked by another mod (VI-Patch radio?)" : "unexpected", (unsigned long long)(kBase + gen));
+          hooked ? "already hooked by another mod" : "unexpected", (unsigned long long)(kBase + gen));
   }
   uint64_t tvt = 0, tslot = 0;
   if (need("ui_texture_vtable", tvt))
@@ -501,9 +501,9 @@ void textDump(sr::GameMemory& m) {
   uint32_t hits = 0;
   rd(m, kBase + 0xE7C7180, cap);
   rd(m, kBase + 0xE7C7188, hits);
-  L("VI-Patch name capture: object %#llx, hits %u", (unsigned long long)cap, hits);
+  L("another mod name capture: object %#llx, hits %u", (unsigned long long)cap, hits);
   dumpObject(m, "captured text object", cap);
-  L("VI-Patch label buffers: A \"%s\" B \"%s\"", cstr(m, kBase + 0xE7C6D80).c_str(), cstr(m, kBase + 0xE7C6E80).c_str());
+  L("another mod label buffers: A \"%s\" B \"%s\"", cstr(m, kBase + 0xE7C6D80).c_str(), cstr(m, kBase + 0xE7C6E80).c_str());
 }
 
 // ---- icon write test (mode "icontest"): the FIRST write into the game ----
@@ -1453,7 +1453,7 @@ void unlockTest(sr::GameMemory& m) {
   L("unlocktest: hidden station index %d (wheel %u, count %u), asset %#llx: byte+1 %02x order %u effect %#010x; "
     "highest wheel order %u",
     idx, wheel, count, (unsigned long long)asset, flags, order, eff, maxOrder);
-  if (uint32_t(idx) < wheel || !(flags & 0x10)) return L("unlocktest: already on the wheel / not hidden (VI-Patch?): nothing done");
+  if (uint32_t(idx) < wheel || !(flags & 0x10)) return L("unlocktest: already on the wheel / not hidden: nothing done");
   if (!countdown(probeDelay(), "unlock test")) return L("unlocktest: quit during the delay: nothing done");
   struct {
     uint32_t cap, count;

@@ -9,10 +9,12 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -197,18 +199,18 @@ bool MdnsResponder::start(const Config& cfg) {
 }
 
 void MdnsResponder::stop() {
+  // Self-stop from run() (a response callback): only flag stopping and return,
+  // before taking lifecycleMu_. An external stop() holds that lock while it
+  // joins run(), so locking here would deadlock. Do not detach and close fd_
+  // underneath run(); the external stop() joins the thread and closes the socket.
+  if (thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+    stopping_.store(true);
+    return;
+  }
   std::lock_guard<std::mutex> lifecycleLock(lifecycleMu_);
   if (!running_.load() && fd_ < 0 && !thread_.joinable()) return;
 
   stopping_.store(true);
-  if (thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
-    // Self-stop from run(): only flag stopping and return. Do not detach
-    // and close fd_ underneath run(), which captured its own copy of the
-    // fd and is still using it; a later external stop() joins the thread
-    // and closes the socket. run() never locks lifecycleMu_, so holding
-    // it here cannot deadlock the responder thread.
-    return;
-  }
   // Also covers an early-exit run() (running_ already false, thread
   // finished but still joinable, fd_ left open by run()): join reaps it
   // at once and the close below releases fd_ if not already closed (-1).
@@ -252,6 +254,18 @@ void MdnsResponder::run() {
   sendPacket(fd, announce, mcast);
   if (!sleepSliceMs(250)) sendPacket(fd, announce, mcast);
   auto lastAnnounce = std::chrono::steady_clock::now();
+  // Reply suppression, bounded and not per-source:
+  //  - per question: the same question is answered at most once per second
+  //    (16-entry round-robin table; the slot being written is the oldest);
+  //  - aggregate: at most one answered query packet per 10 ms (100/s). The cap
+  //    gates a whole packet, so distinct questions in one query are all answered.
+  struct QEntry {
+    std::string q;
+    std::chrono::steady_clock::time_point t;
+  };
+  std::array<QEntry, 16> recent{};
+  size_t recentNext = 0;  // round-robin writer
+  auto aggLast = std::chrono::steady_clock::time_point::min();
 
   std::vector<uint8_t> buf(4096);
   while (!stopping_.load()) {
@@ -282,13 +296,31 @@ void MdnsResponder::run() {
         } else {
           const auto questions =
               incomingQuestions(buf.data(), static_cast<size_t>(n));
+          const auto now = std::chrono::steady_clock::now();
+          const bool aggregateOpen = aggLast == std::chrono::steady_clock::time_point::min() ||
+                                     now - aggLast >= std::chrono::milliseconds(10);
+          bool answered = false;
           for (const std::string& question : questions) {
+            if (!aggregateOpen) break;
             const std::vector<uint8_t> reply = respondTo(cfg_.service, question);
             if (reply.empty()) continue;
+            bool suppressed = false;
+            for (const QEntry& e : recent) {
+              if (!e.q.empty() && e.q == question &&
+                  now - e.t < std::chrono::milliseconds(1000)) {
+                suppressed = true;
+                break;
+              }
+            }
+            if (suppressed) continue;
+            recent[recentNext] = {question, now};
+            recentNext = (recentNext + 1) % recent.size();
             // Multicast mode answers the group; unicast/test mode (no group
             // join) answers the sender directly so a local querier sees it.
             sendPacket(fd, reply, cfg_.joinMulticast ? mcast : from);
+            answered = true;
           }
+          if (answered) aggLast = now;
         }
       }
     }

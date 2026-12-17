@@ -227,8 +227,12 @@ int NativeSink::targetSoundId() {
 bool NativeSink::isOurBlock(uint64_t b) {
   uint64_t tag[2] = {};
   if (mem_.read(b + kOffTag, tag, sizeof tag) && !std::memcmp(tag, kTag, 8) && tag[1] == b) return true;
-  uint64_t mixer = 0, engine = 0;  // a block from before the tag: our mixer's state names the game's mixer
-  return mem_.read(b + kOffState + offsetof(MixerState, mixer), &mixer, 8) &&
+  // Pre-tag legacy path: require full mixer-code byte-match AND state pointers; the
+  // weak check (state pointers alone) could reuse a crashed partial install.
+  std::vector<uint8_t> head(sizeof kMixer);
+  uint64_t mixer = 0, engine = 0;
+  return mem_.read(b, head.data(), head.size()) && std::memcmp(head.data(), kMixer, sizeof kMixer) == 0 &&
+         mem_.read(b + kOffState + offsetof(MixerState, mixer), &mixer, 8) &&
          mem_.read(b + kOffState + offsetof(MixerState, engine), &engine, 8) && mixer == kModuleBase + a_.mixer &&
          engine == kModuleBase + a_.engine;
 }
@@ -289,11 +293,6 @@ bool NativeSink::install(double now) {
   }
   lastMapWhy_.clear();
   if (mapper_.reused()) logf("native: reusing our block at %#llx", (unsigned long long)block);
-  {  // our mark (also on a block from before the tag)
-    uint64_t tag[2] = {0, block};
-    std::memcpy(tag, kTag, 8);
-    mem_.write(block + kOffTag, tag, sizeof tag);
-  }
 
   // A reused block that something still calls: another mod's hook (started after an earlier run
   // of ours) took our mixer as its "original". Installing in front of it would make
@@ -331,6 +330,16 @@ bool NativeSink::install(double now) {
       seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
       logf("native: our mixer is still called by %#llx (it chained to us): staying behind it, station sound id %d",
            (unsigned long long)old, target);
+      {  // post-state-refresh: ensure tag is present (idempotent if already correct)
+        uint64_t tag[2] = {0, block}, back[2] = {};
+        std::memcpy(tag, kTag, 8);
+        if (!mem_.write(block + kOffTag, tag, sizeof tag) || !mem_.read(block + kOffTag, back, sizeof back) ||
+            std::memcmp(back, tag, sizeof tag)) {
+          logf("native: tag write on reused block failed");
+          nextTry_ = now + 10;
+          return false;
+        }
+      }
       return true;
     }
   }
@@ -352,6 +361,16 @@ bool NativeSink::install(double now) {
     logf("native: writing the mixer failed");
     nextTry_ = now + 10;
     return false;
+  }
+  {  // publish tag after all state is written AND verified; before slot-0 sees it
+    uint64_t tag[2] = {0, block}, back[2] = {};
+    std::memcpy(tag, kTag, 8);
+    if (!mem_.write(block + kOffTag, tag, sizeof tag) || !mem_.read(block + kOffTag, back, sizeof back) ||
+        std::memcmp(back, tag, sizeof tag)) {
+      logf("native: tag write failed");
+      nextTry_ = now + 10;
+      return false;
+    }
   }
   // One live write: the game picks it up on its next call. No stop needed for 8 aligned bytes.
   uint64_t now8 = 0;

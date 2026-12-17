@@ -13,7 +13,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cerrno>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <random>
 
 #include "../art/cover_art.hpp"
@@ -33,6 +37,18 @@ using net::sendAll;
 using net::tcpConnect;
 
 // ---- minimal WebSocket client (RFC 6455): text frames, ping/pong, close ----
+constexpr int kConnectTimeoutMs = 1000;  // bound tcpConnect so a stop is prompt
+constexpr int kBaseBackoffMs = 2000;     // first reconnect delay
+constexpr int kMaxBackoffMs = 30000;     // backoff cap
+constexpr int kPingEveryS = 15;          // WS keepalive ping interval (idle)
+constexpr int kStallAfterS = 30;         // no inbound frame this long: dead link
+
+int remainingMs(std::chrono::steady_clock::time_point deadline) {
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= deadline) return 0;
+  return int(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+}
+
 bool wsSend(int fd, uint8_t op, const std::string& payload) {
   std::vector<uint8_t> f;
   f.push_back(uint8_t(0x80 | op));
@@ -50,8 +66,24 @@ bool wsSend(int fd, uint8_t op, const std::string& payload) {
   return sendAll(fd, f.data(), f.size());
 }
 
-bool readFull(int fd, uint8_t* p, size_t n, const std::atomic<bool>& running) {
+bool readFull(int fd, uint8_t* p, size_t n, const std::atomic<bool>& running,
+              std::chrono::steady_clock::time_point& lastIn,
+              std::chrono::steady_clock::time_point& lastPing, std::mutex& wsMx) {
   while (n) {
+    if (!running) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastIn >= std::chrono::seconds(kStallAfterS)) {
+      logf("soloist: ws stall, reconnecting");
+      return false;
+    }
+    if (now - lastPing >= std::chrono::seconds(kPingEveryS)) {
+      std::lock_guard<std::mutex> lk(wsMx);
+      if (!wsSend(fd, 9, "")) {
+        logf("soloist: wsSend failed (ping)");
+        return false;
+      }
+      lastPing = now;
+    }
     pollfd pf{fd, POLLIN, 0};
     const int pr = poll(&pf, 1, 500);
     if (!running) return false;
@@ -59,6 +91,7 @@ bool readFull(int fd, uint8_t* p, size_t n, const std::atomic<bool>& running) {
     if (pr < 0) return false;
     const ssize_t r = recv(fd, p, n, 0);
     if (r <= 0) return false;
+    lastIn = std::chrono::steady_clock::now();
     p += r;
     n -= size_t(r);
   }
@@ -86,17 +119,36 @@ SoloistLink::SoloistLink(std::string wsHostPort, std::string dnsServer, std::str
   if (!caBundle.empty() && access(caBundle.c_str(), R_OK) == 0) ca_ = std::move(caBundle);
   else logf("soloist: no CA bundle at %s: album art over plain HTTP", caBundle.c_str());
   const size_t c = wsHostPort.rfind(':');
-  host_ = wsHostPort.substr(0, c);
-  if (c != std::string::npos) port_ = uint16_t(std::atoi(wsHostPort.c_str() + c + 1));
+  if (c == std::string::npos) {
+    host_ = wsHostPort;
+    logf("soloist: soloist_ws missing port, using default 9090");
+  } else {
+    host_ = wsHostPort.substr(0, c);
+    const char* begin = wsHostPort.c_str() + c + 1;
+    char* end = nullptr;
+    const long p = std::strtol(begin, &end, 10);
+    if (end == begin || *end != '\0' || p < 1 || p > 65535)
+      logf("soloist: bad soloist_ws port '%s', using default 9090", begin);
+    else
+      port_ = uint16_t(p);
+  }
   thread_ = std::thread(&SoloistLink::run, this);
 }
 
+// Worst case for the join after `running_` is flipped: one bounded tcpConnect poll
+// (kConnectTimeoutMs = 1 s) + one 500 ms readFull poll + a 250 ms handshake poll; the
+// backoff waits wake at once on stopCv_. So run() returns well under 2 s, inside the
+// 5 s ShutdownDeadline. No pthread_cancel/kill, no detach.
 SoloistLink::~SoloistLink() {
   {
     std::lock_guard<std::mutex> l(covers_->mu);  // waits for a cover being handed over right now
     covers_->alive = false;
   }
-  running_ = false;
+  {
+    std::lock_guard<std::mutex> lk(stopMu_);
+    running_ = false;
+  }
+  stopCv_.notify_all();  // wakes a reconnect/backoff wait at once
   {
     std::lock_guard<std::mutex> lk(wsMx_);
     if (fd_ >= 0) shutdown(fd_, SHUT_RDWR);
@@ -104,11 +156,19 @@ SoloistLink::~SoloistLink() {
   if (thread_.joinable()) thread_.join();
 }
 
+void SoloistLink::waitStop(int ms) {
+  std::unique_lock<std::mutex> lk(stopMu_);
+  stopCv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return !running_.load(); });
+}
+
 void SoloistLink::command(const char* name) {
   std::lock_guard<std::mutex> lk(wsMx_);
   if (fd_ < 0) return;
   logf("soloist: command %s", name);
-  wsSend(fd_, 1, std::string("{\"type\":\"command\",\"command\":\"") + name + "\"}");
+  if (!wsSend(fd_, 1, std::string("{\"type\":\"command\",\"command\":\"") + name + "\"}")) {
+    logf("soloist: wsSend failed (command)");
+    shutdown(fd_, SHUT_RDWR);  // let run() notice the dead link and reconnect
+  }
 }
 
 void SoloistLink::fetchCover(std::string url) {
@@ -151,20 +211,29 @@ void SoloistLink::setLink(SourceLink l) {
 void SoloistLink::handle(const std::string& text) {
   json m = json::parse(text, nullptr, false);
   if (m.is_discarded() || !m.is_object()) return;
-  const std::string type = m.value("type", "");
+  const std::string type = m.contains("type") && m["type"].is_string() ? m["type"].get<std::string>() : "";
   if (type == "track_changed") {  // this event's item can lack creators/parent: ask for the full state
     std::lock_guard<std::mutex> lk(wsMx_);
-    if (fd_ >= 0) wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}");
+    if (fd_ >= 0 && !wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}")) {
+      logf("soloist: wsSend failed (get_state)");
+      shutdown(fd_, SHUT_RDWR);
+    }
   }
   if (type == "auth_state") {
-    const bool in = m.value("logged_in", false);
+    const bool in = m.contains("logged_in") && m["logged_in"].is_boolean() && m["logged_in"].get<bool>();
     setLink(in ? SourceLink::Ready : SourceLink::SignedOut);
     if (in) {
       std::lock_guard<std::mutex> lk(wsMx_);
-      if (fd_ >= 0) wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}");
+      if (fd_ >= 0 && !wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}")) {
+        logf("soloist: wsSend failed (get_state)");
+        shutdown(fd_, SHUT_RDWR);
+      }
     }
   }
-  if (type == "error") logf("soloist: error %s", m.value("message", "").c_str());
+  if (type == "error") {
+    const std::string em = m.contains("message") && m["message"].is_string() ? m["message"].get<std::string>() : "";
+    logf("soloist: error %s", em.c_str());
+  }
 
   const json& st = m.contains("state") && m["state"].is_object() ? m["state"] : m;
   if (st.contains("item") && st["item"].is_object()) {
@@ -179,12 +248,20 @@ void SoloistLink::handle(const std::string& text) {
       }
     const json& par = deco.contains("parent") ? deco["parent"] : (item.contains("parent") ? item["parent"] : json());
     const std::string album = par.is_object() ? nameOf(par.contains("entity") ? par["entity"] : par) : "";
-    const std::string title = nameOf(item), uri = item.value("uri", "");
+    const std::string title = nameOf(item),
+                      uri = item.contains("uri") && item["uri"].is_string() ? item["uri"].get<std::string>() : "";
     std::string cover;
-    if (deco.contains("visual_identity") && deco["visual_identity"].contains("cover") && deco["visual_identity"]["cover"].is_array()) {
-      for (const auto& c : deco["visual_identity"]["cover"])
-        if (c.value("size", "") == "default") cover = c.value("url", "");
-      if (cover.empty() && !deco["visual_identity"]["cover"].empty()) cover = deco["visual_identity"]["cover"][0].value("url", "");
+    if (deco.contains("visual_identity") && deco["visual_identity"].is_object() &&
+        deco["visual_identity"].contains("cover") && deco["visual_identity"]["cover"].is_array()) {
+      const json& covers = deco["visual_identity"]["cover"];
+      for (const auto& c : covers) {
+        if (c.is_object() && c.contains("size") && c["size"].is_string() &&
+            c["size"].get<std::string>() == "default" && c.contains("url") && c["url"].is_string())
+          cover = c["url"].get<std::string>();
+      }
+      if (cover.empty() && !covers.empty() && covers[0].is_object() && covers[0].contains("url") &&
+          covers[0]["url"].is_string())
+        cover = covers[0]["url"].get<std::string>();
     }
     const std::string key = uri + "\n" + title + "\n" + artists;
     if (!title.empty() && key != lastKey_) {
@@ -221,16 +298,18 @@ void SoloistLink::run() {
   while (running_) {
     in_addr ip{};
     inet_pton(AF_INET, host_.c_str(), &ip);
-    const int fd = tcpConnect(ip.s_addr, port_, 3000);
+    // One deadline shared with tcpConnect: it polls at most this long, so a stop is prompt.
+    const auto connectDeadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kConnectTimeoutMs);
+    const int fd = tcpConnect(ip.s_addr, port_, remainingMs(connectDeadline));
     if (fd < 0) {
       if (lastFail != 1) logf("soloist: cannot connect to %s:%u (errno %d); retrying", host_.c_str(), port_, errno);
       lastFail = 1;
       down();
-      std::this_thread::sleep_for(std::chrono::seconds(3));
+      waitStop(backoffMs_);
+      backoffMs_ = std::min(backoffMs_ * 2, kMaxBackoffMs);
       continue;
     }
-    timeval tv{0, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     uint8_t key[16];
     for (auto& b : key) b = uint8_t(rnd32());
     static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -248,7 +327,7 @@ void SoloistLink::run() {
     bool ok = sendAll(fd, hs.data(), hs.size());
     if (lastFail != 3) logf("soloist: tcp connected, handshake %s", ok ? "sent" : "send failed");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (ok && resp.find("\r\n\r\n") == std::string::npos) {
+    while (ok && running_ && resp.find("\r\n\r\n") == std::string::npos) {
       pollfd pf{fd, POLLIN, 0};
       if (std::chrono::steady_clock::now() > deadline) { ok = false; resp = "timeout: no reply in 5 s"; break; }
       if (poll(&pf, 1, 250) <= 0) continue;
@@ -257,49 +336,70 @@ void SoloistLink::run() {
       resp += c;
       if (resp.size() > 8192) ok = false;
     }
+    if (!running_) { close(fd); break; }
     if (!ok || resp.find(" 101 ") == std::string::npos) {
       if (lastFail != 3) logf("soloist: WebSocket handshake failed (%s)", resp.substr(0, resp.find('\r')).c_str());
       lastFail = 3;
       close(fd);
       down();
-      std::this_thread::sleep_for(std::chrono::seconds(3));
+      waitStop(backoffMs_);
+      backoffMs_ = std::min(backoffMs_ * 2, kMaxBackoffMs);
       continue;
     }
+    bool sent = true;
     {
       std::lock_guard<std::mutex> lk(wsMx_);
       fd_ = fd;
-      wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}");
+      sent = wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}");
+    }
+    if (!sent) {
+      logf("soloist: wsSend failed (get_state)");
+      {
+        std::lock_guard<std::mutex> lk(wsMx_);
+        fd_ = -1;
+      }
+      close(fd);
+      down();
+      waitStop(backoffMs_);
+      backoffMs_ = std::min(backoffMs_ * 2, kMaxBackoffMs);
+      continue;
     }
     logf("soloist: connected to %s:%u", host_.c_str(), port_);
     lastFail = 0;
+    backoffMs_ = kBaseBackoffMs;  // successful WS handshake: reset the reconnect backoff
     setLink(SourceLink::Ready);  // (an auth_state saying otherwise follows)
+    auto lastIn = std::chrono::steady_clock::now();
+    auto lastPing = lastIn;
     std::string msg;
     while (running_) {
       uint8_t h[2];
-      if (!readFull(fd, h, 2, running_)) break;
+      if (!readFull(fd, h, 2, running_, lastIn, lastPing, wsMx_)) break;
       uint64_t n = h[1] & 0x7f;
       if (n == 126) {
         uint8_t e[2];
-        if (!readFull(fd, e, 2, running_)) break;
+        if (!readFull(fd, e, 2, running_, lastIn, lastPing, wsMx_)) break;
         n = uint64_t(e[0]) << 8 | e[1];
       } else if (n == 127) {
         uint8_t e[8];
-        if (!readFull(fd, e, 8, running_)) break;
+        if (!readFull(fd, e, 8, running_, lastIn, lastPing, wsMx_)) break;
         n = 0;
         for (int i = 0; i < 8; ++i) n = n << 8 | e[i];
       }
       uint8_t mk[4] = {0, 0, 0, 0};
-      if ((h[1] & 0x80) && !readFull(fd, mk, 4, running_)) break;
+      if ((h[1] & 0x80) && !readFull(fd, mk, 4, running_, lastIn, lastPing, wsMx_)) break;
       if (n > kMaxMessage) break;
       std::string data(size_t(n), '\0');
-      if (n && !readFull(fd, reinterpret_cast<uint8_t*>(&data[0]), size_t(n), running_)) break;
+      if (n && !readFull(fd, reinterpret_cast<uint8_t*>(&data[0]), size_t(n), running_, lastIn, lastPing, wsMx_)) break;
       if (h[1] & 0x80)
         for (size_t i = 0; i < data.size(); ++i) data[i] = char(uint8_t(data[i]) ^ mk[i % 4]);
       const uint8_t op = h[0] & 0x0f;
       if (op == 8) break;
       if (op == 9) {
         std::lock_guard<std::mutex> lk(wsMx_);
-        wsSend(fd, 10, data);
+        if (!wsSend(fd, 10, data)) {
+          logf("soloist: wsSend failed (pong)");
+          break;
+        }
         continue;
       }
       if (op == 1 || op == 0) {
@@ -309,7 +409,11 @@ void SoloistLink::run() {
         }
         msg += data;
         if (h[0] & 0x80) {
-          handle(msg);
+          try {
+            handle(msg);
+          } catch (const std::exception& e) {
+            logf("soloist: event handling failed (%s)", e.what());
+          }
           msg.clear();
         }
       }
@@ -323,7 +427,8 @@ void SoloistLink::run() {
     lastStatus_.clear();  // its status is asked for again on the next connection
     if (running_) setLink(SourceLink::Connecting);
     downSince = std::chrono::steady_clock::now();
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    waitStop(backoffMs_);
+    backoffMs_ = std::min(backoffMs_ * 2, kMaxBackoffMs);
   }
 }
 

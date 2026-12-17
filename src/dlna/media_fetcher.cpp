@@ -467,8 +467,8 @@ class PosixTransport final : public Transport {
       a.sin_port = htons(static_cast<uint16_t>(port));
       a.sin_addr = addr4;
       if (!connectReady(fd, reinterpret_cast<sockaddr*>(&a), sizeof a)) {
-        if (fd_.load() == fd) fd_.store(-1);
-        ::close(fd);
+        // Whoever wins the exchange owns the close (cancel() may have taken it).
+        if (fd_.exchange(-1) == fd) ::close(fd);
         return -1;
       }
       return fd;
@@ -491,8 +491,7 @@ class PosixTransport final : public Transport {
       if (fd < 0) continue;
       fd_.store(fd);  // visible to cancel() while connecting
       if (connectReady(fd, ai->ai_addr, ai->ai_addrlen)) break;
-      if (fd_.load() == fd) fd_.store(-1);
-      ::close(fd);
+      if (fd_.exchange(-1) == fd) ::close(fd);
       fd = -1;
     }
     ::freeaddrinfo(res);
@@ -525,8 +524,13 @@ class PosixTransport final : public Transport {
 
   void cancel() override {
     canceled_.store(true);
-    const int fd = fd_.load();
-    if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+    // Cancel takes ownership of the descriptor via the same exchange as close(),
+    // so shutdown+close cannot race a concurrent close and a later-reused fd.
+    const int fd = fd_.exchange(-1);
+    if (fd >= 0) {
+      ::shutdown(fd, SHUT_RDWR);
+      ::close(fd);
+    }
   }
 
  private:

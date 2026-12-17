@@ -13,6 +13,8 @@
 #include <net/if.h>
 #endif
 
+#include <mbedtls/platform_util.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -51,6 +53,12 @@ int sceNetCtlGetInfo(int code, void* info);  // code 14 = IP address char[16]
 namespace ap = sr::airplay;
 
 namespace sr {
+// Defined in airplay/rtsp.cpp: parseRequest plus the incomplete/malformed
+// distinction (parseRequest folds both into nullopt; the header stays unchanged).
+namespace airplay::rtsp {
+std::optional<ParseResult> parseRequestChecked(std::string_view buffer, bool* malformed);
+}  // namespace airplay::rtsp
+
 namespace {
 
 constexpr uint32_t kOutRate = AirPlaySource::kRate;
@@ -310,6 +318,9 @@ struct AirPlaySource::Conn {
       if (*fd >= 0) ::close(*fd);
       *fd = -1;
     }
+    // Wipe residual session keys/counters before the connection is torn down.
+    mbedtls_platform_zeroize(key, sizeof key);
+    mbedtls_platform_zeroize(iv, sizeof iv);
   }
 
   int audioFd = -1;
@@ -788,8 +799,16 @@ AirPlaySource::Pending AirPlaySource::serveConnection(Pending pending) {
     if (n == 0) break;
     buf.append(chunk.data(), static_cast<size_t>(n));
     while (!done && !stopping_.load()) {
-      const auto parsed = ap::rtsp::parseRequest(buf);
-      if (!parsed) break;  // incomplete (or malformed: the size cap below ends it)
+      bool malformed = false;
+      const auto parsed = ap::rtsp::parseRequestChecked(buf, &malformed);
+      if (!parsed) {
+        if (malformed) {  // malformed request: answer 400 and drop the connection
+          logf("airplay: malformed RTSP request, client dropped");
+          sendAll(fd, ap::rtsp::buildResponse(400, "Bad Request", {}, ""), stopping_);
+          done = true;
+        }
+        break;  // incomplete: buffer more bytes
+      }
       const std::string resp = session.handleRequest(parsed->req);
       buf.erase(0, parsed->bytesConsumed);
       if (!sendAll(fd, resp, stopping_)) {

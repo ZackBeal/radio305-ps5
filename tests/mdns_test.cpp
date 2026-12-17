@@ -517,6 +517,21 @@ int main() {
     CHECK(parsed.srvs.empty() && parsed.addrs.empty());
   }
 
+  // A name that cannot be encoded (four 63-byte labels, over 255 bytes) never
+  // yields a packet, neither as the announce PTR target nor as the enumeration
+  // PTR target.
+  {
+    const std::string longName = std::string(63, 'a') + "." + std::string(63, 'b') + "." +
+                                 std::string(63, 'c') + "." + std::string(63, 'd');
+    Service longInst = s;
+    longInst.instance = longName;
+    CHECK(announcePacket(longInst).empty());
+    CHECK(byebyePacket(longInst).empty());
+    Service longType = s;
+    longType.serviceType = longName;
+    CHECK(respondTo(longType, "_services._dns-sd._udp.local").empty());
+  }
+
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
   return g_fail ? 1 : 0;
 }

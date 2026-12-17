@@ -75,6 +75,7 @@ class FakeGame final : public GameMemory {
   }
   bool write(uint64_t va, const void* src, size_t n) override {
     const auto* s = static_cast<const uint8_t*>(src);
+    writeLog_.push_back({va, n, ++writeStep_});
     for (size_t i = 0; i < n; ++i) mem_[va + i] = s[i];
     ++writes;
     uint64_t v = 0;
@@ -103,9 +104,17 @@ class FakeGame final : public GameMemory {
   void put(uint64_t va, T v) { for (size_t i = 0; i < sizeof v; ++i) mem_[va + i] = reinterpret_cast<uint8_t*>(&v)[i]; }
   template <class T>
   T get(uint64_t va) { T v{}; read(va, &v, sizeof v); return v; }
+  struct Write {
+    uint64_t addr;
+    size_t size;
+    int step;
+  };
+  const std::vector<Write>& writeLog() const { return writeLog_; }
   FakeKernel& k_;
   int pid_ = 100;
   int writes = 0, bootRuns = 0;
+  std::vector<Write> writeLog_;
+  int writeStep_ = 0;
   bool audioRuns = true;
   std::set<uint64_t> refuseMap;
   uint64_t bootGap = 0;  // the window the slot was pointed at
@@ -164,7 +173,7 @@ int main() {
   CHECK(config.set("net_bind", "0.0.0.0") && config.set("sigs_unchecked", "1"));
   config.clamp();
   CHECK(config.netBind == "0.0.0.0" && config.sigsUnchecked);
-  CHECK(config.set("net_bind", "192.0.2.10") && config.set("sigs_unchecked", "yes"));
+  CHECK(config.set("net_bind", "192.0.2.10") && config.set("sigs_unchecked", "0"));
   config.clamp();
   CHECK(config.netBind == "192.0.2.10" && !config.sigsUnchecked);
   CHECK(config.set("net_bind", "not-an-address"));
@@ -642,12 +651,13 @@ int main() {
     CHECK(g20.get<uint32_t>(BLK + 0x1000 + 0x20) == 61);
     s20.uninstall();
   }
-  // A block from before the tag (our mixer state, no tag): still ours, reused and tagged.
+  // A block from before the tag (our mixer code + state, no tag): still ours, reused and tagged.
   {
     FakeKernel k17;
     FakeGame g17(k17);
     setupGame(g17, k17);
     k17.prot[BLK] = 7;
+    for (size_t i = 0; i < sizeof kMixer; ++i) g17.put<uint8_t>(BLK + i, kMixer[i]);
     g17.put<uint64_t>(BLK + 0x1000 + 0x08, B + 0xDD42B98);  // MixerState.mixer
     g17.put<uint64_t>(BLK + 0x1000 + 0x10, B + ENGINE);     // MixerState.engine
     NativeSink s17(g17, k17, sigs());
@@ -658,6 +668,57 @@ int main() {
     CHECK(s17.installed() && g17.bootRuns == 0 && g17.get<uint64_t>(B + VT) == BLK &&
           g17.get<uint64_t>(BLK + NativeSink::kOffTag + 8) == BLK);
     s17.uninstall();
+  }
+  // A crashed partial install (state points at the game's mixer and engine, mixer code zeroed,
+  // no tag): not ours; the block is skipped and left alone (isOurBlock's fallback needs the bytes).
+  {
+    FakeKernel k33;
+    FakeGame g33(k33);
+    setupGame(g33, k33);
+    k33.prot[BLK] = 7;
+    g33.put<uint64_t>(BLK + NativeSink::kOffState + 0x08, B + 0xDD42B98);  // MixerState.mixer
+    g33.put<uint64_t>(BLK + NativeSink::kOffState + 0x10, B + ENGINE);     // MixerState.engine
+    NativeSink s33(g33, k33, sigs());
+    fakeTime(s33);
+    PcmPipeline p33(48000, {48000, 2});
+    CHECK(s33.prepare(p33));
+    s33.step(2600);
+    const uint64_t BLK1 = B + NativeSink::blockFor(BSS_END, 1);
+    CHECK(s33.installed() && g33.bootRuns == 1 && g33.get<uint64_t>(B + VT) == BLK1);
+    CHECK(k33.prot[BLK] == 7 && g33.get<uint64_t>(BLK) == 0);  // the partial block left alone
+    CHECK(g33.get<uint64_t>(BLK + NativeSink::kOffTag + 8) == 0);
+    s33.uninstall();
+  }
+  // Fresh install order: mixer code write, state write, then the tag write (after the state
+  // readback), and only then the slot-0 publish; no premature tag write before the mixer code.
+  {
+    FakeKernel k34;
+    FakeGame g34(k34);
+    setupGame(g34, k34);
+    NativeSink s34(g34, k34, sigs());
+    fakeTime(s34);
+    PcmPipeline p34(48000, {48000, 2});
+    CHECK(s34.prepare(p34));
+    s34.step(2700);
+    CHECK(s34.installed());
+    const auto& log = g34.writeLog();
+    const size_t none = size_t(-1);
+    size_t mixerW = none, stateW = none, tagW = none, slotW = none;
+    int tagCount = 0;
+    for (size_t i = 0; i < log.size(); ++i) {
+      const auto& w = log[i];
+      if (w.addr == BLK && w.size == sizeof kMixer && mixerW == none) mixerW = i;
+      if (w.addr == BLK + NativeSink::kOffState && stateW == none) stateW = i;
+      if (w.addr == BLK + NativeSink::kOffTag) {
+        if (w.size == 16) tagW = i;
+        ++tagCount;
+      }
+      if (w.addr == B + VT && w.size == 8) slotW = i;  // the last is the publish (earlier: bootstrap)
+    }
+    CHECK(mixerW != none && stateW != none && tagW != none && slotW != none);
+    CHECK(tagCount == 1 && mixerW < stateW && stateW < tagW && tagW < slotW);
+    CHECK(log[mixerW].step < log[stateW].step && log[stateW].step < log[tagW].step && log[tagW].step < log[slotW].step);
+    s34.uninstall();
   }
   // The game's mmap refuses an address that looked free (taken in between): the next one.
   {

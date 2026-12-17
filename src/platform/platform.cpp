@@ -87,12 +87,40 @@ bool readFile(const std::string& path, std::string& out) {
 
 bool writeFilePrivate(const std::string& path, const std::string& data) {
   const std::string tmp = path + ".tmp";
-  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) return false;
-  bool ok = write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size());
-  ok = (fsync(fd) == 0) && ok;
-  close(fd);
-  return ok && rename(tmp.c_str(), path.c_str()) == 0;
+  bool ok = true;
+  size_t off = 0;
+  while (off < data.size()) {
+    const ssize_t w = write(fd, data.data() + off, data.size() - off);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    if (w == 0) {
+      ok = false;
+      break;
+    }
+    off += size_t(w);
+  }
+  if (ok) {
+    while (fsync(fd) != 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+  }
+  if (close(fd) != 0) ok = false;
+  if (!ok) {
+    unlink(tmp.c_str());
+    return false;
+  }
+  if (rename(tmp.c_str(), path.c_str()) != 0) {
+    unlink(tmp.c_str());
+    return false;
+  }
+  return true;
 }
 
 }  // namespace sr

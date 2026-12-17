@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -12,6 +14,20 @@
 #include "audio_decoder.hpp"
 
 namespace sr {
+namespace {
+// A cancelable wait: returns early (within ~100 ms) once `running` goes false.
+// FilePlayer has no stop cv member, so a file-local cv is used with short slices.
+std::mutex gWaitMx;
+std::condition_variable gWaitCv;
+void waitWhileRunning(const std::atomic<bool>& running, std::chrono::milliseconds total) {
+  const auto deadline = std::chrono::steady_clock::now() + total;
+  std::unique_lock<std::mutex> l(gWaitMx);
+  while (running.load()) {
+    if (gWaitCv.wait_for(l, std::chrono::milliseconds(100), [&] { return !running.load(); })) break;
+    if (std::chrono::steady_clock::now() >= deadline) break;
+  }
+}
+}  // namespace
 
 FilePlayer::FilePlayer(const MusicLibrary& lib, TrackFn onTrack) : lib_(lib), onTrack_(std::move(onTrack)) {
   std::mt19937 rng{std::random_device{}()};
@@ -77,7 +93,7 @@ void FilePlayer::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
         pl.pos = (pl.pos + 1) % pl.order.size();
         if (++failures >= int(pl.order.size())) {  // nothing in this folder plays: don't spin
           failures = 0;
-          std::this_thread::sleep_for(5s);
+          waitWhileRunning(running, std::chrono::milliseconds(5000));
         }
         continue;
       }

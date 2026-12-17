@@ -6,6 +6,8 @@
 #undef NDEBUG
 #include <cassert>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <algorithm>
 #include <cmath>
@@ -54,45 +56,152 @@ static void backpressureAndFlush() {
   assert(took < in.size() * 2);                     // ring full -> partial
   assert(p.pushInput(reinterpret_cast<uint8_t*>(in.data()), 4) == 0);
   p.requestFlush();
-  assert(p.pushInput(reinterpret_cast<uint8_t*>(in.data()), 4) == 0);  // gated until consumer discards
+  assert(p.pushInput(reinterpret_cast<uint8_t*>(in.data()), 4) == 0);  // ring still full, not gated
   std::vector<int16_t> out(10 * 2);
   assert(p.pull(out.data(), 10) == 0);              // flushed -> silence
   assert(p.pushInput(reinterpret_cast<uint8_t*>(in.data()), 4) == 4);
   std::puts("backpressure/flush: ok");
 }
 
-// KNOWN BUG reproducer (pre-fix; flip the starvation asserts when the pipeline fix lands):
-// requestFlush() gates pushInput until a consumer pull/pullAvailable clears it, but nothing
-// in the header tells a consumer it must pull on an EMPTY ring to ack a flush. A gated
-// consumer -- pull only when bufferedFrames() > 0, the natural pullAvailable pattern --
-// therefore waits forever for audio the producer is forbidden to add: producer waits for a
-// pull, consumer waits for buffered frames. The gate is pipeline-global, so the other source
-// (and StationSwitch's re-flush on a folder switch) starves too; only an unconditional
-// pullAvailable(..., 0) clears it. Deterministic single-thread interleaving of the public API.
-static void flushOnEmptyStarvesGatedConsumer() {
+// Regression: requestFlush() on an empty ring must not gate the producer, so a
+// consumer that only pulls when bufferedFrames() > 0 (the natural pullAvailable
+// pattern) keeps receiving new audio after a flush (flush-on-empty no starvation).
+static void flushOnEmptyNoStarvation() {
   PcmPipeline p(48000, {48000, 2}, 750);
   std::vector<int16_t> chunk(480 * 2, 1234), out(480 * 2);
-  auto gatedTick = [&]() {  // consumer: silence (no pull call) while nothing is buffered
+  auto gatedTick = [&]() {
     return p.bufferedFrames() ? p.pullAvailable(out.data(), 480) : size_t(0);
   };
   assert(p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2) == chunk.size() * 2);
-  assert(gatedTick() == 480 && p.bufferedFrames() == 0);  // flowing, ring now empty
+  assert(gatedTick() == 480 && p.bufferedFrames() == 0);
 
-  p.requestFlush();  // flush on an empty ring (connect / skip / switch after a drain)
-  size_t accepted = 0;
-  for (int i = 0; i < 100; ++i) {
-    accepted += p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2);
-    assert(gatedTick() == 0);  // never pulls: bufferedFrames() stays 0
-  }
-  assert(accepted == 0 && p.bufferedFrames() == 0);
-  assert(p.stats().framesIn.load() == 480 && p.stats().framesOut.load() == 480);  // no new input at all
-
-  p.requestFlush();  // a switch re-flushes (StationSwitch::selectFolder): cannot clear the gate either
-  assert(p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2) == 0);
-
-  assert(p.pullAvailable(out.data(), 0) == 0);  // the only escape: an unconditional zero-length pull
+  p.requestFlush();  // flush on empty ring
   assert(p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2) == chunk.size() * 2);
-  std::puts("flush-on-empty starvation: REPRODUCED (gated consumer, both sources gated, zero-pull acks)");
+  assert(gatedTick() == 480);  // no starvation
+
+  p.requestFlush();  // re-flush
+  assert(p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()), chunk.size() * 2) == chunk.size() * 2);
+  assert(gatedTick() == 480);
+  std::puts("flush-on-empty: no starvation (fixed)");
+}
+
+// A flush discards buffered pre-flush audio: pulls skip everything below the
+// snapshotted boundary, while fresh pushes after the flush are delivered.
+static void flushDiscardsPreFlush() {
+  PcmPipeline p(48000, {48000, 2}, 750);
+  std::vector<int16_t> stale(480 * 2, 1234), fresh(480 * 2, 5678), out(480 * 2);
+  for (int i = 0; i < 2; ++i)
+    assert(p.pushInput(reinterpret_cast<uint8_t*>(stale.data()), stale.size() * 2) == stale.size() * 2);
+  p.requestFlush();
+  assert(p.pull(out.data(), 480) == 0);  // no stale frames, pull pads silence
+  for (auto s : out) assert(s == 0);
+  assert(p.pullAvailable(out.data(), 480) == 0);  // boundary already consumed
+  assert(p.pushInput(reinterpret_cast<uint8_t*>(fresh.data()), fresh.size() * 2) == fresh.size() * 2);
+  assert(p.pull(out.data(), 480) == 480);
+  for (auto s : out) assert(s == 5678);
+  std::puts("flush discards pre-flush frames: ok");
+}
+
+// Both pull paths (pull and pullAvailable) skip pre-flush frames identically.
+static void bothPullPaths() {
+  std::vector<int16_t> stale(480 * 2, 1234), fresh(480 * 2, 5678), out(480 * 2);
+  auto prime = [&](PcmPipeline& p) {
+    for (int i = 0; i < 3; ++i)
+      assert(p.pushInput(reinterpret_cast<uint8_t*>(stale.data()), stale.size() * 2) == stale.size() * 2);
+    p.requestFlush();
+    assert(p.pushInput(reinterpret_cast<uint8_t*>(fresh.data()), fresh.size() * 2) == fresh.size() * 2);
+  };
+  PcmPipeline a(48000, {48000, 2}, 750), b(48000, {48000, 2}, 750);
+  prime(a);
+  assert(a.pull(out.data(), 480) == 480);
+  for (auto s : out) assert(s == 5678);
+  prime(b);
+  assert(b.pullAvailable(out.data(), 480) == 480);
+  for (auto s : out) assert(s == 5678);
+  std::puts("both pull paths skip pre-flush frames: ok");
+}
+
+// Concurrent producer / consumer / flusher: a pull that completes with no flush
+// in flight must never return a frame whose sequence precedes the latest flush
+// boundary it observed. Ordinary full-ring drops (a chunk retried until accepted,
+// or frames left unpushed at stop) simply never appear in the output and do not
+// violate the invariant. An in-flight pull overlapping a flush is skipped here
+// because it may legitimately return pre-flush samples.
+static void concurrentFlushAndPush() {
+  PcmPipeline p(48000, {48000, 2}, 250);  // 12000 -> 16384 frames
+  constexpr size_t kChunkFrames = 256;
+  constexpr size_t kPullFrames = 256;
+  constexpr uint64_t kMaxGens = 256;
+  std::atomic<bool> running{true};
+  std::atomic<uint16_t> completedChunks{0};
+  std::atomic<uint16_t> floorByGen[kMaxGens];
+  for (auto& f : floorByGen) f.store(0, std::memory_order_relaxed);
+
+  std::thread producer([&] {
+    std::vector<int16_t> chunk(kChunkFrames * 2);
+    uint16_t seq = 0;
+    while (running.load(std::memory_order_relaxed) && seq < 30000) {
+      for (size_t i = 0; i < kChunkFrames; ++i)
+        chunk[2 * i] = chunk[2 * i + 1] = static_cast<int16_t>(seq);
+      size_t off = 0, bytes = chunk.size() * 2;
+      while (off < bytes && running.load(std::memory_order_relaxed)) {
+        const size_t took = p.pushInput(reinterpret_cast<uint8_t*>(chunk.data()) + off, bytes - off);
+        if (!took) {
+          std::this_thread::yield();
+          continue;
+        }
+        off += took;
+      }
+      if (off == bytes) completedChunks.store(static_cast<uint16_t>(seq + 1), std::memory_order_release);
+      ++seq;
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+  });
+
+  std::thread flusher([&] {
+    uint64_t gen = 0;
+    while (running.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (!running.load(std::memory_order_relaxed)) break;
+      const uint16_t floor = completedChunks.load(std::memory_order_acquire);
+      ++gen;
+      if (gen < kMaxGens) floorByGen[gen].store(floor, std::memory_order_release);
+      p.requestFlush();
+    }
+  });
+
+  struct Rec {
+    uint16_t seq;
+    uint16_t floor;
+  };
+  std::vector<Rec> recs;
+  std::thread consumer([&] {
+    std::vector<int16_t> out(kPullFrames * 2);
+    while (running.load(std::memory_order_relaxed)) {
+      const uint64_t genBefore = p.flushGeneration();
+      const size_t n = p.pullAvailable(out.data(), kPullFrames);
+      const uint64_t genAfter = p.flushGeneration();
+      if (genBefore == genAfter) {
+        const uint16_t floor =
+            genBefore < kMaxGens ? floorByGen[genBefore].load(std::memory_order_acquire) : 0;
+        for (size_t i = 0; i < n; ++i)
+          recs.push_back({static_cast<uint16_t>(out[2 * i]), floor});
+      }
+      std::this_thread::yield();
+    }
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  running.store(false, std::memory_order_relaxed);
+  producer.join();
+  flusher.join();
+  consumer.join();
+
+  assert(!recs.empty());
+  assert(p.flushGeneration() > 0);
+  for (const auto& r : recs) assert(r.seq >= r.floor);
+  std::printf("concurrent flush/push: %zu frames checked, %llu flushes ok\n", recs.size(),
+              static_cast<unsigned long long>(p.flushGeneration()));
 }
 
 static void threaded() {
@@ -177,7 +286,10 @@ int main() {
   twoProducers();
   resampleRatio();
   backpressureAndFlush();
-  flushOnEmptyStarvesGatedConsumer();
+  flushOnEmptyNoStarvation();
+  flushDiscardsPreFlush();
+  bothPullPaths();
+  concurrentFlushAndPush();
   threaded();
   leveler();
   std::puts("all tests passed");

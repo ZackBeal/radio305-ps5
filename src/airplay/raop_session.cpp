@@ -2,6 +2,8 @@
 // Copyright (C) 2026 ZackBeal
 #include "airplay/raop_session.hpp"
 
+#include <mbedtls/platform_util.h>
+
 #include <utility>
 
 #include "airplay/raop_crypto.hpp"
@@ -196,24 +198,6 @@ std::string RaopSession::handleRequest(const rtsp::Request& req) {
 
   const bool cseqValid = isValidCSeq(cseq);
 
-  // DACP capture: after the CSeq and Closed checks, before dispatch, so a
-  // valid pair arriving on any request (even split across requests) is
-  // reported once per change. Invalid values are ignored per field and
-  // never replace the last valid ones.
-  if (cseqValid && state_ != SessionState::Closed) {
-    const std::string dacpRaw = req.header("DACP-ID");
-    const std::string_view dacp = trimSpaceTab(dacpRaw);
-    if (isValidDacpId(dacp)) dacpId_.assign(dacp);
-    const std::string remoteRaw = req.header("Active-Remote");
-    const std::string_view remote = trimSpaceTab(remoteRaw);
-    if (isValidActiveRemote(remote)) activeRemote_.assign(remote);
-    if (!dacpId_.empty() && !activeRemote_.empty() &&
-        (dacpId_ != reportedDacpId_ || activeRemote_ != reportedActiveRemote_)) {
-      reportedDacpId_ = dacpId_;
-      reportedActiveRemote_ = activeRemote_;
-      if (cb_.onDacp) cb_.onDacp(dacpId_, activeRemote_);
-    }
-  }
   std::string appleResponse;
   Reply r;
   if (!cseqValid) {
@@ -253,6 +237,27 @@ std::string RaopSession::handleRequest(const rtsp::Request& req) {
   // Otherwise PAUSE: acknowledged with an empty 200. GET_PARAMETER without
   // a volume request also gets an empty 200.
 
+  // DACP identity hygiene: latch only on an accepted request from the dispatched
+  // session (status 2xx/3xx), so an unauth RTSP peer sending bad requests cannot
+  // replace the session's remote-control identity by name alone. AirPlay 1 has
+  // no real authentication (LAN-trust model): this is hygiene, not auth; a new
+  // RTSP connection can still supersede the current sender legitimately.
+  // Invalid values are ignored per field and never replace the last valid ones.
+  if (cseqValid && state_ != SessionState::Closed && r.status >= 200 && r.status < 400) {
+    const std::string dacpRaw = req.header("DACP-ID");
+    const std::string_view dacp = trimSpaceTab(dacpRaw);
+    if (isValidDacpId(dacp)) dacpId_.assign(dacp);
+    const std::string remoteRaw = req.header("Active-Remote");
+    const std::string_view remote = trimSpaceTab(remoteRaw);
+    if (isValidActiveRemote(remote)) activeRemote_.assign(remote);
+    if (!dacpId_.empty() && !activeRemote_.empty() &&
+        (dacpId_ != reportedDacpId_ || activeRemote_ != reportedActiveRemote_)) {
+      reportedDacpId_ = dacpId_;
+      reportedActiveRemote_ = activeRemote_;
+      if (cb_.onDacp) cb_.onDacp(dacpId_, activeRemote_);
+    }
+  }
+
   // Built here rather than with rtsp::buildResponse, which always adds
   // "Server: Radio305/0.1" and would duplicate the AirTunes Server header.
   std::string out = "RTSP/1.0 " + std::to_string(r.status) + " " + r.reason + "\r\n";
@@ -281,12 +286,17 @@ RaopSession::Reply RaopSession::handleAnnounce(const rtsp::Request& req) {
   if (info.encrypted &&
       (!decryptRsaAesKey(info.rsaaeskeyB64, key, cfg_.privateKeyPem) ||
        !parseAesIv(info.aesivB64, iv))) {
+    mbedtls_platform_zeroize(key, sizeof key);
+    mbedtls_platform_zeroize(iv, sizeof iv);
     return reply(400, "Bad Request");
   }
 
   sdp_ = std::move(info);
   state_ = SessionState::Announced;
   if (cb_.onAnnounce) cb_.onAnnounce(sdp_, key, iv, sdp_.encrypted);
+  // The callback copied the key/iv into its own session state: wipe our copies.
+  mbedtls_platform_zeroize(key, sizeof key);
+  mbedtls_platform_zeroize(iv, sizeof iv);
   return Reply{};
 }
 

@@ -8,7 +8,8 @@
 // The ring is lock-free single-producer / single-consumer. The consumer (the sink thread)
 // never blocks. Two sources can push (Spotify's net thread and the file player, around an
 // input switch both may be in pushInput for a moment), so producers take pushMu_ — never
-// contended in steady state, and never taken by the consumer.
+// contended in steady state, and never taken by the consumer. requestFlush() also takes it
+// to snapshot the ring's write position (the flush boundary) without gating producers.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -40,9 +41,11 @@ class PcmPipeline {
   // Returns BYTES of input consumed; the source re-offers the remainder later.
   size_t pushInput(const uint8_t* data, size_t bytes);
 
-  // Any thread. Drop everything buffered (seek / skip / new context).
-  // Producer refuses input until the consumer has performed the discard, so
-  // stale audio can't leak past a flush.
+  // Any thread. Drop everything buffered (seek / skip / new context): snapshots
+  // the ring's write position under the producer lock; consumer pulls skip every
+  // frame below that boundary. Producers are never gated. A pull already in
+  // progress when requestFlush() runs may still return pre-flush frames
+  // (intentional: no retroactive cancellation of an in-flight pull).
   void requestFlush();
 
   // ---- consumer side (sink thread) ----
@@ -73,7 +76,8 @@ class PcmPipeline {
   std::mutex pushMu_;                  // producers only (see the top)
   LinearResampler resampler_;          // producer-owned
   std::vector<int16_t> scratch_;       // producer-owned
-  std::atomic<bool> flushPending_{false};
+  std::atomic<uint64_t> flushBoundary_{0};  // monotonic absolute write position
+  std::atomic<uint64_t> flushGen_{0};       // observability only; bumped each flush
   std::atomic<bool> resetResampler_{false};
   std::atomic<int64_t> lastPullNs_{0};
   PipelineStats stats_;

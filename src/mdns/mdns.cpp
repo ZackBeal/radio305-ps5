@@ -80,7 +80,10 @@ bool decodeName(const uint8_t* pkt, size_t len, size_t pos, std::string& out,
 // Append a dotted name ("_raop._tcp.local") in DNS wire form: length-prefixed
 // labels, 0-terminated. Empty labels (leading/trailing/double dots) are
 // skipped; labels over 63 bytes are truncated so the wire form stays valid.
-void encodeName(std::vector<uint8_t>& out, std::string_view dotted) {
+// Returns false (leaving `out` untouched) when the encoded name exceeds 255 bytes.
+bool encodeName(std::vector<uint8_t>& out, std::string_view dotted) {
+  std::vector<uint8_t> enc;
+  enc.reserve(dotted.size() + 2);
   size_t start = 0;
   while (start <= dotted.size()) {
     const size_t dot = dotted.find('.', start);
@@ -88,18 +91,21 @@ void encodeName(std::vector<uint8_t>& out, std::string_view dotted) {
         dot == std::string_view::npos ? dotted.substr(start) : dotted.substr(start, dot - start);
     if (!label.empty()) {
       const size_t n = std::min(label.size(), static_cast<size_t>(63));
-      out.push_back(static_cast<uint8_t>(n));
-      out.insert(out.end(), label.begin(), label.begin() + static_cast<std::ptrdiff_t>(n));
+      enc.push_back(static_cast<uint8_t>(n));
+      enc.insert(enc.end(), label.begin(), label.begin() + static_cast<std::ptrdiff_t>(n));
     }
     if (dot == std::string_view::npos) break;
     start = dot + 1;
   }
-  out.push_back(0);
+  enc.push_back(0);
+  if (enc.size() > 255) return false;
+  out.insert(out.end(), enc.begin(), enc.end());
+  return true;
 }
 
 std::vector<uint8_t> nameRdata(std::string_view dotted) {
   std::vector<uint8_t> out;
-  encodeName(out, dotted);
+  if (!encodeName(out, dotted)) return {};
   return out;
 }
 
@@ -117,14 +123,15 @@ std::string instanceFqdn(const Service& s) {
   return inst + "." + type;
 }
 
-void appendRecord(std::vector<uint8_t>& out, std::string_view owner, uint16_t type, uint32_t ttl,
+bool appendRecord(std::vector<uint8_t>& out, std::string_view owner, uint16_t type, uint32_t ttl,
                   const std::vector<uint8_t>& rdata) {
-  encodeName(out, owner);
+  if (!encodeName(out, owner)) return false;
   put16(out, type);
   put16(out, kClassIn);
   put32(out, ttl);
   put16(out, static_cast<uint16_t>(rdata.size()));
   out.insert(out.end(), rdata.begin(), rdata.end());
+  return true;
 }
 
 // One response packet: header (ID=0, flags=0x8400 "QR=1, AA=1", QDCOUNT=0,
@@ -144,7 +151,10 @@ std::vector<uint8_t> buildPacket(const Service& s, uint32_t ttl, std::string_vie
   put16(out, 0);       // NSCOUNT
   put16(out, 3);       // ARCOUNT (SRV, TXT, A)
 
-  appendRecord(out, ptrOwner, kTypePtr, ttl, nameRdata(ptrTarget));
+  // A PTR target that does not encode (over 255 bytes) fails the packet instead
+  // of going out with zero-length RDATA.
+  const std::vector<uint8_t> ptrRdata = nameRdata(ptrTarget);
+  if (ptrRdata.empty() || !appendRecord(out, ptrOwner, kTypePtr, ttl, ptrRdata)) return {};
 
   const std::string fqdn = instanceFqdn(s);
 
@@ -153,8 +163,8 @@ std::vector<uint8_t> buildPacket(const Service& s, uint32_t ttl, std::string_vie
   put16(srv, 0);
   put16(srv, 0);
   put16(srv, s.port);
-  encodeName(srv, s.hostname);
-  appendRecord(out, fqdn, kTypeSrv, ttl, srv);
+  if (!encodeName(srv, s.hostname)) return {};
+  if (!appendRecord(out, fqdn, kTypeSrv, ttl, srv)) return {};
 
   // TXT: each entry as (length byte, bytes). An empty list is one 0 byte;
   // entries over 255 bytes are truncated.
@@ -168,12 +178,12 @@ std::vector<uint8_t> buildPacket(const Service& s, uint32_t ttl, std::string_vie
       txt.insert(txt.end(), entry.begin(), entry.begin() + static_cast<std::ptrdiff_t>(n));
     }
   }
-  appendRecord(out, fqdn, kTypeTxt, ttl, txt);
+  if (!appendRecord(out, fqdn, kTypeTxt, ttl, txt)) return {};
 
   // A: the IPv4 address, big-endian on the wire.
   std::vector<uint8_t> a;
   put32(a, s.ipv4);
-  appendRecord(out, s.hostname, kTypeA, ttl, a);
+  if (!appendRecord(out, s.hostname, kTypeA, ttl, a)) return {};
 
   return out;
 }
@@ -202,7 +212,7 @@ std::vector<std::string> incomingQuestions(const uint8_t* data, size_t size) {
   if (qdcount == 0) return {};  // a response, not a query
 
   std::vector<std::string> out;
-  out.reserve(qdcount);
+  out.reserve(std::min<size_t>(static_cast<size_t>(qdcount), size / 5));
   size_t pos = 12;
   for (uint16_t i = 0; i < qdcount; ++i) {
     std::string name;
@@ -297,7 +307,7 @@ std::vector<uint8_t> buildQuery(std::string_view qname, uint16_t qtype,
   put16(out, 0);  // ANCOUNT
   put16(out, 0);  // NSCOUNT
   put16(out, 0);  // ARCOUNT
-  encodeName(out, name);
+  if (!encodeName(out, name)) return {};
   put16(out, qtype);
   put16(out, static_cast<uint16_t>(kClassIn | (unicastResponse ? 0x8000 : 0)));
   return out;
