@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -35,6 +36,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/user.h>
 #include <time.h>
@@ -47,6 +49,8 @@
 #define OLD_DIR "/data/spotify-radio"
 #define WATCHDOG_PID DIR "/pid"
 #define MAX_RESTARTS 8
+#define SEND_TIMEOUT_SEC 10 /* a reader that accepts then stalls must not block the launcher */
+#define LOG_CAP (256 * 1024) /* launch.log cap: rotated to launch.log.1 (one old copy) */
 #ifndef SR_VERSION
 #define SR_VERSION "unknown"
 #endif
@@ -210,6 +214,32 @@ static int write_watchdog_pid(void) {
   return fclose(f) == 0 && ok ? 0 : -1;
 }
 
+/* Monotonic milliseconds since t0: the whole-send deadline clock. */
+static long long ms_since(const struct timespec* t0) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (long long)(t.tv_sec - t0->tv_sec) * 1000LL + (t.tv_nsec - t0->tv_nsec) / 1000000LL;
+}
+
+/* Wait until fd is writable, bounded by the whole-send deadline t0 + limit_ms.
+ * Each poll() uses only the remaining budget, including after EINTR, so an
+ * interrupted wait cannot stretch past the deadline.
+ * Returns 1 writable, 0 deadline expired, -1 poll error (errno set). */
+static int wait_writable(int fd, const struct timespec* t0, long long limit_ms) {
+  for (;;) {
+    const long long used = ms_since(t0);
+    if (used >= limit_ms) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    const int pr = poll(&pfd, 1, (int)(limit_ms - used));
+    if (pr > 0) return 1;
+    if (pr == 0) return 0;
+    if (errno != EINTR) return -1;
+  }
+}
+
 static int send_buf(const char* label, const unsigned char* data, size_t n) {
   int s = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in a;
@@ -217,17 +247,87 @@ static int send_buf(const char* label, const unsigned char* data, size_t n) {
   a.sin_family = AF_INET;
   a.sin_port = htons(9021);
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  int rc = -1;
-  if (s >= 0 && connect(s, (struct sockaddr*)&a, sizeof a) == 0) {
-    size_t off = 0;
-    while (off < n) {
-      const ssize_t w = write(s, data + off, n - off);
-      if (w <= 0) break;
-      off += (size_t)w;
+  const long long limit_ms = SEND_TIMEOUT_SEC * 1000LL;
+  size_t off = 0;
+  int connected = 0;
+  int timed_out = 0;
+  int send_errno = 0;
+  struct timespec t0;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  if (s >= 0) {
+    /* One deadline bounds connect, every write, and every wait for the peer:
+     * a reader that accepts then stalls (or drains slowly across many small
+     * writes) must not block the launcher, which holds the start lock. */
+    const int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) != 0) {
+      /* Fail closed: a blocking connect() would be unbounded. The close()
+       * below still runs on this path. */
+      L("send_buf: fcntl O_NONBLOCK failed: %s", strerror(errno));
+    } else {
+      /* Per-write fallback only; the deadline above is what bounds the send. */
+      struct timeval tv;
+      tv.tv_sec = SEND_TIMEOUT_SEC;
+      tv.tv_usec = 0;
+      if (setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0)
+        L("send_buf: cannot set a %d s send timeout: %s", SEND_TIMEOUT_SEC, strerror(errno));
+      if (connect(s, (struct sockaddr*)&a, sizeof a) == 0) {
+        connected = 1;
+      } else if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) {
+        const int wait_rc = wait_writable(s, &t0, limit_ms);
+        if (wait_rc > 0) {
+          int so_err = 0;
+          socklen_t so_len = sizeof so_err;
+          if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) connected = 1;
+        } else if (wait_rc == 0) {
+          timed_out = 1;
+        } else {
+          send_errno = errno;
+        }
+      }
+      while (connected && off < n) {
+        if (ms_since(&t0) >= limit_ms) {
+          timed_out = 1;
+          break;
+        }
+        const ssize_t w = write(s, data + off, n - off);
+        if (w > 0) {
+          off += (size_t)w;
+          continue;
+        }
+        if (w == 0) {
+          send_errno = EPIPE;
+          break;
+        }
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          send_errno = errno;
+          break;
+        }
+        const int wait_rc = wait_writable(s, &t0, limit_ms);
+        if (wait_rc > 0) continue;
+        if (wait_rc == 0) timed_out = 1;
+        else send_errno = errno;
+        break;
+      }
     }
-    rc = off == n ? 0 : -1;
   }
-  if (s >= 0) close(s);
+  const int rc = connected && off == n ? 0 : -1;
+  if (s >= 0) {
+    if (rc != 0) {
+      /* A clean close would hand elfldr a valid-looking truncated ELF; an
+       * RST makes the loader see the failure instead of hanging on it. */
+      struct linger lg;
+      lg.l_onoff = 1;
+      lg.l_linger = 0;
+      if (setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof lg) != 0)
+        L("send_buf: cannot set SO_LINGER: %s", strerror(errno));
+    }
+    close(s);
+  }
+  if (timed_out)
+    L("send_buf: send timed out after %d s to 127.0.0.1:9021 (%zu of %zu bytes)", SEND_TIMEOUT_SEC, off, n);
+  else if (send_errno)
+    L("send_buf: send failed after %zu of %zu bytes: %s", off, n, strerror(send_errno));
   L("sent %s (%zu bytes): %s", label, n, rc ? "FAILED" : "ok");
   return rc;
 }
@@ -309,6 +409,7 @@ typedef struct {
   int heartbeat_seen;  /* a heartbeat file has appeared since our last (re)start */
   time_t heartbeat_mtime; /* its mtime the last time we saw it (ages a missing file) */
   const char* intent;  /* stop-intent file (radio only; NULL for slx, which is unchanged) */
+  const char* log;     /* previous run's log, rotated to <log>.1 before a crash restart (slx only) */
   /* Identity bound only when this launcher positively observed the startup
    * it sent (start_comp saw the fresh PID file). Adopted pre-existing
    * components stay unbound and are never signalled on a stale PID file. */
@@ -354,7 +455,7 @@ static int deliberate_stop(const comp* c, pid_t retained_pid) {
   return sr_stop_intent_is_deliberate(pid_text, pid_len, intent_text, intent_len);
 }
 
-static int start_comp(comp* c) {
+static int start_comp(comp* c, int preserve_log) {
   /* Duplicate guard, rechecked under the start lock: never unlink files or
    * send a second copy while the named PID may still be our component.
    * Only a positively gone PID (or one now owned by the game) is replaced. */
@@ -377,6 +478,22 @@ static int start_comp(comp* c) {
   c->heartbeat_mtime = 0;
   c->unknown_logged = 0;
   clear_bound(c); /* the old identity is positively gone; a new one is bound below */
+  /* Crash restart: preserve the previous run's log before the replacement
+   * truncates it. Only past the duplicate guard above (a replacement is
+   * confirmed eligible) and immediately before the send. A tiny log holds
+   * nothing worth keeping: it must not overwrite the previous crash's lines
+   * in a fast crash loop. */
+  if (preserve_log && c->log) {
+    struct stat lst;
+    if (stat(c->log, &lst) == 0 && lst.st_size > 512) {
+      char old[128];
+      snprintf(old, sizeof old, "%s.1", c->log);
+      if (rename(c->log, old) == 0)
+        L("%s rotated to %s before restart", c->log, old);
+      else if (errno != ENOENT)
+        L("cannot rotate %s: %s", c->log, strerror(errno));
+    }
+  }
   if (access(c->elf, F_OK) == 0) {
     L("using override %s", c->elf);
     if (send_file(c->elf)) return -1;
@@ -487,7 +604,7 @@ int main(void) {
     watch = running_watchdog() <= 0;
   }
   struct stat ls;
-  if (watch && stat(DIR "/launch.log", &ls) == 0 && ls.st_size > 256 * 1024)
+  if (watch && stat(DIR "/launch.log", &ls) == 0 && ls.st_size > LOG_CAP)
     rename(DIR "/launch.log", DIR "/launch.log.1");
   g_log = fopen(DIR "/launch.log", "a"); /* keep history: restarts are what we want to see (one old copy) */
   L("sr-launch %s", SR_VERSION);
@@ -527,10 +644,10 @@ int main(void) {
   comp comps[2] = {
       {"radio305-core", DIR "/payloads/radio305-core.elf", "/data/radio305/pid", "/data/radio305/heartbeat",
        sr_blob_radio_start, (size_t)(sr_blob_radio_end - sr_blob_radio_start), 0, 0, 0, 0, 1, 0, 0,
-       "/data/radio305/stop-intent", {0, "", 0, 0, 0}, 0, 0, 0},
+       "/data/radio305/stop-intent", NULL, {0, "", 0, 0, 0}, 0, 0, 0},
       {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid", "/data/soloist/heartbeat",
        sr_blob_slx_start, (size_t)(sr_blob_slx_end - sr_blob_slx_start), 0, 0, 0, 0, 1, 0, 0, NULL,
-       {0, "", 0, 0, 0}, 0, 0, 0},
+       "/data/soloist/slx.log", {0, "", 0, 0, 0}, 0, 0, 0},
   };
   if (access("/data/soloist/soloist", F_OK) != 0) {
     L("missing /data/soloist/soloist (your own Spotify client binary): not starting slx");
@@ -546,7 +663,7 @@ int main(void) {
         "(/data/soloist/quit), then send this again");
     } else {
       L("api-key.txt found: starting Soloist key setup");
-      start_comp(&comps[1]); /* may exit before its PID file is seen: fine */
+      start_comp(&comps[1], 1); /* may exit before its PID file is seen: fine */
       for (int i = 0; i < 600 && pidfile_may_be_running(comps[1].pidfile); ++i) usleep(100000);
       if (access("/data/soloist/api-key.txt", F_OK) == 0) {
         L("api-key.txt is still there: slx didn't take it (see /data/soloist/slx.log); kept for the next try");
@@ -582,7 +699,7 @@ int main(void) {
       L("%s pid %d status unknown: not starting another copy", comps[i].name, (int)p);
       comps[i].started = time(0);
       comps[i].unknown_logged = 1;
-    } else if (start_comp(&comps[i])) {
+    } else if (start_comp(&comps[i], 1)) { /* first start: keep a leftover crash log too */
       comps[i].failures = 1;
       comps[i].next_try = time(0) + 10;
     }
@@ -597,6 +714,7 @@ int main(void) {
   flock(lock, LOCK_UN);
   /* 3. watch */
   static const int backoff[] = {5, 15, 30, 60, 120, 300};
+  time_t last_log_check = 0;
   for (;;) {
     sleep(5);
     if (lock_startup(lock) != 0) break;
@@ -606,6 +724,44 @@ int main(void) {
       break;
     }
     const time_t now = time(0);
+    /* Bound the log over a long-lived watch: rotate and reopen the path so a
+     * non-watch send appends to the live inode, not to the renamed one. */
+    if (last_log_check == 0 || now - last_log_check >= 60 || now < last_log_check) {
+      last_log_check = now;
+      struct stat lls;
+      if (stat(DIR "/launch.log", &lls) == 0 && lls.st_size > LOG_CAP) {
+        int rot_errno = 0;
+        if (g_log) fclose(g_log);
+        g_log = NULL;
+        if (rename(DIR "/launch.log", DIR "/launch.log.1") != 0) rot_errno = errno;
+        g_log = fopen(DIR "/launch.log", "a");
+        if (rot_errno == 0) L("launch.log rotated to launch.log.1");
+        else L("cannot rotate launch.log: %s", strerror(rot_errno));
+      }
+      /* A failed reopen after a rotation (or at startup) must not silence the
+       * log for good: retry the open on each check cycle, bounded to one try. */
+      if (!g_log) {
+        g_log = fopen(DIR "/launch.log", "a");
+        if (!g_log) L("cannot reopen %s: %s", DIR "/launch.log", strerror(errno));
+      }
+    }
+    /* Rest Mode resume: the wall clock jumps forward while we sleep, so every heartbeat
+     * looks hours stale and the watchdog would SIGKILL healthy children. A delta far past
+     * our own 5 s poll (10 s of tolerance) is a clock jump, not a stall: re-baseline the
+     * children's clocks and check again next cycle instead of signalling anyone. */
+    static time_t last_now;
+    if (last_now > 0 && now - last_now > 15 /* 5 s poll + 10 s tolerance */) {
+      L("launcher: wall-clock jump detected (+%lds), re-baselining watchdog", (long)(now - last_now));
+      for (int i = 0; i < 2; ++i) {
+        comps[i].started = now;
+        comps[i].heartbeat_mtime = now;
+        comps[i].stale_logged = 0;
+      }
+      last_now = now;
+      flock(lock, LOCK_UN);
+      continue;
+    }
+    last_now = now;
     for (int i = 0; i < 2; ++i) {
       comp* c = &comps[i];
       int has_pid = 0;
@@ -802,8 +958,9 @@ int main(void) {
       L("%s is down%s: restarting (attempt %d)", c->name, has_pid ? " (crashed)" : "", c->failures + 1);
       const int k = c->failures < 5 ? c->failures : 5;
       c->failures++;
-      /* Backoff applies to crashes too, even when the restart itself succeeds. */
-      start_comp(c);
+      /* Backoff applies to crashes too, even when the restart itself succeeds.
+       * A crash restart preserves the previous log before the replacement starts. */
+      start_comp(c, 1);
       c->next_try = now + backoff[k];
     }
     flock(lock, LOCK_UN);

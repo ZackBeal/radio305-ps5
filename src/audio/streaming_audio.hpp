@@ -17,6 +17,9 @@ namespace sr {
 
 enum class StreamFormat { Unknown, Mp3, Wav, L16 };
 
+// StreamingAudio is not thread-safe. All methods (push, read, etc.) must be
+// called from the same thread. Internal buffers (incl. monoScratch_) are reused
+// across calls to amortize allocations.
 class StreamingAudio {
  public:
   // hintContentType: raw Content-Type header (e.g. "audio/mpeg", "audio/wav",
@@ -71,6 +74,7 @@ class StreamingAudio {
   uint32_t channels_ = 0;  // WAV and L16; MP3 values come from mp3_ below
 
   std::unique_ptr<audio::StreamingMp3> mp3_;
+  std::vector<int16_t> monoScratch_;  // reused mono-MP3 decode buffer (read())
   std::vector<uint8_t> sniffBuf_;
 
   std::vector<int16_t> outQueue_;  // decoded stereo frames (WAV and L16)

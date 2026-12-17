@@ -137,6 +137,49 @@ int main() {
   const auto bareMedia = bare.handle(makeReq("GetMediaInfo"));
   CHECK(has(bareMedia.envelope, "<NrTracks>0</NrTracks>"));
 
+  // Re-entrancy: a listener may call back into Transport, exactly as
+  // dlna_source's onSetUri does (transport().setState / setRelTimeSeconds).
+  // Listener callbacks must run with the internal mutex released; with a
+  // non-recursive std::mutex this test deadlocks if that ever regresses.
+  {
+    struct ReentrantListener : sr::dlna::avtransport::Listener {
+      Transport* t = nullptr;
+      int setUriCalls = 0;
+      int playCalls = 0;
+      bool sawNewUri = false;
+      void onSetUri(std::string_view uri, std::string_view) override {
+        ++setUriCalls;
+        t->setState(TransportState::Stopped);
+        t->setRelTimeSeconds(0);
+        sawNewUri = t->currentUri() == std::string(uri);
+      }
+      void onPlay() override {
+        ++playCalls;
+        // The track ends immediately: the player pushes the state on.
+        t->setState(TransportState::Paused);
+        t->setRelTimeSeconds(3);
+      }
+    };
+    ReentrantListener reentrant;
+    Transport t(sr::dlna::avtransport::Config{}, &reentrant);
+    reentrant.t = &t;
+
+    const auto reentrantUri = t.handle(makeReq(
+        "SetAVTransportURI", {{"CurrentURI", "http://x/r.wav"}, {"CurrentURIMetaData", ""}}));
+    CHECK(!reentrantUri.fault);
+    CHECK(reentrant.setUriCalls == 1);
+    CHECK(reentrant.sawNewUri);
+    CHECK(t.state() == TransportState::Stopped);
+
+    const auto reentrantPlay = t.handle(makeReq("Play"));
+    CHECK(!reentrantPlay.fault);
+    CHECK(reentrant.playCalls == 1);
+    // The listener's write landed after handle() recorded Playing.
+    CHECK(t.state() == TransportState::Paused);
+    CHECK(has(t.handle(makeReq("GetPositionInfo")).envelope,
+              "<RelTime>00:00:03</RelTime>"));
+  }
+
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
   return g_fail ? 1 : 0;
 }

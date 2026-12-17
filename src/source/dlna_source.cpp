@@ -24,12 +24,14 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "../art/cover_art.hpp"
 #include "../audio/resampler.hpp"
 #include "../audio/streaming_audio.hpp"
+#include "../dlna/soap.hpp"
 #include "../platform/platform.hpp"
 
 #ifdef SR_PS5
@@ -198,7 +200,7 @@ std::string titleFromUrl(const std::string& url) {
 
 bool sendAll(int fd, const std::string& data, const std::atomic<bool>& stopping) {
   size_t sent = 0;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
   while (sent < data.size() && !stopping.load()) {
     if (std::chrono::steady_clock::now() >= deadline) return false;
     pollfd pfd{};
@@ -220,9 +222,8 @@ bool sendAll(int fd, const std::string& data, const std::atomic<bool>& stopping)
 }
 
 // Pull one request off the socket: headers plus Content-Length body, capped
-// at 128 KiB. Polls in 200 ms slices with a 3 s idle budget and a 5 s total
-// deadline so neither a stalled/slow-loris client nor shutdown can wedge the
-// HTTP server thread.
+// at 128 KiB. Polls in 200 ms slices with a 1500 ms total deadline so neither
+// a stalled/slow-loris client nor shutdown can wedge the HTTP server thread.
 std::string readRequest(int fd, const std::atomic<bool>& stopping) {
   std::string buf;
   char chunk[4096];
@@ -230,7 +231,7 @@ std::string readRequest(int fd, const std::atomic<bool>& stopping) {
   auto lastActivity = started;
   while (buf.size() < kMaxRequestBytes && !stopping.load()) {
     const auto now = std::chrono::steady_clock::now();
-    if (now - started >= std::chrono::seconds(5)) break;
+    if (now - started >= std::chrono::milliseconds(1500)) break;
     pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLIN;
@@ -240,7 +241,7 @@ std::string readRequest(int fd, const std::atomic<bool>& stopping) {
       break;
     }
     if (pr == 0) {
-      if (std::chrono::steady_clock::now() - lastActivity >= std::chrono::seconds(3)) break;
+      if (std::chrono::steady_clock::now() - lastActivity >= std::chrono::milliseconds(1500)) break;
       continue;
     }
     if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
@@ -891,7 +892,7 @@ void DlnaSource::httpLoop() {
     const int c = ::accept(fd, nullptr, nullptr);
     if (c < 0) continue;
     timeval tv{};
-    tv.tv_sec = 3;
+    tv.tv_sec = 2;
     ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     ::setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     const std::string raw = readRequest(c, stopping_);
@@ -903,10 +904,30 @@ void DlnaSource::httpLoop() {
       resp = sr::dlna::http::internalError();
     } else {
       // Player-driven state sync (HTTP thread owns the renderer): a natural
-      // EOF shows as STOPPED so controllers auto-advance.
-      const uint64_t pg = playGen_.load();
-      if (pg != 0 && endedGen_.load() == pg)
-        renderer_->transport().setState(sr::dlna::avtransport::TransportState::Stopped);
+      // EOF shows as STOPPED on the next AVTransport SOAP request. This is
+      // path-gated (not action-gated) so Play after EOF is not swallowed by
+      // the transport's PLAYING dedupe; non-AVTransport paths leave it alone.
+      // Normalize like renderer.cpp's pathOf (RFC 7230 5.3.2): strip query
+      // string and absolute-form scheme://authority prefix.
+      std::string_view path = parsed->req.target;
+      const size_t query = path.find('?');
+      if (query != std::string_view::npos) path = path.substr(0, query);
+      constexpr std::string_view kHttp = "http://";
+      constexpr std::string_view kHttps = "https://";
+      size_t schemeLen = 0;
+      if (path.substr(0, kHttps.size()) == kHttps)
+        schemeLen = kHttps.size();
+      else if (path.substr(0, kHttp.size()) == kHttp)
+        schemeLen = kHttp.size();
+      if (schemeLen != 0) {
+        const size_t slash = path.find('/', schemeLen);
+        path = slash == std::string_view::npos ? std::string_view("/") : path.substr(slash);
+      }
+      if (path == "/AVTransport/control") {
+        const uint64_t pg = playGen_.load();
+        if (pg != 0 && endedGen_.load() == pg)
+          renderer_->transport().setState(sr::dlna::avtransport::TransportState::Stopped);
+      }
       renderer_->transport().setRelTimeSeconds(elapsedSec_.load());
       resp = renderer_->handle(parsed->req);
     }
@@ -983,6 +1004,15 @@ void DlnaSource::ssdpLoop() {
   if (!stopping_.load()) sendTo(ssdp_->alivePackets(), mcast);
   auto lastAlive = std::chrono::steady_clock::now();
   auto lastIpRetry = std::chrono::steady_clock::now();
+  // Per-sender reply rate limit: drop an M-SEARCH from a source we answered
+  // within the last 1000 ms (16-entry FIFO of recent senders).
+  struct RecentReply {
+    uint32_t addr = 0;  // sin_addr.s_addr (network order)
+    uint16_t port = 0;  // sin_port (network order)
+    std::chrono::steady_clock::time_point at{};
+  };
+  RecentReply recent[16];
+  size_t recentNext = 0;
 
   while (!stopping_.load()) {
     pollfd pfd{};
@@ -995,8 +1025,27 @@ void DlnaSource::ssdpLoop() {
       socklen_t fl = sizeof from;
       const ssize_t n = ::recvfrom(s, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
       if (n > 0) {
-        for (const auto& reply : ssdp_->onSearch(std::string_view(buf, static_cast<size_t>(n))))
-          sendTo({reply}, from);
+        const auto now = std::chrono::steady_clock::now();
+        bool recentSender = false;
+        size_t slot = recentNext;
+        for (size_t i = 0; i < 16; ++i) {
+          if (recent[i].port != 0 && recent[i].addr == from.sin_addr.s_addr &&
+              recent[i].port == from.sin_port) {
+            if (now - recent[i].at < std::chrono::milliseconds(1000)) recentSender = true;
+            slot = i;
+            break;
+          }
+        }
+        if (!recentSender) {
+          recent[slot] = {from.sin_addr.s_addr, from.sin_port, now};
+          if (slot == recentNext) recentNext = (recentNext + 1) % 16;
+          int replied = 0;  // at most 16 replies per poll tick
+          for (const auto& reply : ssdp_->onSearch(std::string_view(buf, static_cast<size_t>(n)))) {
+            if (replied >= 16) break;
+            sendTo({reply}, from);
+            ++replied;
+          }
+        }
       }
     }
     if (std::chrono::steady_clock::now() - lastIpRetry >= std::chrono::seconds(5)) {
