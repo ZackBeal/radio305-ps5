@@ -35,14 +35,32 @@ struct SinkTickScope {
 
 enum class HeartbeatWriteResult { kWritten, kSkipped, kError };
 
+// Persistent state for one heartbeat endpoint. Bundles everything the writer
+// carries across beats so suppression/recovery can be tracked without piling
+// more loose references onto writeHeartbeatIfAdvanced:
+//   lastWritten   counter value of the last successful beat (0 = none yet)
+//   lastErrorLog  time of the last emitted error line; `{}` = never logged
+//   failureCount  failures suppressed since the last emitted error line
+//   wasFailing    true between the first failure and the recovery log
+struct HeartbeatState {
+  uint64_t lastWritten = 0;
+  std::chrono::steady_clock::time_point lastErrorLog{};
+  unsigned failureCount = 0;
+  bool wasFailing = false;
+};
+
 // One writer beat: write "ok\n" to `path` (atomically, via path + ".tmp") only
-// when `current` differs from `lastWritten`. On error `lastWritten` is left
-// unchanged (the next beat retries) and the error is reported through
-// `logError` (sr::logf when null) at most once per 60 s, tracked by
-// `lastErrorLog` (`{}` means never logged yet). The happy path never logs.
+// when `current` differs from `state.lastWritten`. On error `lastWritten` is
+// left unchanged (the next beat retries) and the error is reported through
+// `logError` (logf when null) at most once per 60 s, tracked by
+// `lastErrorLog` (`{}` means never logged yet); the error line carries the
+// number of failures suppressed since the previous line. On the first success
+// after a failure a single "writing again" line is emitted (Info level) and
+// the failure state (lastErrorLog, failureCount, wasFailing) is reset. The
+// happy path never logs.
 HeartbeatWriteResult writeHeartbeatIfAdvanced(
-    const std::string& path, uint64_t current, uint64_t& lastWritten,
-    std::chrono::steady_clock::time_point& lastErrorLog, std::chrono::steady_clock::time_point now,
+    const std::string& path, uint64_t current, HeartbeatState& state,
+    std::chrono::steady_clock::time_point now,
     const std::function<void(const std::string&)>& logError = nullptr);
 
 // Background writer: beats every `interval`, exits when `stop()` is called or
@@ -68,6 +86,7 @@ class HeartbeatWriter {
   std::chrono::milliseconds interval_{std::chrono::seconds(1)};
   const std::atomic<bool>* running_ = nullptr;
   std::function<void(const std::string&)> logError_;
+  HeartbeatState state_;
   std::atomic<bool> stop_{false};
   std::mutex stopMu_;
   std::condition_variable stopCv_;

@@ -10,6 +10,8 @@
 #include <cstring>
 #include <utility>
 
+#include "platform/atomic_file.hpp"
+
 #if defined(__linux__)
 #include <sys/random.h>
 #else
@@ -39,37 +41,6 @@ bool fillRandom(unsigned char* out, size_t len) {
   arc4random_buf(out, len);  // unqualified, as in net/tls.cpp: <cstdlib> carries it globally there
   return true;
 #endif
-}
-
-// Publish `contents` at `path` via a unique temp in the same directory +
-// rename (the heartbeat writer's pattern): readers atomically see the
-// complete old or new file. The temp name carries pid + a per-process
-// sequence and is created O_EXCL, so a stale symlink/hardlink at the
-// predictable path + ".tmp" is neither followed nor truncated, and
-// concurrent writers cannot clobber each other's temp.
-bool writeFileAtomic(const std::string& path, const std::string& contents) {
-  static std::atomic<uint64_t> seq{0};
-  const std::string tmp = path + ".tmp." + std::to_string(::getpid()) + "." +
-                          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
-  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-  if (fd < 0) return false;
-  bool ok = true;
-  size_t off = 0;
-  while (off < contents.size()) {
-    const ssize_t w = ::write(fd, contents.data() + off, contents.size() - off);
-    if (w <= 0) {
-      if (w < 0 && errno == EINTR) continue;
-      ok = false;
-      break;
-    }
-    off += size_t(w);
-  }
-  if (::close(fd) != 0) ok = false;
-  if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
-    ::unlink(tmp.c_str());
-    return false;
-  }
-  return true;
 }
 
 // 1 = read into `out`, 0 = absent (ENOENT), -1 = other error or oversized
@@ -135,7 +106,7 @@ bool beginRun(const std::string& pidPath, const std::string& intentPath, RunIden
   ::unlink((intentPath + ".tmp").c_str());
   char buf[SR_STOP_INTENT_TEXT_MAX];
   const int n = sr_stop_intent_format(buf, sizeof buf, id.pid, id.token);
-  if (n < 0 || !writeFileAtomic(pidPath, std::string(buf, size_t(n)))) {
+  if (n < 0 || !atomic_file::write(pidPath, std::string(buf, size_t(n)))) {
     out = RunIdentity{};
     return false;
   }
@@ -147,7 +118,7 @@ bool publishStopIntent(const std::string& intentPath, const RunIdentity& run) {
   char buf[SR_STOP_INTENT_TEXT_MAX];
   const int n = sr_stop_intent_format(buf, sizeof buf, run.pid, run.token);
   if (n < 0) return false;
-  return writeFileAtomic(intentPath, std::string(buf, size_t(n)));
+  return atomic_file::write(intentPath, std::string(buf, size_t(n)));
 }
 
 bool clearRunFiles(const std::string& pidPath, const std::string& intentPath,

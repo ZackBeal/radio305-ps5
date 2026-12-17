@@ -55,6 +55,7 @@ add_executable(radio305-core
   src/main.cpp
   src/config.cpp
   src/heartbeat.cpp
+  src/health_snapshot.cpp
   src/shutdown_deadline.cpp
   src/source/test_sources.cpp
   src/source/net_source.cpp
@@ -93,6 +94,8 @@ add_executable(radio305-core
   src/audio/streaming_audio.cpp
   src/sink/sinks.cpp
   src/platform/platform.cpp
+  src/platform/atomic_file.cpp
+  src/platform/redact.cpp
   src/game/ps5_game_memory.cpp
   src/sink/native_sink.cpp
   src/game/ps5_game_kernel.cpp
@@ -169,24 +172,47 @@ add_executable(native_sink_test tests/native_sink_test.cpp src/config.cpp src/si
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
   src/game/track_info.cpp src/game/song_line.cpp
   src/game/station_icon.cpp src/game/settings_menu.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
-  src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
+  src/audio/pcm_pipeline.cpp src/platform/platform.cpp src/platform/atomic_file.cpp src/platform/redact.cpp
+  src/health_snapshot.cpp)
 target_include_directories(native_sink_test PRIVATE src)
 target_link_libraries(native_sink_test PRIVATE Threads::Threads)
 add_test(NAME native_sink COMMAND native_sink_test)
 
-add_executable(heartbeat_test tests/heartbeat_test.cpp src/heartbeat.cpp src/platform/platform.cpp)
+add_executable(heartbeat_test tests/heartbeat_test.cpp src/heartbeat.cpp src/platform/platform.cpp
+  src/platform/atomic_file.cpp)
 target_include_directories(heartbeat_test PRIVATE src)
 target_link_libraries(heartbeat_test PRIVATE Threads::Threads)
 add_test(NAME heartbeat COMMAND heartbeat_test)
 
-add_executable(shutdown_deadline_test tests/shutdown_deadline_test.cpp src/shutdown_deadline.cpp)
+add_executable(health_snapshot_test tests/health_snapshot_test.cpp src/health_snapshot.cpp
+  src/platform/redact.cpp src/platform/platform.cpp src/platform/atomic_file.cpp)
+target_include_directories(health_snapshot_test PRIVATE src)
+target_compile_definitions(health_snapshot_test PRIVATE SR_VERSION="${SR_VERSION}")
+target_link_libraries(health_snapshot_test PRIVATE Threads::Threads)
+add_test(NAME health_snapshot COMMAND health_snapshot_test)
+
+add_executable(shutdown_deadline_test tests/shutdown_deadline_test.cpp src/shutdown_deadline.cpp
+  src/platform/atomic_file.cpp)
 target_include_directories(shutdown_deadline_test PRIVATE src)
 target_link_libraries(shutdown_deadline_test PRIVATE Threads::Threads)
 add_test(NAME shutdown_deadline COMMAND shutdown_deadline_test)
 
+add_executable(atomic_file_test tests/atomic_file_test.cpp src/platform/atomic_file.cpp)
+target_include_directories(atomic_file_test PRIVATE src)
+target_link_libraries(atomic_file_test PRIVATE Threads::Threads)
+add_test(NAME atomic_file COMMAND atomic_file_test)
+
 add_executable(proc_supervise_test tests/proc_supervise_test.c)
 target_include_directories(proc_supervise_test PRIVATE tools/sr-launch)
 add_test(NAME proc_supervise COMMAND proc_supervise_test)
+
+add_executable(sr_launch_atomic_test tests/sr_launch_atomic_test.c tools/sr-launch/atomic_write.c)
+target_include_directories(sr_launch_atomic_test PRIVATE tools/sr-launch)
+add_test(NAME sr_launch_atomic COMMAND sr_launch_atomic_test)
+
+add_executable(sr_launch_hang_test tests/sr_launch_hang_test.c)
+target_include_directories(sr_launch_hang_test PRIVATE tools/sr-launch)
+add_test(NAME sr_launch_hang COMMAND sr_launch_hang_test)
 
 add_executable(no_track_test tests/no_track_test.cpp src/game/no_track.cpp)
 target_include_directories(no_track_test PRIVATE src)
@@ -239,9 +265,27 @@ add_executable(trigger_gesture_test tests/trigger_gesture_test.cpp)
 target_include_directories(trigger_gesture_test PRIVATE src)
 add_test(NAME trigger_gesture COMMAND trigger_gesture_test)
 
-add_executable(config_test tests/config_test.cpp src/config.cpp src/platform/platform.cpp)
+add_executable(config_test tests/config_test.cpp src/config.cpp src/platform/platform.cpp
+  src/platform/atomic_file.cpp)
 target_include_directories(config_test PRIVATE src)
 add_test(NAME config COMMAND config_test)
+
+add_executable(log_test tests/log_test.cpp src/platform/platform.cpp)
+target_include_directories(log_test PRIVATE src)
+target_link_libraries(log_test PRIVATE Threads::Threads)
+add_test(NAME log COMMAND log_test)
+
+add_executable(redact_test tests/redact_test.cpp src/platform/redact.cpp)
+target_include_directories(redact_test PRIVATE src)
+add_test(NAME redact COMMAND redact_test)
+
+# SoloistLink hardening: slx.id, hang file, escalation, redacted log lines (L5-2/L5-4/L5-15/L5-11)
+add_executable(soloist_link_test tests/soloist_link_test.cpp src/source/soloist_link.cpp
+  src/net/http.cpp src/net/tls.cpp src/art/cover_art.cpp src/audio/pcm_pipeline.cpp
+  src/platform/platform.cpp src/platform/atomic_file.cpp src/platform/redact.cpp src/health_snapshot.cpp)
+target_include_directories(soloist_link_test PRIVATE src)
+target_link_libraries(soloist_link_test PRIVATE Threads::Threads)
+add_test(NAME soloist_link COMMAND soloist_link_test)
 
 add_executable(bc7_test tests/bc7_test.cpp src/art/bc7.cpp src/art/cover_art.cpp src/platform/platform.cpp)
 target_include_directories(bc7_test PRIVATE src)

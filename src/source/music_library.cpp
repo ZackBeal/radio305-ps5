@@ -58,6 +58,7 @@ int MusicLibrary::folderIndex(const std::string& name) {
   if (folders_.size() >= kMaxFolders) return -1;
   folders_.push_back({});
   folders_.back().name = name;
+  scanDedup_.emplace_back();  // stay index-aligned with folders_
   return int(folders_.size() - 1);
 }
 
@@ -76,10 +77,8 @@ void MusicLibrary::scanDir(const std::string& dir, const std::string& folderName
     }
     auto& tr = folders_[size_t(f)].tracks;
     // The same song on the PS5 and on USB: keep one (the PS5 folder is scanned first).
-    const bool dup = std::any_of(tr.begin(), tr.end(), [&](const std::string& t) {
-      return t.size() >= n.size() + 1 && t.compare(t.size() - n.size() - 1, std::string::npos, "/" + n) == 0;
-    });
-    if (!dup) tr.push_back(path);
+    auto& seen = scanDedup_[size_t(f)];
+    if (seen.insert(n).second) tr.push_back(path);
   }
 }
 
@@ -119,6 +118,7 @@ void MusicLibrary::stationInfo(MusicFolder& f) const {
 void MusicLibrary::scan(const std::string& radioDir, const std::vector<std::string>& extraRoots,
                         const std::string& spotifyName, const std::vector<uint8_t>& spotifyCover) {
   folders_.clear();
+  scanDedup_.clear();
   settings_ = {};
   std::string txt;
   if (!radioDir.empty() && readFile(radioDir + "/radio.txt", txt)) {
@@ -131,6 +131,7 @@ void MusicLibrary::scan(const std::string& radioDir, const std::vector<std::stri
   sp.kind = FolderKind::Spotify;
   if (!radioDir.empty() && isDir(radioDir + "/" + spotifyName)) sp.dirs.push_back(radioDir + "/" + spotifyName);
   folders_.push_back(sp);
+  scanDedup_.emplace_back();  // index 0: Spotify has no scanned tracks
 
   std::vector<std::string> roots{radioDir};  // (empty = Spotify only: music=0)
   roots.insert(roots.end(), extraRoots.begin(), extraRoots.end());
@@ -148,6 +149,8 @@ void MusicLibrary::scan(const std::string& radioDir, const std::vector<std::stri
     stationInfo(f);
   }
   if (folders_[0].cover.empty()) folders_[0].cover = spotifyCover;
+  scanDedup_.clear();  // transient: only the scan needs the per-folder basename sets
+  scanDedup_.shrink_to_fit();
 }
 
 bool MusicLibrary::addDlnaFolder(const std::string& shown) {

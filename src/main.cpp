@@ -32,6 +32,7 @@
 #include "audio/pcm_pipeline.hpp"
 #include "config.hpp"
 #include "game/game_memory.hpp"
+#include "health_snapshot.hpp"
 #include "heartbeat.hpp"
 #include "shutdown_deadline.hpp"
 #include "platform/platform.hpp"
@@ -308,6 +309,15 @@ int main(int argc, char** argv) {
     sr::logf("cannot start heartbeat writer: not starting");
     return 1;
   }
+  // Start the health snapshot writer BEFORE the sink thread exists: NativeSink::step
+  // calls noteSink from its own thread, and HealthSnapshotWriter::start() replaces its
+  // state_ shared_ptr; producers use the active_ raw pointer, so a producer that started
+  // before start() would read a dangling pointer. Starting it here eliminates that race.
+  if (native) {
+    if (!sr::startHealthSnapshotWriter(std::string(sr::kDataDir) + "/health.txt", std::chrono::seconds(60),
+                                        cfg.healthTracks))
+      sr::logf("health: cannot start the snapshot writer");
+  }
   sr::PcmPipeline pipe(inRate, sink->format());
   if (!sink->start(pipe)) {
     if (!native || !native->sigsRefused())  // that one has said why already
@@ -562,7 +572,20 @@ int main(int argc, char** argv) {
                  f.cover.empty() ? "none" : "yes");
       }
       sr::StationSwitch::Display show;
-      show.setName = [native](const std::string& n) { native->setChannel(n); };
+      show.setName = [native, &cfg, &dlnaActiveFlag, &airplayActiveFlag](const std::string& n) {
+        native->setChannel(n);
+        // health.txt input=: the display name alone cannot tell the default DLNA
+        // folder ("Radio 305") from silent idle, so the active flags decide first.
+        std::string base = n;
+        static constexpr const char kPaused[] = " (paused)";
+        constexpr size_t kPausedLen = sizeof(kPaused) - 1;
+        if (base.size() > kPausedLen && base.compare(base.size() - kPausedLen, kPausedLen, kPaused) == 0)
+          base.resize(base.size() - kPausedLen);
+        sr::healthSnapshot().noteInput(dlnaActiveFlag.load()      ? "dlna"
+                                       : airplayActiveFlag.load() ? "airplay"
+                                       : base == cfg.spotifyFolder ? "spotify"
+                                                                   : "local");
+      };
       show.setBoostDb = [native](float db) { native->setBoostDb(db); };
       show.folderPicture = [native](const std::vector<uint8_t>& c) { native->setFolderPicture(c); };
       show.setSkippable = [native](bool on) { native->setSkippable(on); };
@@ -777,6 +800,7 @@ int main(int argc, char** argv) {
               updates.emplace_back("online_covers", "1");
               updates.emplace_back("cover_source", "musicbrainz");
             }
+            sr::healthSnapshot().noteOnline(sr::OnlineCovers::sourceName(covers->source()), false);
           }
           if (!updates.empty()) {
             std::string err;
@@ -789,6 +813,9 @@ int main(int argc, char** argv) {
       if (cfg.dlna) startDlna();  // toast fallback (no StationSwitch)
       if (cfg.airplay) startAirPlay();  // toast fallback (no StationSwitch)
       target = spotify;
+    }
+    if (native) {
+      sr::healthSnapshot().noteOnline(covers ? sr::OnlineCovers::sourceName(covers->source()) : "none", false);
     }
     net.run(pipe, g_running);
     g_running = false;
@@ -810,6 +837,9 @@ int main(int argc, char** argv) {
   if (quitWatcher.joinable()) quitWatcher.join();
   if (drain.joinable()) drain.join();
   sink->stop();
+  // Snapshot writer stop: signal only (no join), so a hung filesystem cannot
+  // hold up shutdown; its thread exits on its own.
+  sr::stopHealthSnapshotWriter();
   // Heartbeat stop is inside the same armed window: joins the writer and
   // unlinks its file, so a hang here is still ended by the deadline.
   sr::stopHeartbeatWriter();

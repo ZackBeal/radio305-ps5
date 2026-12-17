@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -16,6 +17,7 @@
 #include "../art/cover_art.hpp"
 #include "../art/no_artwork.hpp"
 #include "../game/mixer/mixer_bin.h"
+#include "../health_snapshot.hpp"
 #include "../heartbeat.hpp"
 #include "../platform/platform.hpp"
 
@@ -47,6 +49,24 @@ static_assert(SongLine::kOffState + 0x100 <= StationIcon::kOffState);
 
 double steadyNow() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The health snapshot's input= comes from the channel's display name: strip a
+// " (paused)" suffix and recognise the known input names; every music folder
+// (local root or subfolder) is "local".
+const char* channelInputName(const std::string& name) {
+  std::string n = name;
+  static constexpr const char kPaused[] = " (paused)";
+  constexpr size_t kPausedLen = sizeof(kPaused) - 1;
+  if (n.size() > kPausedLen && n.compare(n.size() - kPausedLen, kPausedLen, kPaused) == 0)
+    n.resize(n.size() - kPausedLen);
+  std::string low;
+  low.reserve(n.size());
+  for (const unsigned char c : n) low.push_back(char(std::tolower(c)));
+  if (low.find("spotify") != std::string::npos) return "spotify";
+  if (low.find("dlna") != std::string::npos) return "dlna";
+  if (low.find("airplay") != std::string::npos) return "airplay";
+  return "local";
 }
 
 }  // namespace
@@ -391,15 +411,21 @@ bool NativeSink::install(double now) {
 }
 
 void NativeSink::setChannel(const std::string& name) {
-  std::lock_guard<std::mutex> l(textMu_);
-  channel_ = name;
-  ++textGen_;
+  {
+    std::lock_guard<std::mutex> l(textMu_);
+    channel_ = name;
+    ++textGen_;
+  }
+  sr::healthSnapshot().noteInput(channelInputName(name));
 }
 
 void NativeSink::onNowPlaying(const NowPlaying& np) {
-  std::lock_guard<std::mutex> l(textMu_);
-  title_ = np.title, artist_ = np.artist;
-  ++textGen_;
+  {
+    std::lock_guard<std::mutex> l(textMu_);
+    title_ = np.title, artist_ = np.artist;
+    ++textGen_;
+  }
+  sr::healthSnapshot().noteTrack(np.title, np.artist);
 }
 
 // The station takeover, once our block is in the game: made per game session, stepped from
@@ -607,17 +633,31 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
 
 void NativeSink::step(double now) {
   sr::SinkTickScope beat;  // RAII: pulses the heartbeat counter on every completed iteration
+  // Health snapshot producer: one mutex lock + a scalar POD copy, never I/O.
+  const auto publishHealth = [this](uint32_t ticks, double playersPerTick, uint32_t underruns) {
+    sr::SinkNote n;
+    n.stationHash = hash_;
+    n.soundId = target_;
+    n.mixer = !block_ ? sr::MixerHealth::Off : behind_ ? sr::MixerHealth::Standby : sr::MixerHealth::Installed;
+    n.block = block_;
+    n.ticks5s = ticks;
+    n.playersPerTick = playersPerTick;
+    n.underruns5s = underruns;
+    sr::healthSnapshot().noteSink(n);
+  };
   if (!mem_.attached()) {
     block_ = 0;
     if (now >= nextTry_) {
       nextTry_ = now + 3;
       if (mem_.attach()) logf("native: game attached");
+      publishHealth(0, 0.0, 0);
     }
     return;
   }
   if (block_ && mem_.pid() != pid_) {  // a new game process: the old block went with the old one
     logf("native: game restarted");
     block_ = 0;
+    publishHealth(0, 0.0, 0);
   }
   if (!block_) {
     // A new game process (or no block yet): the old process died, so its hooks are gone
@@ -629,6 +669,7 @@ void NativeSink::step(double now) {
     if (now >= nextTry_) {
       nextTry_ = now + 3;
       if (!install(now)) mem_.attach();  // a closed game can keep "reading" zeros: look it up again
+      publishHealth(0, 0.0, 0);
     }
     return;
   }
@@ -639,6 +680,7 @@ void NativeSink::step(double now) {
     if (!mem_.read(slotVa, &cur, 8) || !cur) {
       logf("native: game gone");
       block_ = 0;
+      publishHealth(0, 0.0, 0);
       mem_.attach();
       return;
     }
@@ -694,6 +736,7 @@ void NativeSink::step(double now) {
              20.0 * std::log10(double(lim)), lvMin_ < 900 ? lvMin_ : -99.0, lvMax_ > -900 ? lvMax_ : -99.0, lvJumps_);
       lvMin_ = 999, lvMax_ = -999, lvJumps_ = 0;
       statTicks_ = ms.ticks, statHits_ = ms.hits, statUnder_ = ms.under;
+      publishHealth(dt, dt ? double(dh) / double(dt) : 0.0, du);
     }
   }
   if (gainDirty_.exchange(false)) {
@@ -737,6 +780,7 @@ void NativeSink::step(double now) {
     if (got && !writeFrames(scratch_.data(), uint32_t(got))) {
       logf("native: ring write failed");
       block_ = 0;
+      publishHealth(0, 0.0, 0);
     }
   }
 }

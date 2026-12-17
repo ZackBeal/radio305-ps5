@@ -8,6 +8,7 @@
 // cover.png / cover.jpg its picture; radio.txt sets shuffle= and tags=.
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace sr {
@@ -66,6 +67,9 @@ class MusicLibrary {
   void stationInfo(MusicFolder& f) const;
 
   std::vector<MusicFolder> folders_;
+  // Per folder, the basenames already taken (index-aligned with folders_): one song on the
+  // console and on USB is kept once. Only lives during scan(), so a scan stays linear.
+  std::vector<std::unordered_set<std::string>> scanDedup_;
   RadioSettings settings_;
 };
 

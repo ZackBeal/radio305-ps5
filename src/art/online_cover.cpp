@@ -3,6 +3,9 @@
 #include "online_cover.hpp"
 #include "online_covers_cancel.hpp"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -195,10 +198,21 @@ bool OnlineCovers::find(const std::string& artist, const std::string& title, std
     retryAt = retryAt_;
   }
   const std::string path = dir_ + "/" + cacheName(artist, title, src);
-  std::string cached;
-  if (readFile(path, cached)) {  // looked up before (empty file = nothing found)
-    image.assign(cached.begin(), cached.end());
-    return !image.empty();
+  static constexpr size_t kMaxCachedBytes = 2u << 20;  // 2 MiB; matches on-fetch cap
+  struct stat st {};
+  if (::stat(path.c_str(), &st) == 0) {
+    if (static_cast<size_t>(st.st_size) > kMaxCachedBytes) {
+      SR_LOGT(sr::LogLevel::Warn, 60000, "music: cover cache file %s is %lld bytes (> 2 MiB); evicting", path.c_str(),
+              static_cast<long long>(st.st_size));
+      ::unlink(path.c_str());
+      // fall through to normal fetch below
+    } else {
+      std::string cached;
+      if (readFile(path, cached)) {  // looked up before (empty file = nothing found)
+        image.assign(cached.begin(), cached.end());
+        return !image.empty();
+      }
+    }
   }
   // the network failed lately (offline, or unreachable from here): no long retries per song
   if (nowS() < retryAt) return false;

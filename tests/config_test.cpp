@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "platform/log.hpp"
 
 using namespace sr;
 
@@ -71,6 +72,42 @@ Config loadHere() {
   char prog[] = "config_test";
   char* argv[] = {prog};
   return Config::load(1, argv);
+}
+
+// Ground truth for the keys Config::set() and updateConfigFile() must both
+// accept. Manually maintained: there is no reflection, so a brand-new key
+// added to src/config.cpp alone is not caught here (acknowledged limitation).
+// What IS caught: a key in this list that set() rejects, or one set() accepts
+// that updateConfigFile rejects (i.e. the private isKnownConfigKey list
+// drifted from set()'s branches).
+const char* const kAllKeys[] = {
+    "source", "sink", "wav", "title", "artist", "cover", "volume", "boost_db", "net_port", "net_bind",
+    "soloist_ws", "dns", "music", "spotify", "sigs", "sigs_unchecked", "wheel_hint", "wheel_icon",
+    "online_covers", "ca_bundle", "cover_source", "live_label", "song_line", "settings_menu",
+    "radio_station", "dlna", "dlna_port", "dlna_name", "dlna_bind", "airplay", "airplay_port",
+    "airplay_name", "airplay_bind", "airplay_boost_db", "radio_dir", "spotify_folder", "local_name",
+    "music_boost_db", "log_level",
+};
+
+// A value each key's parsing accepts (numbers for numeric keys, enums for
+// enumerated ones, 0/1 for booleans, free text for the rest).
+const char* validValueFor(const char* key) {
+  const std::string k = key;
+  if (k == "volume") return "50";
+  if (k == "net_port") return "9204";
+  if (k == "dlna_port") return "9205";
+  if (k == "airplay_port") return "9206";
+  if (k == "boost_db" || k == "music_boost_db" || k == "airplay_boost_db") return "0.0";
+  if (k == "cover_source") return "deezer";
+  if (k == "live_label") return "watch";
+  if (k == "log_level") return "info";
+  if (k == "dns") return "auto";
+  if (k == "soloist_ws") return "127.0.0.1:9090";
+  if (k == "radio_station") return "thrillbilly";
+  if (k == "music" || k == "spotify" || k == "sigs_unchecked" || k == "wheel_hint" || k == "wheel_icon" ||
+      k == "online_covers" || k == "song_line" || k == "settings_menu" || k == "dlna" || k == "airplay")
+    return "1";
+  return "test-value";
 }
 
 }  // namespace
@@ -171,6 +208,77 @@ int main() {
     direct.clamp();
     assert(direct.airplayName == "Radio 305");
     assert(!direct.set("bogus_key", "1"));
+    // log_level (L5-14): accepted values, junk keeps the current value,
+    // clamp() publishes the parsed level to the logger.
+    {
+      Config lc;
+      assert(lc.logLevel == "info");
+      assert(lc.set("log_level", "debug"));
+      assert(lc.logLevel == "debug");
+      lc.clamp();
+      assert(gLogLevelAtomic.load() == int(LogLevel::Debug));
+      assert(lc.set("log_level", "err"));
+      lc.clamp();
+      assert(gLogLevelAtomic.load() == int(LogLevel::Err));
+      assert(lc.set("log_level", "warn"));
+      lc.clamp();
+      assert(gLogLevelAtomic.load() == int(LogLevel::Warn));
+      assert(lc.set("log_level", "info"));
+      lc.clamp();
+      assert(gLogLevelAtomic.load() == int(LogLevel::Info));
+      // Leave the atomic at a non-default level, then verify a fresh config
+      // with a junk log_level resets it back to Info via clamp().
+      assert(lc.set("log_level", "debug"));
+      lc.clamp();
+      assert(gLogLevelAtomic.load() == int(LogLevel::Debug));
+      Config bad;
+      assert(bad.logLevel == "info");
+      bad.set("log_level", "junk");
+      assert(bad.logLevel == "info");  // default kept, warn logged
+      bad.clamp();
+      assert(gLogLevelAtomic.load() == int(LogLevel::Info));
+    }
+  }
+
+  // L5-6: strict float parse for the boost-dB keys. Junk, trailing junk, NaN,
+  // Inf and empty values are rejected and keep the current value; surrounding
+  // spaces are trimmed; valid numbers (with sign) are accepted. set() still
+  // returns true for a known key, so only the value is asserted.
+  {
+    Config fc;
+    const float boost0 = fc.boostDb;
+    fc.set("boost_db", "6dB");
+    assert(fc.boostDb == boost0);
+    fc.set("boost_db", "nan");
+    assert(fc.boostDb == boost0);
+    fc.set("boost_db", "inf");
+    assert(fc.boostDb == boost0);
+    fc.set("boost_db", "");
+    assert(fc.boostDb == boost0);
+    fc.set("boost_db", "   1.5 ");
+    assert(fc.boostDb == 1.5f);
+    fc.set("boost_db", "-6.0");
+    assert(fc.boostDb == -6.0f);
+    fc.set("boost_db", "0");
+    assert(fc.boostDb == 0.0f);
+    fc.set("boost_db", "+12.5");
+    assert(fc.boostDb == 12.5f);
+
+    const float airplay0 = fc.airplayBoostDb;
+    fc.set("airplay_boost_db", "6dB");
+    assert(fc.airplayBoostDb == airplay0);
+    fc.set("airplay_boost_db", "nan");
+    assert(fc.airplayBoostDb == airplay0);
+    fc.set("airplay_boost_db", " -3.5 ");
+    assert(fc.airplayBoostDb == -3.5f);
+
+    const float music0 = fc.musicBoostDb;
+    fc.set("music_boost_db", "inf");
+    assert(fc.musicBoostDb == music0);
+    fc.set("music_boost_db", "");
+    assert(fc.musicBoostDb == music0);
+    fc.set("music_boost_db", "6");
+    assert(fc.musicBoostDb == 6.0f);
   }
 
   // Existing keys rewritten in place; comments, blank lines, unknown keys,
@@ -328,6 +436,8 @@ int main() {
         {{"spotify", "2"}},
         {{"spotify", "yes"}},
         {{"spotify", ""}},
+        {{"log_level", "junk"}},
+        {{"log_level", ""}},
     };
     for (const auto& updates : bad) {
       err.clear();
@@ -362,6 +472,39 @@ int main() {
     assert(c.airplayName == "Radio 305");
     assert(c.airplayBind == "192.168.1.10");
     assert(::chdir(origCwd.c_str()) == 0);
+  }
+
+  // log_level round-trips through updateConfigFile; junk is refused.
+  {
+    const std::string caseDir = root + "/loglevelcase";
+    makeDir(caseDir);
+    const std::string path = caseDir + "/config.txt";
+    writeAll(path, "volume=50\n");
+    assert(updateConfigFile(path, {{"log_level", "debug"}}, &err));
+    assert(readAll(path).find("log_level=debug\n") != std::string::npos);
+    err.clear();
+    assert(!updateConfigFile(path, {{"log_level", "junk"}}, &err));
+    assert(!err.empty());
+  }
+
+  // Every known key round-trips: Config::set accepts it on a fresh Config and
+  // updateConfigFile persists it. Catches drift between set()'s branches and
+  // the private isKnownConfigKey list.
+  {
+    const std::string caseDir = root + "/allkeys";
+    makeDir(caseDir);
+    const std::string path = caseDir + "/config.txt";
+    for (const char* key : kAllKeys) {
+      const char* value = validValueFor(key);
+      Config c;
+      const bool accepted = c.set(key, value);
+      if (!accepted) std::fprintf(stderr, "Config::set rejected known key: %s\n", key);
+      assert(accepted);
+      err.clear();
+      const bool written = updateConfigFile(path, {{key, value}}, &err);
+      if (!written) std::fprintf(stderr, "updateConfigFile rejected %s=%s: %s\n", key, value, err.c_str());
+      assert(written);
+    }
   }
 
   // A symlink target path is refused outright; the link and its target are

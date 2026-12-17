@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -15,8 +16,10 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "art/cover_art.hpp"
@@ -177,6 +180,46 @@ static void testLibrary(const std::string& r) {
   lib3.setRootName("Mine");
   lib3.scan(r, {}, "Spotify", {});
   CHECK(lib3.folders().size() == 3 && lib3.folders()[1].name == "Mine" && lib3.folders()[1].shown == "Mine");
+}
+
+// Thousands of songs in one input: the basename dedup keeps the first path seen and is a set
+// per folder (one pass), within a folder and across the console and USB roots. No timing
+// assertion: the counts and the kept paths are the contract.
+static void testLibraryDedup() {
+  char tmpl[] = "/tmp/sr_music_dedup_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r1 = root + "/ps5", r2 = root + "/usb";
+  const std::string merged = r1 + "/Local";  // a subfolder named like the root merges into the same input
+  mkdir(r1.c_str(), 0777);
+  mkdir(r2.c_str(), 0777);
+  mkdir(merged.c_str(), 0777);
+  std::vector<std::string> names;
+  for (int i = 0; i < 5000; ++i) names.push_back("song" + std::to_string(i) + ".mp3");
+  std::mt19937 rng(1234);  // deterministic: same tree on every run
+  std::shuffle(names.begin(), names.end(), rng);
+  for (const auto& n : names) writeText(r1 + "/" + n, "");
+  for (size_t i = 0; i < 500; ++i) writeText(merged + "/" + names[i], "");  // repeats: dropped
+  const size_t shared = 300;
+  for (size_t i = 0; i < shared; ++i) writeText(r2 + "/" + names[i], "");  // kept once: the PS5 copy
+  for (int i = 0; i < 700; ++i) writeText(r2 + "/usb" + std::to_string(i) + ".mp3", "");
+
+  MusicLibrary lib;
+  lib.scan(r1, {r2}, "Spotify", {});
+  CHECK(lib.folders().size() == 2);
+  if (lib.folders().size() == 2) {
+    const auto& tracks = lib.folders()[1].tracks;
+    CHECK(tracks.size() == 5700);  // 5000 unique + 700 only on USB
+    CHECK(std::is_sorted(tracks.begin(), tracks.end()));
+    std::unordered_set<std::string> bases;
+    for (const auto& t : tracks) bases.insert(t.substr(t.rfind('/') + 1));
+    CHECK(bases.size() == tracks.size());  // no basename twice
+    for (size_t i = 0; i < shared; ++i) {
+      CHECK(std::count(tracks.begin(), tracks.end(), r1 + "/" + names[i]) == 1);
+      CHECK(std::count(tracks.begin(), tracks.end(), r2 + "/" + names[i]) == 0);
+    }
+    for (size_t i = 0; i < 500; i += 50) CHECK(std::count(tracks.begin(), tracks.end(), merged + "/" + names[i]) == 0);
+  }
+  std::system(("rm -rf '" + root + "'").c_str());
 }
 
 struct RecMeta : MetadataSink {
@@ -1560,6 +1603,7 @@ int main(int argc, char** argv) {
   testId3();
   const std::string r = makeRadio();
   testLibrary(r);
+  testLibraryDedup();
   testSwitch(r);
   testSpotifyStates(r);
   testDlnaLibrary(r);

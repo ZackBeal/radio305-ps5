@@ -2,67 +2,52 @@
 // Copyright (C) 2026 ZackBeal
 #include "heartbeat.hpp"
 
-#include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
-#include <cerrno>
 #include <condition_variable>
-#include <cstring>
 #include <limits>
 #include <mutex>
 #include <utility>
 
+#include "platform/atomic_file.hpp"
 #include "platform/platform.hpp"
 
 namespace sr {
 
 HeartbeatWriteResult writeHeartbeatIfAdvanced(
-    const std::string& path, uint64_t current, uint64_t& lastWritten,
-    std::chrono::steady_clock::time_point& lastErrorLog, std::chrono::steady_clock::time_point now,
+    const std::string& path, uint64_t current, HeartbeatState& state,
+    std::chrono::steady_clock::time_point now,
     const std::function<void(const std::string&)>& logError) {
-  if (current == lastWritten) return HeartbeatWriteResult::kSkipped;
+  if (current == state.lastWritten) return HeartbeatWriteResult::kSkipped;
 
-  // Unique, exclusively created temp in the same directory: a stale symlink
-  // or hardlink at the predictable path + ".tmp" can neither be followed nor
-  // truncated, and concurrent writers cannot clobber each other's temp.
-  static std::atomic<uint64_t> seq{0};
-  const std::string tmp = path + ".tmp." + std::to_string(::getpid()) + "." +
-                          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-  bool created = false;
-  int savedErrno = 0;
-  if (fd < 0) {
-    savedErrno = errno;
-  } else {
-    created = true;
-    static constexpr char kBeat[] = "ok\n";
-    size_t off = 0;
-    while (off < sizeof(kBeat) - 1) {
-      const ssize_t w = ::write(fd, kBeat + off, sizeof(kBeat) - 1 - off);
-      if (w <= 0) {
-        savedErrno = errno ? errno : EIO;
-        break;
-      }
-      off += size_t(w);
-    }
-    if (::close(fd) != 0 && !savedErrno) savedErrno = errno;
-    fd = -1;
-    if (!savedErrno && ::rename(tmp.c_str(), path.c_str()) != 0) savedErrno = errno;
-  }
-  if (fd >= 0) ::close(fd);
-  if (savedErrno) {
-    if (created) ::unlink(tmp.c_str());
-    const bool neverLogged = lastErrorLog == std::chrono::steady_clock::time_point{};
-    if (neverLogged || now - lastErrorLog >= std::chrono::seconds(60)) {
-      lastErrorLog = now;
-      const std::string msg = "heartbeat: cannot write " + path + ": " + std::strerror(savedErrno);
+  static constexpr char kBeat[] = "ok\n";
+  std::string errMsg;
+  if (!atomic_file::write(path, kBeat, sizeof(kBeat) - 1, &errMsg)) {
+    state.wasFailing = true;
+    const bool neverLogged = state.lastErrorLog == std::chrono::steady_clock::time_point{};
+    if (neverLogged || now - state.lastErrorLog >= std::chrono::seconds(60)) {
+      state.lastErrorLog = now;
+      const unsigned suppressed = state.failureCount;
+      state.failureCount = 0;
+      const std::string msg = "heartbeat: cannot write " + path + ": " + errMsg + " (" +
+                              std::to_string(suppressed) + " since the last log)";
       if (logError) logError(msg);
       else logf("%s", msg.c_str());
+    } else if (state.failureCount != std::numeric_limits<unsigned>::max()) {
+      ++state.failureCount;
     }
     return HeartbeatWriteResult::kError;
   }
-  lastWritten = current;
+  if (state.wasFailing || state.lastErrorLog != std::chrono::steady_clock::time_point{}) {
+    const std::string msg = "heartbeat: writing again (" + path + ")";
+    if (logError) logError(msg);
+    else SR_LOG(LogLevel::Info, "%s", msg.c_str());
+    state.lastErrorLog = {};
+    state.failureCount = 0;
+    state.wasFailing = false;
+  }
+  state.lastWritten = current;
   return HeartbeatWriteResult::kWritten;
 }
 
@@ -76,6 +61,8 @@ bool HeartbeatWriter::start(std::string path, std::chrono::milliseconds interval
   interval_ = interval;
   running_ = running;
   logError_ = std::move(logError);
+  state_ = HeartbeatState{};
+  state_.lastWritten = std::numeric_limits<uint64_t>::max();  // sentinel: first beat always writes
   stop_.store(false, std::memory_order_relaxed);
   try {
     thread_ = std::thread([this] { run(); });
@@ -99,17 +86,16 @@ void HeartbeatWriter::stop() {
 }
 
 void HeartbeatWriter::run() {
-  // The sentinel forces one beat at startup even before the first bump: if the
-  // payload wedges during startup the file exists and then goes stale, instead
-  // of never appearing (which sr-launch reads as "heartbeat disabled").
-  uint64_t lastWritten = std::numeric_limits<uint64_t>::max();
-  std::chrono::steady_clock::time_point lastErrorLog{};
+  // start() seeds state_.lastWritten with the max sentinel so the first beat
+  // always writes even before the first bump: if the payload wedges during
+  // startup the file exists and then goes stale, instead of never appearing
+  // (which sr-launch reads as "heartbeat disabled").
   const auto stopping = [this] {
     return stop_.load(std::memory_order_relaxed) || (running_ && !running_->load(std::memory_order_relaxed));
   };
   while (!stopping()) {
-    writeHeartbeatIfAdvanced(path_, heartbeatValue(), lastWritten, lastErrorLog,
-                             std::chrono::steady_clock::now(), logError_);
+    writeHeartbeatIfAdvanced(path_, heartbeatValue(), state_, std::chrono::steady_clock::now(),
+                             logError_);
     std::unique_lock<std::mutex> lock(stopMu_);
     stopCv_.wait_for(lock, interval_, stopping);
   }

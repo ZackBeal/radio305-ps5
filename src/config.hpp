@@ -59,6 +59,9 @@
 //                             one looked up by artist + title (sends both there; HTTPS; needs dns=);
 //                             cached in /data/radio305/cover-cache
 //   cover_source=deezer       deezer (the most played version) or musicbrainz (towards the original album)
+//
+// Diagnostics
+//   health_tracks=0           1 = health.txt includes the current title/artist (redacted); 0 = only track=yes/no
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -90,6 +93,8 @@ struct Config {
   int liveLabel = 2;                    // live_label=1 (2 = on, the default) | watch (1: log only) | 0
   bool songLine = false;                // song_line=0|1; fall back to the name text during gaps
   bool settingsMenu = true;             // settings_menu=0: no 'Radio 305' section in Pause -> Settings -> Audio
+  bool healthTracks = false;            // health_tracks=0|1: include title/artist in health.txt (default off)
+  std::string logLevel = "info";        // log_level=err|warn|info|debug (published by clamp())
   uint32_t radioStation = 0xFD094486u;  // the hidden station taken over (Thrillbilly)
   std::string radioDir = "/data/radio305/music";
   std::string spotifyFolder = "Spotify";

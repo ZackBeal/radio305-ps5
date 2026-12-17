@@ -3,6 +3,8 @@
 // OnlineCovers with a fake fetch: the MusicBrainz search URL, release groups from its answer
 // (confident matches only, official albums first, each once), the Cover Art Archive URL, 404 =
 // the next release group, the cache (a hit, a miss remembered), offline = not cached and a pause.
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -212,6 +214,39 @@ int main() {
     CHECK(off.source() == OnlineCovers::Source::None);
     n = asked.size();
     CHECK(!off.find("NoneTest", "Song", img) && img.empty() && asked.size() == n);
+  }
+  // An oversized cache file (a tampered or corrupted entry) is evicted and treated as a miss.
+  {
+    char tmpl[] = "online_cover_test_big_XXXXXX";
+    char* td = mkdtemp(tmpl);
+    CHECK(td != nullptr);
+    if (td) {
+      online = true;
+      const std::string bpath = std::string(td) + "/" + OnlineCovers::cacheName("ABBA", "Big Cache", OnlineCovers::Source::Deezer);
+      if (FILE* f = std::fopen(bpath.c_str(), "wb")) {
+        const std::vector<char> chunk(1u << 20, 'x');  // 3 MiB
+        for (int i = 0; i < 3; ++i) std::fwrite(chunk.data(), 1, chunk.size(), f);
+        std::fclose(f);
+      }
+      CHECK(::access(bpath.c_str(), F_OK) == 0);
+      const std::string bigUrl = "https://cdn-images.dzcdn.net/images/cover/big/250x250-000000-80-0-0.jpg";
+      const std::string bigDz =
+          R"({"data":[{"artist":{"name":"ABBA"},"album":{"cover_medium":"https:\/\/cdn-images.dzcdn.net\/images\/cover\/big\/250x250-000000-80-0-0.jpg"}}]})";
+      web[OnlineCovers::deezerUrl("ABBA", "Big Cache", true)] = {200, bigDz};
+      web[bigUrl] = {500, ""};  // an odd answer: fetched, but not cached
+      OnlineCovers big(fetch, td);  // Deezer
+      size_t n = asked.size();
+      CHECK(!big.find("ABBA", "Big Cache", img));
+      CHECK(::access(bpath.c_str(), F_OK) != 0);  // the oversized entry was unlinked
+      CHECK(asked.size() == n + 2);               // cache miss: search + image fetched
+      CHECK(img.empty());
+      web[bigUrl] = {200, "BIGPNG"};
+      n = asked.size();
+      CHECK(big.find("ABBA", "Big Cache", img));
+      CHECK(asked.size() == n + 2);
+      CHECK(std::string(img.begin(), img.end()) == "BIGPNG");
+      std::system(("rm -rf " + std::string(td)).c_str());
+    }
   }
   std::system(("rm -rf " + dir).c_str());
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);

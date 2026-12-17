@@ -124,20 +124,19 @@ int main() {
 
   // Synchronous beats: write only on advance, idle beats leave the file alone.
   {
-    uint64_t last = 0;
-    auto lastErr = std::chrono::steady_clock::time_point{};
+    HeartbeatState st;
     const auto t0 = std::chrono::steady_clock::now();
-    CHECK(writeHeartbeatIfAdvanced(path, 0, last, lastErr, t0) == HeartbeatWriteResult::kSkipped);
+    CHECK(writeHeartbeatIfAdvanced(path, 0, st, t0) == HeartbeatWriteResult::kSkipped);
     CHECK(::access(path.c_str(), F_OK) != 0);
-    CHECK(writeHeartbeatIfAdvanced(path, 1, last, lastErr, t0) == HeartbeatWriteResult::kWritten);
+    CHECK(writeHeartbeatIfAdvanced(path, 1, st, t0) == HeartbeatWriteResult::kWritten);
     CHECK(readAll(path) == "ok\n");
     Timespec m1;
     CHECK(mtimeOf(path, m1));
     std::this_thread::sleep_for(30ms);
-    CHECK(writeHeartbeatIfAdvanced(path, 1, last, lastErr, t0 + 1s) == HeartbeatWriteResult::kSkipped);
+    CHECK(writeHeartbeatIfAdvanced(path, 1, st, t0 + 1s) == HeartbeatWriteResult::kSkipped);
     Timespec m2;
     CHECK(mtimeOf(path, m2) && m1 == m2);
-    CHECK(writeHeartbeatIfAdvanced(path, 2, last, lastErr, t0 + 2s) == HeartbeatWriteResult::kWritten);
+    CHECK(writeHeartbeatIfAdvanced(path, 2, st, t0 + 2s) == HeartbeatWriteResult::kWritten);
     Timespec m3;
     CHECK(mtimeOf(path, m3) && m1 < m3);
   }
@@ -157,16 +156,15 @@ int main() {
     CHECK(::symlink(victim.c_str(), (beatPath + ".tmp").c_str()) == 0);
     std::vector<std::string> logs;
     const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
-    uint64_t last = 0;
-    auto lastErr = std::chrono::steady_clock::time_point{};
+    HeartbeatState st;
     const auto t0 = std::chrono::steady_clock::now();
-    CHECK(writeHeartbeatIfAdvanced(beatPath, 1, last, lastErr, t0, mock) == HeartbeatWriteResult::kWritten);
-    CHECK(writeHeartbeatIfAdvanced(beatPath, 2, last, lastErr, t0 + 1s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(writeHeartbeatIfAdvanced(beatPath, 1, st, t0, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(writeHeartbeatIfAdvanced(beatPath, 2, st, t0 + 1s, mock) == HeartbeatWriteResult::kWritten);
     CHECK(readAll(beatPath) == "ok\n");
     CHECK(readAll(victim) == "victim\n");  // never followed or truncated
     CHECK(logs.empty());
-    struct stat st {};
-    CHECK(::lstat((beatPath + ".tmp").c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+    struct stat linkSt {};
+    CHECK(::lstat((beatPath + ".tmp").c_str(), &linkSt) == 0 && S_ISLNK(linkSt.st_mode));
     CHECK(::unlink(beatPath.c_str()) == 0);
     CHECK(::unlink((beatPath + ".tmp").c_str()) == 0);
     CHECK(::unlink(victim.c_str()) == 0);
@@ -177,16 +175,142 @@ int main() {
     const std::string bad = dir + "/missing/heartbeat";
     std::vector<std::string> logs;
     const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
-    uint64_t last = 0;
-    auto lastErr = std::chrono::steady_clock::time_point{};
+    HeartbeatState st;
     const auto t0 = std::chrono::steady_clock::now();
-    CHECK(writeHeartbeatIfAdvanced(bad, 1, last, lastErr, t0, mock) == HeartbeatWriteResult::kError);
-    CHECK(logs.size() == 1 && last == 0);
-    CHECK(writeHeartbeatIfAdvanced(bad, 2, last, lastErr, t0 + 1s, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(bad, 1, st, t0, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 1 && st.lastWritten == 0);
+    CHECK(logs[0].find("(0 since the last log)") != std::string::npos);
+    CHECK(writeHeartbeatIfAdvanced(bad, 2, st, t0 + 1s, mock) == HeartbeatWriteResult::kError);
     CHECK(logs.size() == 1);  // rate-limited
-    CHECK(writeHeartbeatIfAdvanced(bad, 3, last, lastErr, t0 + 61s, mock) == HeartbeatWriteResult::kError);
+    CHECK(st.failureCount == 1);
+    CHECK(writeHeartbeatIfAdvanced(bad, 3, st, t0 + 2s, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 1);
+    CHECK(st.failureCount == 2);
+    // Next emit after the 60 s window reports the suppressed count and resets.
+    CHECK(writeHeartbeatIfAdvanced(bad, 4, st, t0 + 61s, mock) == HeartbeatWriteResult::kError);
     CHECK(logs.size() == 2);
+    CHECK(logs[1].find("(2 since the last log)") != std::string::npos);
+    CHECK(st.failureCount == 0);
     CHECK(::access((bad + ".tmp").c_str(), F_OK) != 0);  // no litter left behind
+  }
+
+  // Failure -> success: one "writing again" line, state reset; the next
+  // failure starts a fresh cycle (logged at once with count 0).
+  {
+    const std::string bad = dir + "/missing/heartbeat";
+    std::vector<std::string> logs;
+    const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
+    HeartbeatState st;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(writeHeartbeatIfAdvanced(bad, 1, st, t0, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(bad, 2, st, t0 + 1s, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 1 && st.wasFailing && st.failureCount == 1);
+    // Recovery: written, one Info line, failure state cleared.
+    CHECK(writeHeartbeatIfAdvanced(path, 1, st, t0 + 2s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(logs.size() == 2);
+    CHECK(logs[1] == "heartbeat: writing again (" + path + ")");
+    CHECK(!st.wasFailing);
+    CHECK(st.failureCount == 0);
+    CHECK(st.lastErrorLog == std::chrono::steady_clock::time_point{});
+    CHECK(st.lastWritten == 1);
+    // Second success while healthy: no extra recovery line.
+    CHECK(writeHeartbeatIfAdvanced(path, 2, st, t0 + 3s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(logs.size() == 2);
+    // Regression inside the old 60 s window must log immediately (re-armed).
+    CHECK(writeHeartbeatIfAdvanced(bad, 3, st, t0 + 4s, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 3);
+    CHECK(logs[2].find("(0 since the last log)") != std::string::npos);
+    CHECK(st.wasFailing);
+  }
+
+  // Recovery line is emitted exactly once even across a burst of suppressed
+  // failures; wasFailing clears on the recovery log.
+  {
+    const std::string bad = dir + "/missing/heartbeat";
+    std::vector<std::string> logs;
+    const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
+    HeartbeatState st;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(writeHeartbeatIfAdvanced(bad, 1, st, t0, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(bad, 2, st, t0 + 1s, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(bad, 3, st, t0 + 2s, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(bad, 4, st, t0 + 61s, mock) == HeartbeatWriteResult::kError);
+    CHECK(st.wasFailing);
+    CHECK(writeHeartbeatIfAdvanced(path, 1, st, t0 + 62s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(writeHeartbeatIfAdvanced(path, 2, st, t0 + 63s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(logs.size() == 3);
+    CHECK(logs[2] == "heartbeat: writing again (" + path + ")");
+    CHECK(!st.wasFailing);
+  }
+
+  // FailureCountIncludedInSuppressedWindow: three consecutive failures inside
+  // the 60 s window -> the first logs with count 0, the next two only bump the
+  // internal counter; the next emit after the window reports "(2 since the last log)".
+  {
+    const std::string bad = dir + "/missing/heartbeat";
+    std::vector<std::string> logs;
+    const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
+    HeartbeatState st;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(writeHeartbeatIfAdvanced(bad, 1, st, t0, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 1);
+    CHECK(logs[0].find("(0 since the last log)") != std::string::npos);
+    CHECK(writeHeartbeatIfAdvanced(bad, 2, st, t0 + 1s, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(bad, 3, st, t0 + 2s, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 1);
+    CHECK(st.failureCount == 2);
+    CHECK(writeHeartbeatIfAdvanced(bad, 4, st, t0 + 61s, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 2);
+    CHECK(logs[1].find("(2 since the last log)") != std::string::npos);
+  }
+
+  // CountResetsOnLogEmit: after a cooldown-triggered log the counter is 0, so a
+  // following suppressed failure starts counting from 1 again.
+  {
+    const std::string bad = dir + "/missing/heartbeat";
+    std::vector<std::string> logs;
+    const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
+    HeartbeatState st;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(writeHeartbeatIfAdvanced(bad, 1, st, t0, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(bad, 2, st, t0 + 1s, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(bad, 3, st, t0 + 61s, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 2);
+    CHECK(st.failureCount == 0);
+    CHECK(writeHeartbeatIfAdvanced(bad, 4, st, t0 + 62s, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 2);
+    CHECK(st.failureCount == 1);
+  }
+
+  // RecoveryLogOnFirstSuccess: failure -> success emits "writing again" exactly
+  // once; the next failure starts a fresh cycle (count 0 at its first log).
+  {
+    const std::string bad = dir + "/missing/heartbeat";
+    std::vector<std::string> logs;
+    const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
+    HeartbeatState st;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(writeHeartbeatIfAdvanced(bad, 1, st, t0, mock) == HeartbeatWriteResult::kError);
+    CHECK(writeHeartbeatIfAdvanced(path, 1, st, t0 + 1s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(logs.size() == 2);
+    CHECK(logs[1] == "heartbeat: writing again (" + path + ")");
+    CHECK(writeHeartbeatIfAdvanced(path, 2, st, t0 + 2s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(logs.size() == 2);
+    CHECK(writeHeartbeatIfAdvanced(bad, 3, st, t0 + 3s, mock) == HeartbeatWriteResult::kError);
+    CHECK(logs.size() == 3);
+    CHECK(logs[2].find("(0 since the last log)") != std::string::npos);
+  }
+
+  // NoRecoveryLogIfNeverFailed: a success with no prior failure never emits
+  // "writing again".
+  {
+    std::vector<std::string> logs;
+    const auto mock = [&logs](const std::string& m) { logs.push_back(m); };
+    HeartbeatState st;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(writeHeartbeatIfAdvanced(path, 1, st, t0, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(writeHeartbeatIfAdvanced(path, 2, st, t0 + 1s, mock) == HeartbeatWriteResult::kWritten);
+    CHECK(logs.empty());
   }
 
   // Threaded writer: a bumper thread drives it; idle counter -> frozen mtime;

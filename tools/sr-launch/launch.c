@@ -20,6 +20,10 @@
 //    A live process whose progress heartbeat file stops advancing is wedged:
 //    hard-kill and restart it the same way (components without a heartbeat file
 //    are treated as not having one and still only pid-checked).
+//    slx publishes its bound identity to /data/soloist/slx.id (SoloistLink reads
+//    it). A stall report /data/soloist/hang from radio305-core names the writer
+//    and the slx; sr-launch SIGKILLs that slx only when both still match the
+//    identities it bound, and fails closed (set aside, no kill) on any mismatch.
 // Touch /data/radio305/launcher/quit to stop the watchdog (the payloads keep running).
 // Log: /data/radio305/launcher/launch.log
 #include <arpa/inet.h>
@@ -43,6 +47,8 @@
 #include <unistd.h>
 
 #include "../../src/stop_intent.h" /* shared strict pid+token parsing (header-only) */
+#include "atomic_write.h" /* sr_launch_atomic_write: bounded 0600 atomic publish */
+#include "hang_file.h" /* pure slx hang-report parser (header-only) */
 #include "proc_supervise.h" /* pure tri-state process status + identity matching */
 
 #define DIR "/data/radio305/launcher"
@@ -51,6 +57,13 @@
 #define MAX_RESTARTS 8
 #define SEND_TIMEOUT_SEC 10 /* a reader that accepts then stalls must not block the launcher */
 #define LOG_CAP (256 * 1024) /* launch.log cap: rotated to launch.log.1 (one old copy) */
+#define SLX_ID_PATH "/data/soloist/slx.id" /* bound slx identity, published for SoloistLink */
+#define HANG_PATH "/data/soloist/hang" /* stall report written by radio305-core's SoloistLink */
+#define HANG_LAST "/data/soloist/hang.last" /* the last report acted on, kept as evidence */
+#define HANG_BUF 512 /* a valid report is ~150 bytes; a larger file is refused */
+#define HANG_WINDOW_S 600 /* escalation budget window */
+#define HANG_MAX_IN_WINDOW 5 /* slx kills allowed inside one window */
+#define HANG_COOLDOWN_S 60 /* no slx kills for this long once the budget is spent */
 #ifndef SR_VERSION
 #define SR_VERSION "unknown"
 #endif
@@ -417,6 +430,7 @@ typedef struct {
   int ident_valid;
   int unknown_logged; /* "status unknown, waiting" already logged for this episode */
   int stale_logged;   /* "heartbeat stale, cannot signal" already logged for this episode */
+  const char* idfile; /* slx only: bound identity published here (slx.id); NULL otherwise */
 } comp;
 
 static void clear_bound(comp* c) {
@@ -453,6 +467,165 @@ static int deliberate_stop(const comp* c, pid_t retained_pid) {
   if (!sr_stop_intent_parse(pid_text, pid_len, &parsed) || parsed.pid != (int)retained_pid) return 0;
   if (!read_small(c->intent, intent_text, sizeof intent_text, &intent_len)) return 0;
   return sr_stop_intent_is_deliberate(pid_text, pid_len, intent_text, intent_len);
+}
+
+/* Publish the bound identity for SoloistLink (slx.id: pid, comm, start_sec,
+ * start_usec, one key per line). Called only right after a positively observed
+ * bind. A failure is logged, not fatal: SoloistLink retries. */
+static void publish_identity(const comp* c) {
+  if (!c->idfile || !c->ident_valid) return;
+  char buf[128];
+  const int n = snprintf(buf, sizeof buf, "pid=%d\ncomm=%s\nstart_sec=%lld\nstart_usec=%lld\n",
+                         (int)c->ident.pid, c->ident.comm, c->ident.start_sec, c->ident.start_usec);
+  if (n < 0 || (size_t)n >= sizeof buf) {
+    L("cannot publish %s: identity text too long", c->idfile);
+    return;
+  }
+  if (sr_launch_atomic_write(c->idfile, buf, (size_t)n) != 0)
+    L("cannot publish %s: %s", c->idfile, strerror(errno));
+}
+
+/* ---- slx stall report (/data/soloist/hang) ---- */
+static unsigned g_hang_stale_seq;
+struct hang_backoff {
+  int count;           /* kills in the current window */
+  time_t window_start; /* when that window began (0 = not started) */
+  time_t next_allowed; /* no kill before this time (0 = no pause) */
+};
+static struct hang_backoff g_hang_bo;
+
+/* Set the report aside as evidence and act on nothing (one warning). Removed
+ * if it cannot be renamed, so it is never read again. */
+static void hang_set_aside(const char* why) {
+  char dst[160];
+  snprintf(dst, sizeof dst, "%s.stale.%d.%u", HANG_PATH, (int)getpid(), ++g_hang_stale_seq);
+  if (rename(HANG_PATH, dst) == 0) {
+    L("hang: %s: set aside as %s, not acting", why, dst);
+    return;
+  }
+  const int e = errno;
+  unlink(HANG_PATH);
+  L("hang: %s: removed (cannot set it aside: %s), not acting", why, strerror(e));
+}
+
+/* 1 = a plain file of 1..HANG_BUF-1 bytes was read (buf NUL-terminated),
+ * 0 = no file, -1 = present but unusable (symlink, not a regular file, too big). */
+static int read_hang(char* buf) {
+  const int fd = open(HANG_PATH, O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return errno == ENOENT ? 0 : -1;
+  struct stat st;
+  ssize_t n = -1;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < HANG_BUF) {
+    n = read(fd, buf, (size_t)st.st_size);
+    if (n != (ssize_t)st.st_size) n = -1;
+  }
+  close(fd);
+  if (n < 0) return -1;
+  buf[n] = '\0';
+  return 1;
+}
+
+/* Escalation budget: at most HANG_MAX_IN_WINDOW kills per HANG_WINDOW_S; once
+ * spent, a HANG_COOLDOWN_S pause. Returns 1 when a kill may be attempted now. */
+static int hang_allowed(time_t now) {
+  if (now < g_hang_bo.next_allowed) return 0;
+  if (g_hang_bo.window_start == 0 || now - g_hang_bo.window_start >= HANG_WINDOW_S) {
+    g_hang_bo.window_start = now;
+    g_hang_bo.count = 0;
+  }
+  return 1;
+}
+
+static void hang_record(time_t now) {
+  if (++g_hang_bo.count < HANG_MAX_IN_WINDOW) return;
+  g_hang_bo.next_allowed = now + HANG_COOLDOWN_S;
+  g_hang_bo.count = 0;
+  g_hang_bo.window_start = 0;
+  L("hang: %d kills in %d s: no more slx kills for %d s", HANG_MAX_IN_WINDOW, HANG_WINDOW_S,
+    HANG_COOLDOWN_S);
+}
+
+/* Run once per tick while the bound slx is alive. Kill it only when the report
+ * names radio305-core's bound writer AND this launcher's bound slx, the slx is
+ * still that same process by a fresh query, and the budget allows. Otherwise
+ * the report is set aside (mismatch) or kept (unknown status: look again next
+ * tick). A killed slx is respawned by the normal restart path. */
+static void check_slx_hang(const comp* core, comp* slx, time_t now) {
+  char text[HANG_BUF];
+  const int rd = read_hang(text);
+  if (rd == 0) return;
+  if (rd < 0) {
+    hang_set_aside("unreadable (not a plain small file)");
+    return;
+  }
+  struct hang_fields hf;
+  if (!parse_hang_fields(text, &hf)) {
+    hang_set_aside("malformed");
+    return;
+  }
+  /* 1: the writer is the radio core this launcher bound at its startup. */
+  sr_proc_identity_t writer;
+  const sr_proc_status_t wst = proc_query((pid_t)hf.writer_pid, &writer);
+  if (!core->ident_valid || hf.writer_pid != core->ident.pid || !sr_proc_identity_present(wst, &writer) ||
+      !sr_proc_identity_equal(&core->ident, &writer)) {
+    hang_set_aside("writer is not the radio core bound by this launcher");
+    return;
+  }
+  /* 2: the slx the report names is the one this launcher bound. */
+  sr_proc_identity_t named;
+  hang_slx_identity(&hf, &named);
+  if (!slx->ident_valid || !sr_proc_identity_equal(&slx->ident, &named)) {
+    hang_set_aside("names an slx this launcher did not bind");
+    return;
+  }
+  /* 3: that slx is still the bound process, by a fresh query. */
+  sr_proc_identity_t cur;
+  const sr_proc_status_t sst = proc_query(slx->ident.pid, &cur);
+  if (sst == SR_PROC_UNKNOWN) return; /* cannot tell: keep the report, look again next tick */
+  if (sst == SR_PROC_GONE) {
+    /* Already exited on its own: keep the report as evidence; the restart path takes over. */
+    if (rename(HANG_PATH, HANG_LAST) != 0) unlink(HANG_PATH);
+    L("hang: slx (pid %d) already exited: not signalling it, restart path takes over", slx->ident.pid);
+    return;
+  }
+  if (!sr_proc_may_signal(&slx->ident, sst, &cur)) {
+    hang_set_aside("slx pid now belongs to another process");
+    return;
+  }
+  if (!hang_allowed(now)) {
+    hang_set_aside("slx kills paused after repeated hangs");
+    return;
+  }
+  hang_record(now);
+  if (rename(HANG_PATH, HANG_LAST) != 0) unlink(HANG_PATH);
+  const pid_t victim = slx->ident.pid;
+  if (kill(victim, SIGKILL) < 0)
+    L("hang: SIGKILL of slx (pid %d) failed: %s", (int)victim, strerror(errno));
+  else
+    L("hang: radio305-core reports slx (pid %d) wedged: SIGKILL, restarting it", (int)victim);
+  /* Wait up to 2 s for the kill to take. A process still alive is never respawned over. */
+  int exited = 0;
+  for (int i = 0; i < 40 && !exited; ++i) {
+    usleep(50 * 1000);
+    sr_proc_identity_t after;
+    const sr_proc_status_t ast = proc_query(victim, &after);
+    if (ast == SR_PROC_GONE)
+      exited = 1;
+    else if (sr_proc_identity_present(ast, &after) && !sr_proc_identity_equal(&slx->ident, &after))
+      exited = 1; /* PID reused: the bound process is gone */
+  }
+  if (!exited) {
+    L("hang: slx (pid %d) still alive 2 s after SIGKILL: not restarting over it", (int)victim);
+    return;
+  }
+  /* Same cleanup as the heartbeat kill: only our own PID file, then the restart path. */
+  if (read_pid(slx->pidfile) == victim) unlink(slx->pidfile);
+  if (slx->heartbeat) unlink(slx->heartbeat);
+  slx->heartbeat_seen = 0;
+  slx->heartbeat_mtime = 0;
+  clear_bound(slx);
+  slx->running = 0;
+  slx->next_try = g_hang_bo.next_allowed > now ? g_hang_bo.next_allowed : now;
 }
 
 static int start_comp(comp* c, int preserve_log) {
@@ -494,6 +667,10 @@ static int start_comp(comp* c, int preserve_log) {
         L("cannot rotate %s: %s", c->log, strerror(errno));
     }
   }
+  /* Drop the published identity of the copy being replaced before the send, so
+   * SoloistLink never reads a dead pid (it retries until the new one is bound). */
+  if (c->idfile && unlink(c->idfile) != 0 && errno != ENOENT)
+    L("cannot clear %s: %s", c->idfile, strerror(errno));
   if (access(c->elf, F_OK) == 0) {
     L("using override %s", c->elf);
     if (send_file(c->elf)) return -1;
@@ -515,6 +692,7 @@ static int start_comp(comp* c, int preserve_log) {
       L("%s running (pid %d)", c->name, p);
       c->ident = cur;
       c->ident_valid = 1;
+      publish_identity(c);
       c->started = time(0);
       c->running = 1;
       return 0;
@@ -644,10 +822,10 @@ int main(void) {
   comp comps[2] = {
       {"radio305-core", DIR "/payloads/radio305-core.elf", "/data/radio305/pid", "/data/radio305/heartbeat",
        sr_blob_radio_start, (size_t)(sr_blob_radio_end - sr_blob_radio_start), 0, 0, 0, 0, 1, 0, 0,
-       "/data/radio305/stop-intent", NULL, {0, "", 0, 0, 0}, 0, 0, 0},
+       "/data/radio305/stop-intent", NULL, {0, "", 0, 0, 0}, 0, 0, 0, NULL},
       {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid", "/data/soloist/heartbeat",
        sr_blob_slx_start, (size_t)(sr_blob_slx_end - sr_blob_slx_start), 0, 0, 0, 0, 1, 0, 0, NULL,
-       "/data/soloist/slx.log", {0, "", 0, 0, 0}, 0, 0, 0},
+       "/data/soloist/slx.log", {0, "", 0, 0, 0}, 0, 0, 0, SLX_ID_PATH},
   };
   if (access("/data/soloist/soloist", F_OK) != 0) {
     L("missing /data/soloist/soloist (your own Spotify client binary): not starting slx");
@@ -902,6 +1080,8 @@ int main(void) {
             continue;
           }
         }
+        /* slx only: a stall report from radio305-core, checked against both bound identities. */
+        if (c == &comps[1]) check_slx_hang(&comps[0], c, now);
         continue;
       }
       if (status_unknown) {

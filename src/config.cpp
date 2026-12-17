@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sstream>
 
+#include "platform/atomic_file.hpp"
 #include "platform/platform.hpp"
 
 namespace sr {
@@ -34,7 +35,8 @@ bool isKnownConfigKey(const std::string& key) {
   static const char* const keys[] = {
       "source", "sink", "wav", "title", "artist", "cover", "volume", "boost_db", "net_port", "net_bind",
       "soloist_ws", "dns", "music", "spotify", "sigs", "sigs_unchecked", "wheel_hint", "wheel_icon",
-      "online_covers", "ca_bundle", "cover_source", "live_label", "song_line", "settings_menu", "radio_station",
+      "online_covers", "ca_bundle", "cover_source", "live_label", "song_line", "settings_menu", "health_tracks",
+      "log_level", "radio_station",
       "dlna", "dlna_port", "dlna_name", "dlna_bind", "airplay", "airplay_port", "airplay_name", "airplay_bind",
       "airplay_boost_db", "radio_dir", "spotify_folder", "local_name", "music_boost_db"};
   for (const char* k : keys)
@@ -54,6 +56,22 @@ bool parseIntClamped(const std::string& key, const std::string& raw, int& out) {
     return false;
   }
   out = n < INT_MIN ? INT_MIN : n > INT_MAX ? INT_MAX : int(n);
+  return true;
+}
+
+// Strict whole-string float parse (mirrors parseIntClamped): trailing junk,
+// empty input, NaN/Inf and ERANGE are rejected and keep the current value.
+// Config::clamp() still enforces the [-24..18] range afterwards.
+bool parseFloatClamped(const std::string& key, const std::string& raw, float& out) {
+  const std::string v = trim(raw);
+  char* end = nullptr;
+  errno = 0;
+  const float f = v.empty() ? 0.0f : std::strtof(v.c_str(), &end);
+  if (v.empty() || end == v.c_str() || !end || *end != '\0' || !std::isfinite(f) || errno == ERANGE) {
+    logf("config: bad float for %s='%s', keeping current", key.c_str(), raw.c_str());
+    return false;
+  }
+  out = f;
   return true;
 }
 
@@ -123,8 +141,13 @@ bool isValidConfigValue(const std::string& key, const std::string& value) {
     const std::string v = trim(value);
     return v == "0" || v == "1" || v == "watch";
   }
-  if (key == "wheel_hint" || key == "wheel_icon" || key == "settings_menu" || key == "spotify" || key == "airplay" ||
-      key == "dlna" || key == "online_covers" || key == "song_line" || key == "sigs_unchecked" || key == "music") {
+  if (key == "log_level") {
+    const std::string v = trim(value);
+    return v == "err" || v == "warn" || v == "info" || v == "debug";
+  }
+  if (key == "wheel_hint" || key == "wheel_icon" || key == "settings_menu" || key == "health_tracks" ||
+      key == "spotify" || key == "airplay" || key == "dlna" || key == "online_covers" || key == "song_line" ||
+      key == "sigs_unchecked" || key == "music") {
     return isBoolStr(value);
   }
   return true;
@@ -142,7 +165,7 @@ bool Config::set(const std::string& key, const std::string& v) {
     int n = 0;
     if (parseIntClamped(key, v, n)) volume = n;
   }
-  else if (key == "boost_db") boostDb = float(std::atof(v.c_str()));
+  else if (key == "boost_db") { float f = boostDb; if (parseFloatClamped(key, v, f)) boostDb = f; }
   else if (key == "net_port") {
     int n = 0;
     if (parseIntClamped(key, v, n)) netPort = n;
@@ -162,6 +185,12 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "live_label") liveLabel = v == "0" ? 0 : v == "watch" ? 1 : 2;
   else if (key == "song_line") parseBool(songLine, key, v);
   else if (key == "settings_menu") parseBool(settingsMenu, key, v);
+  else if (key == "health_tracks") parseBool(healthTracks, key, v);
+  else if (key == "log_level") {
+    const std::string lv = trim(v);
+    if (lv == "err" || lv == "warn" || lv == "info" || lv == "debug") logLevel = lv;
+    else logWarn("config: bad log_level '%s' (err|warn|info|debug), keeping %s", v.c_str(), logLevel.c_str());
+  }
   else if (key == "radio_station") {
     if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
     else if (v == "vault") radioStation = 0x914C61B6u;
@@ -199,11 +228,11 @@ bool Config::set(const std::string& key, const std::string& v) {
       airplayPort = static_cast<uint16_t>(p < 0 ? 1 : p > 65535 ? 65535 : p);
   } else if (key == "airplay_name") airplayName = trim(v);
   else if (key == "airplay_bind") airplayBind = v;
-  else if (key == "airplay_boost_db") airplayBoostDb = float(std::atof(v.c_str()));
+  else if (key == "airplay_boost_db") { float f = airplayBoostDb; if (parseFloatClamped(key, v, f)) airplayBoostDb = f; }
   else if (key == "radio_dir") radioDir = v;
   else if (key == "spotify_folder") spotifyFolder = v;
   else if (key == "local_name") localName = v;
-  else if (key == "music_boost_db") musicBoostDb = float(std::atof(v.c_str()));
+  else if (key == "music_boost_db") { float f = musicBoostDb; if (parseFloatClamped(key, v, f)) musicBoostDb = f; }
   else return false;
   return true;
 }
@@ -263,6 +292,15 @@ void Config::clamp() {
   fit(dlnaPort, 1, 65535, "dlna_port");
   if (airplayPort == 0) airplayPort = 9206;  // empty or non-numeric via atoi: use the default
   fit(airplayPort, 1, 65535, "airplay_port");
+  if (logLevel != "err" && logLevel != "warn" && logLevel != "info" && logLevel != "debug") {
+    logWarn("config: log_level='%s' is not err|warn|info|debug: using info", logLevel.c_str());
+    logLevel = "info";
+  }
+  const LogLevel mapped = logLevel == "err"    ? LogLevel::Err
+                          : logLevel == "warn" ? LogLevel::Warn
+                          : logLevel == "debug" ? LogLevel::Debug
+                                                : LogLevel::Info;
+  gLogLevelAtomic.store(int(mapped), std::memory_order_relaxed);
   if (dlnaName.empty()) dlnaName = "Radio 305";
   airplayName = trim(airplayName);
   if (airplayName.empty()) airplayName = "Radio 305";
@@ -452,59 +490,19 @@ bool updateConfigFile(const std::string& path,
     out += appendEnding;
   }
 
-  // Atomic publish, heartbeat-style: a uniquely named temp in the same
-  // directory, created O_CREAT|O_EXCL|O_NOFOLLOW (retried on EEXIST), then
-  // write-all, fsync, close and rename over path; the temp is unlinked on
-  // any failure so a stale link never gets followed or truncated.
-  static std::atomic<uint64_t> seq{0};
-  int fd = -1;
-  std::string tmp;
-  bool created = false;
-  int savedErrno = 0;
-  for (int attempt = 0; attempt < 100; ++attempt) {
-    tmp = path + ".tmp." + std::to_string(::getpid()) + "." +
-          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
-    fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-    if (fd >= 0) {
-      created = true;
-      break;
-    }
-    savedErrno = errno;
-    if (savedErrno != EEXIST) break;
+  // Atomic publish through the shared helper: a uniquely named, exclusively
+  // created temp in the same directory (never followed, retried on a name
+  // collision), write-all, fsync, close and rename over path; the temp is
+  // unlinked on any failure.
+  std::string werr;
+  if (!atomic_file::write(path, out, &werr)) {
+    return fail("updateConfigFile: cannot write '" + path + "': " + werr);
   }
-  if (fd < 0) {
-    return fail("updateConfigFile: cannot create temp file for '" + path + "': " + std::strerror(savedErrno));
-  }
-  // The temp is created 0644; an existing file keeps its permissions across
-  // the rename (best effort: a filesystem that refuses fchmod still updates).
-  if (exists) (void)::fchmod(fd, static_cast<mode_t>(st.st_mode & 0777));
-  size_t off = 0;
-  while (off < out.size()) {
-    const ssize_t w = ::write(fd, out.data() + off, out.size() - off);
-    if (w < 0) {
-      if (errno == EINTR) continue;
-      savedErrno = errno;
-      break;
-    }
-    if (w == 0) {
-      savedErrno = EIO;
-      break;
-    }
-    off += size_t(w);
-  }
-  if (!savedErrno) {
-    while (::fsync(fd) != 0) {
-      if (errno == EINTR) continue;
-      savedErrno = errno;
-      break;
-    }
-  }
-  if (::close(fd) != 0 && !savedErrno) savedErrno = errno;
-  fd = -1;
-  if (!savedErrno && ::rename(tmp.c_str(), path.c_str()) != 0) savedErrno = errno;
-  if (savedErrno) {
-    if (created) ::unlink(tmp.c_str());
-    return fail("updateConfigFile: cannot write '" + path + "': " + std::strerror(savedErrno));
+  // The helper publishes at 0600; an existing file keeps its permissions
+  // across the rename (best effort: a filesystem that refuses chmod still
+  // updates).
+  if (exists && static_cast<mode_t>(st.st_mode & 0777) != 0600) {
+    (void)::chmod(path.c_str(), static_cast<mode_t>(st.st_mode & 0777));
   }
   // Best-effort fsync of the parent directory so the rename itself is
   // durable. Some platforms/filesystems (PS5) refuse directory fsync with

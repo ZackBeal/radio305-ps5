@@ -31,5 +31,5 @@ mkdir -p dist
 "$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -Wall -Wextra \
   -ffile-prefix-map="$root/=" -Wl,--build-id=md5 \
   -DSR_VERSION="\"$SR_VERSION\"" "${CA_DEFS[@]}" \
-  -o dist/radio305.elf tools/sr-launch/launch.c tools/sr-launch/blobs.S -lkernel
+  -o dist/radio305.elf tools/sr-launch/launch.c tools/sr-launch/atomic_write.c tools/sr-launch/blobs.S -lkernel
 (cd dist && sha256sum radio305.elf > radio305.elf.sha256 && cat radio305.elf.sha256)
