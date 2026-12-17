@@ -50,6 +50,11 @@ bool parseAesIv(std::string_view aesivB64, uint8_t outIv[16]);
 // bytes are decrypted with a fresh copy of iv (the IV resets per packet); the
 // trailing len % 16 bytes are copied unchanged. in and out may be the same
 // buffer (in place). Returns false only if the key cannot be set up.
+// The per-packet IV reset is what the RAOP spec prescribes: every packet is
+// decrypted independently, so a lost packet never corrupts the ones after it
+// (loss recovery is order-independent). The price is that two packets whose
+// plaintext shares a 16-byte-aligned prefix leak that the prefixes are equal;
+// nothing worse, as each packet still chains from the same IV.
 bool decryptAudioPacket(const uint8_t key[16], const uint8_t iv[16], const uint8_t* in,
                         size_t len, uint8_t* out);
 

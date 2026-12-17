@@ -41,6 +41,9 @@ std::string xmlEscape(std::string_view s) {
   return out;
 }
 
+// Handles the 5 named XML entities only; numeric character references
+// (&#...;, &#x...) are not expanded. Call-sites that must handle numeric
+// refs should pre-decode via the DIDL helper.
 // Single left-to-right pass, so "&amp;lt;" unescapes to "&lt;", not "<".
 // Anything that is not one of the five named entities is left as-is.
 std::string xmlUnescape(std::string_view s) {
@@ -79,6 +82,21 @@ std::string xmlUnescape(std::string_view s) {
 std::string_view localName(std::string_view tag) {
   const size_t colon = tag.find(':');
   return colon == std::string_view::npos ? tag : tag.substr(colon + 1);
+}
+
+// The part of a tag name before the first ':'; empty if there is no colon
+// (an unprefixed name is in the default namespace).
+std::string_view prefixOf(std::string_view tag) {
+  const size_t colon = tag.find(':');
+  return colon == std::string_view::npos ? std::string_view{} : tag.substr(0, colon);
+}
+
+// True if `name` is the namespace declaration for `prefix`: "xmlns" for the
+// default namespace (empty prefix) or "xmlns:<prefix>".
+bool isXmlnsFor(std::string_view name, std::string_view prefix) {
+  if (prefix.empty()) return name == "xmlns";
+  return name.size() == 6 + prefix.size() && startsWith(name, 0, "xmlns:") &&
+         name.substr(6) == prefix;
 }
 
 // Index of the '>' closing the tag that starts at `from`, ignoring '>'
@@ -169,10 +187,13 @@ std::optional<Markup> parseMarkup(std::string_view s, size_t lt) {
   return m;
 }
 
-// The xmlns / xmlns:<prefix> attribute value of an opening tag, if it has
-// one. Attribute values are read raw (quoted or bare); the namespace URNs
-// we care about contain no entities.
-std::optional<std::string> xmlnsValue(std::string_view s, const Markup& m) {
+// The value of the namespace declaration for `prefix` on an opening tag: the
+// "xmlns:<prefix>" attribute, or "xmlns" when `prefix` is empty. With no
+// `prefix` it falls back to the first xmlns* attribute of any kind (the old
+// heuristic). Attribute values are read raw (quoted or bare); the namespace
+// URNs we care about contain no entities.
+std::optional<std::string> xmlnsValue(std::string_view s, const Markup& m,
+                                      std::optional<std::string_view> prefix) {
   const size_t begin = m.lt + 1 + m.name.size();
   if (begin > m.gt) return std::nullopt;
   const std::string_view attrs = s.substr(begin, m.gt - begin);
@@ -207,7 +228,9 @@ std::optional<std::string> xmlnsValue(std::string_view s, const Markup& m) {
       }
       hasValue = true;
     }
-    if (name == "xmlns" || startsWith(name, 0, "xmlns:")) {
+    const bool match = prefix ? isXmlnsFor(name, *prefix)
+                              : (name == "xmlns" || startsWith(name, 0, "xmlns:"));
+    if (match) {
       return hasValue ? std::optional<std::string>(std::string(value)) : std::optional<std::string>("");
     }
   }
@@ -245,13 +268,19 @@ std::optional<Request> parseEnvelope(std::string_view body) {
   // processing instructions before it are skipped as whole markup.
   size_t pos = 0;
   size_t afterBody = std::string_view::npos;
+  std::optional<Markup> bodyTag;
+  std::optional<Markup> envelopeTag;
   while (pos < body.size()) {
     const size_t lt = body.find('<', pos);
     if (lt == std::string_view::npos) return std::nullopt;
     const std::optional<Markup> m = parseMarkup(body, lt);
     if (!m) return std::nullopt;
+    if (m->kind == MarkupKind::Opening && localName(m->name) == "Envelope" && !envelopeTag) {
+      envelopeTag = *m;
+    }
     if (m->kind == MarkupKind::Opening && localName(m->name) == "Body") {
       if (m->selfClosing) return std::nullopt;
+      bodyTag = *m;
       afterBody = m->end;
       break;
     }
@@ -278,7 +307,15 @@ std::optional<Request> parseEnvelope(std::string_view body) {
   }
   if (!action) return std::nullopt;
 
-  const std::optional<std::string> serviceType = xmlnsValue(body, *action);
+  // Resolve the action element's prefix to its namespace binding: on the
+  // action itself first, then inherited from Body and Envelope. Only if none
+  // is declared do we fall back to the first xmlns* attribute (old
+  // heuristic).
+  const std::string_view actionPrefix = prefixOf(action->name);
+  std::optional<std::string> serviceType = xmlnsValue(body, *action, actionPrefix);
+  if (!serviceType && bodyTag) serviceType = xmlnsValue(body, *bodyTag, actionPrefix);
+  if (!serviceType && envelopeTag) serviceType = xmlnsValue(body, *envelopeTag, actionPrefix);
+  if (!serviceType) serviceType = xmlnsValue(body, *action, std::nullopt);
   if (!serviceType || serviceType->empty()) return std::nullopt;
   const std::string_view actionName = localName(action->name);
   if (actionName.empty()) return std::nullopt;

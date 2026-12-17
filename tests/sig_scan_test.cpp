@@ -45,6 +45,24 @@ int main() {
   CHECK(findAll(code.bytes.data(), code.bytes.size(), p).size() == 2);
   CHECK(findAll(code.bytes.data(), code.bytes.size(), p, 1).size() == 1);
 
+  // Directly built (not parsed) Patterns must not read past the pattern or the data:
+  // all wildcards would match everywhere, so they match nowhere.
+  Pattern wild;
+  wild.bytes.assign(4, 0);
+  wild.mask.assign(4, 0);
+  CHECK(findAll(code.bytes.data(), code.bytes.size(), wild).empty());
+  CHECK(findAll(code.bytes.data(), 4, wild).empty());
+  // mismatched bytes/mask lengths are invalid, not a scan
+  Pattern bad;
+  bad.bytes = {0x48, 0x8B};
+  bad.mask = {0xFF};
+  CHECK(findAll(code.bytes.data(), code.bytes.size(), bad).empty());
+  bad.bytes = {0x48};
+  bad.mask = {0xFF, 0xFF};
+  CHECK(findAll(code.bytes.data(), code.bytes.size(), bad).empty());
+  // the empty pattern stays empty too
+  CHECK(findAll(code.bytes.data(), code.bytes.size(), Pattern{}).empty());
+
   std::vector<Signature> sigs;
   Signature s;
   s.name = "global";

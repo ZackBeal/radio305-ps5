@@ -18,6 +18,9 @@ std::string_view trimLws(std::string_view s) {
 
 char asciiLower(char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; }
 
+// A CR or LF would terminate the header line early and inject another header.
+bool hasCrLf(std::string_view s) { return s.find_first_of("\r\n") != std::string_view::npos; }
+
 bool equalsIgnoreCase(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {
@@ -131,23 +134,24 @@ std::optional<ParseResult> parseRequest(std::string_view buffer) {
     if (equalsIgnoreCase(h.first, "Transfer-Encoding") && hasChunkedToken(h.second)) return std::nullopt;
   }
 
-  // Body: exactly Content-Length bytes if the header is present (the first
-  // one wins); anything past that is left for the caller's next request.
-  const std::string* contentLength = nullptr;
+  // Body: exactly Content-Length bytes if the header is present; anything
+  // past that is left for the caller's next request. Repeated Content-Length
+  // headers must agree (RFC 7230 section 3.3.2): identical values are deduped,
+  // conflicting ones reject the request.
+  std::optional<size_t> contentLength;
   for (const auto& h : req.headers) {
-    if (equalsIgnoreCase(h.first, "Content-Length")) {
-      contentLength = &h.second;
-      break;
-    }
+    if (!equalsIgnoreCase(h.first, "Content-Length")) continue;
+    const std::optional<size_t> length = parseContentLength(h.second);
+    if (!length) return std::nullopt;
+    if (contentLength && *contentLength != *length) return std::nullopt;
+    contentLength = length;
   }
   if (!contentLength) {
     return ParseResult{std::move(req), headerEnd};
   }
-  const std::optional<size_t> length = parseContentLength(*contentLength);
-  if (!length) return std::nullopt;
-  if (buffer.size() - headerEnd < *length) return std::nullopt;  // body incomplete: read more and retry
-  req.body = std::string(buffer.substr(headerEnd, *length));
-  return ParseResult{std::move(req), headerEnd + *length};
+  if (buffer.size() - headerEnd < *contentLength) return std::nullopt;  // body incomplete: read more and retry
+  req.body = std::string(buffer.substr(headerEnd, *contentLength));
+  return ParseResult{std::move(req), headerEnd + *contentLength};
 }
 
 std::string buildResponse(int status,
@@ -156,6 +160,8 @@ std::string buildResponse(int status,
                           std::string_view body) {
   std::string out = "HTTP/1.1 " + std::to_string(status) + " " + std::string(reason) + "\r\n";
   for (const auto& h : headers) {
+    // Drop a header that could inject extra lines instead of emitting it.
+    if (hasCrLf(h.first) || hasCrLf(h.second)) continue;
     out += h.first + ": " + h.second + "\r\n";
   }
   out += "Content-Length: " + std::to_string(body.size()) + "\r\n";

@@ -50,6 +50,13 @@ class SequenceTracker {
   bool haveFirst = false;
   uint16_t highest = 0;
 
+  // Active-gap window: prune() drops holes more than this far behind
+  // `highest`, so `missing_` can never hold more than kWindow entries.
+  static constexpr int32_t kWindow = 2048;  // keep this far behind highest
+
+  // Current size of the active-gap set (test/diagnostic accessor).
+  size_t missingCount() const { return missing_.size(); }
+
  private:
   // 16-bit wraparound: use the "half the space" rule to tell "newer" from
   // "older" when they're numerically close.
@@ -60,7 +67,6 @@ class SequenceTracker {
   // Drop missing/seen entries far behind `highest` (and enforce the cap).
   void prune();
 
-  static constexpr int32_t kWindow = 2048;     // keep this far behind highest
   static constexpr size_t kMaxKept = 4096;     // hard cap per set (PoC)
   std::unordered_set<uint16_t> missing_;       // holes below highest, not yet filled
   std::unordered_set<uint16_t> seen_;          // seqs delivered (for duplicates)

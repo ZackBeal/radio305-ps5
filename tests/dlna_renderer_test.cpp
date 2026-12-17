@@ -17,6 +17,12 @@ static bool has(const std::string& s, const std::string& needle) {
   return s.find(needle) != std::string::npos;
 }
 
+// The message body after the header terminator ("" if there is none).
+static std::string bodyOf(const std::string& response) {
+  const size_t headerEnd = response.find("\r\n\r\n");
+  return headerEnd == std::string::npos ? std::string() : response.substr(headerEnd + 4);
+}
+
 static const char* kAvService = "urn:schemas-upnp-org:service:AVTransport:1";
 static const char* kCmService = "urn:schemas-upnp-org:service:ConnectionManager:1";
 static const char* kRcService = "urn:schemas-upnp-org:service:RenderingControl:1";
@@ -80,6 +86,19 @@ int main() {
 
   // Methods are case-insensitive.
   CHECK(has(renderer.handle(httpReq("get", "/desc.xml")), "HTTP/1.1 200 OK\r\n"));
+
+  // HEAD is answered like GET but with no message body (RFC 7230 4.3.2); the
+  // headers, including GET's Content-Length, are kept.
+  const std::string headDesc = renderer.handle(httpReq("HEAD", "/desc.xml"));
+  CHECK(has(headDesc, "HTTP/1.1 200 OK\r\n"));
+  CHECK(has(headDesc, "Content-Type: text/xml"));
+  CHECK(has(headDesc, "Content-Length: " + std::to_string(bodyOf(desc).size())));
+  CHECK(bodyOf(headDesc).empty());
+
+  // The request-target is normalized before routing: a query string and an
+  // absolute-form target (RFC 7230 5.3.2) both reach /desc.xml.
+  CHECK(renderer.handle(httpReq("GET", "/desc.xml?foo=bar")) == desc);
+  CHECK(renderer.handle(httpReq("GET", "http://host/desc.xml")) == desc);
 
   // GET the SCPDs.
   const std::string avScpd = renderer.handle(httpReq("GET", "/AVTransport/scpd.xml"));

@@ -47,10 +47,14 @@ bool parsePattern(const std::string& text, Pattern& out) {
 std::vector<size_t> findAll(const uint8_t* data, size_t n, const Pattern& p, size_t limit) {
   std::vector<size_t> hits;
   const size_t m = p.size();
-  if (!m || n < m) return hits;
+  // An invalid Pattern (mask/bytes lengths disagree, or nothing to compare) has no
+  // matches: parsePattern refuses these, but callers may build a Pattern directly.
+  if (!m || p.bytes.size() != p.mask.size() || n < m) return hits;
   // Anchor on the first fully specified byte (memchr), then compare the rest.
   size_t anchor = 0;
   while (anchor < m && !p.mask[anchor]) ++anchor;
+  // All wildcards would match at every offset: refuse rather than read past the mask.
+  if (anchor == m) return hits;
   const uint8_t a = p.bytes[anchor];
   const uint8_t* cur = data + anchor;
   const uint8_t* const last = data + (n - m) + anchor;

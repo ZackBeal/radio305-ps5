@@ -79,11 +79,20 @@ int main() {
     run(g, t, 100, false, 0, &n);
     CHECK(n == 0);
   }
-  {  // a gesture begun in the wheel still fires if the wheel closes before the release
+  {  // a gesture is dropped when the wheel closes before the release (no stale skip / input)
     TriggerGesture g;
     run(g, t, 100, true, 0);
     run(g, t, 60, true, R2);
-    CHECK(run(g, t, 100, false, 0) == E::Next);
+    CHECK(run(g, t, 100, false, 0) == E::None && !g.active());
+    // ...also for L2 + R2 (next channel) and no skip from the leftover mask on a later release
+    TriggerGesture g2;
+    run(g2, t, 100, true, 0);
+    run(g2, t, 60, true, L2);
+    run(g2, t, 60, true, L2 | R2);
+    run(g2, t, 40, false, L2 | R2);  // wheel closes while both held
+    int n = 0;
+    run(g2, t, 100, true, 0, &n);
+    CHECK(n == 0);
   }
   {  // a long hold (braking) is dropped; nothing until both triggers are up again
     TriggerGesture g;

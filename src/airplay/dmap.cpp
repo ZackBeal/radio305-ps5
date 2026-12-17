@@ -3,7 +3,6 @@
 #include "dmap.hpp"
 
 #include <cmath>
-#include <cstdlib>
 #include <limits>
 #include <string>
 
@@ -88,6 +87,66 @@ std::string_view trimSpacesTabs(std::string_view text) {
   return text;
 }
 
+// Locale-independent replacement for std::strtof: the process locale is
+// ignored and '.' is always the decimal separator (a comma-decimal locale
+// must not change what a RAOP "volume:" line means). Accepts an optional
+// sign, decimal digits with an optional '.' fraction, and an optional
+// 'e'/'E' exponent; the whole view must be consumed. Infinities and NaNs are
+// not spelled out here: the caller's isfinite check rejects them anyway.
+bool parseDecimalFloat(std::string_view text, float& out) {
+  size_t i = 0;
+  bool negative = false;
+  if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+    negative = text[i] == '-';
+    ++i;
+  }
+  double value = 0.0;
+  bool anyDigits = false;
+  while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+    value = value * 10.0 + static_cast<double>(text[i] - '0');
+    anyDigits = true;
+    ++i;
+  }
+  if (i < text.size() && text[i] == '.') {
+    ++i;
+    double scale = 0.1;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+      value += static_cast<double>(text[i] - '0') * scale;
+      scale *= 0.1;
+      anyDigits = true;
+      ++i;
+    }
+  }
+  if (!anyDigits) {
+    return false;
+  }
+  if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+    ++i;
+    bool expNegative = false;
+    if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+      expNegative = text[i] == '-';
+      ++i;
+    }
+    if (i >= text.size() || text[i] < '0' || text[i] > '9') {
+      return false;
+    }
+    int exponent = 0;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+      // Saturate: anything this large is inf or 0 after scaling anyway.
+      if (exponent < 100000) {
+        exponent = exponent * 10 + (text[i] - '0');
+      }
+      ++i;
+    }
+    value *= std::pow(10.0, expNegative ? -exponent : exponent);
+  }
+  if (i != text.size()) {
+    return false;
+  }
+  out = static_cast<float>(negative ? -value : value);
+  return true;
+}
+
 bool equalsVolumeKey(std::string_view key) {
   const char expected[6] = {'v', 'o', 'l', 'u', 'm', 'e'};
   if (key.size() != 6) {
@@ -136,10 +195,8 @@ bool parseVolumeParameter(std::string_view body, float& outDb) {
         if (valueText.empty()) {
           return false;
         }
-        const std::string value(valueText);
-        char* end = nullptr;
-        const float valueFloat = std::strtof(value.c_str(), &end);
-        if (end == value.c_str() || end != value.c_str() + value.size()) {
+        float valueFloat = 0.0f;
+        if (!parseDecimalFloat(valueText, valueFloat)) {
           return false;
         }
         if (!std::isfinite(valueFloat)) {

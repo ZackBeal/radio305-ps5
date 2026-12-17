@@ -192,5 +192,39 @@ int main() {
     assert(parseSdp(alBounds2, info));
   }
 
+  // Several rtpmap lines: the first supported one advertised by m= wins,
+  // an unsupported earlier rtpmap does not shadow it.
+  {
+    const std::string body =
+        "m=audio 0 RTP/AVP 96 97\r\n"
+        "a=rtpmap:96 opus/48000/2\r\n"
+        "a=rtpmap:97 L16/44100/2\r\n";
+    SdpInfo info;
+    assert(parseSdp(body, info));
+    assert(info.payloadType == 97);
+    assert(info.codec == "L16");
+    assert(info.sampleRate == 44100);
+    assert(info.channels == 2);
+
+    const std::string notAdvertised =
+        "m=audio 0 RTP/AVP 96\r\n"
+        "a=rtpmap:97 L16/44100/2\r\n";
+    SdpInfo rejected;
+    assert(!parseSdp(notAdvertised, rejected));
+  }
+
+  // An invalid fmtp line for the chosen payload type is skipped in favour
+  // of a later valid one.
+  {
+    const std::string body =
+        "a=rtpmap:96 AppleLossless\r\n"
+        "a=fmtp:96 352 0 16 forty 10 14 2 255 0 0 44100\r\n"
+        "a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n";
+    SdpInfo info;
+    assert(parseSdp(body, info));
+    assert(info.alac.valid);
+    assert(info.alac.sampleRate == 44100);
+  }
+
   return 0;
 }

@@ -27,6 +27,7 @@ class TriggerGesture {
   Event feed(int64_t nowMs, bool wheelOnOurs, uint32_t held) {
     const uint32_t t = held & (kL2 | kR2);
     if (wheelOnOurs && !wasOpen_) last_ = t;
+    if (!wheelOnOurs && wasOpen_) active_ = false, mask_ = 0;  // wheel closed mid-hold: drop it
     wasOpen_ = wheelOnOurs;
     Event ev = Event::None;
     if (blocked_) {  // after a dropped long hold: nothing until both triggers are up

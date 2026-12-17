@@ -62,7 +62,12 @@ std::optional<Packet> parse(const uint8_t* data, size_t size) {
 
 void SequenceTracker::prune() {
   for (auto it = missing_.begin(); it != missing_.end();) {
-    if (diff(*it, highest) < -kWindow) {
+    const int16_t age = diff(*it, highest);
+    // A hole is always behind the high-water mark; a non-negative age means
+    // the entry is at least 32768 behind and `diff` wrapped, so it is stale
+    // (a jump of > 32767 can produce these). Drop those too, or the set
+    // would exceed kWindow after an adversarial jump.
+    if (age >= 0 || age < -kWindow) {
       it = missing_.erase(it);
       if (gaps > 0) --gaps;
     } else {
@@ -70,7 +75,8 @@ void SequenceTracker::prune() {
     }
   }
   for (auto it = seen_.begin(); it != seen_.end();) {
-    if (diff(*it, highest) < -kWindow) {
+    const int16_t age = diff(*it, highest);
+    if (age > 0 || age < -kWindow) {
       it = seen_.erase(it);
     } else {
       ++it;
@@ -107,10 +113,18 @@ void SequenceTracker::push(uint16_t seq) {
   if (d > 0) {
     // New highest sequence: everything strictly between is missing for now.
     if (d > 1) {
-      for (int32_t i = 1; i < d; ++i) {
+      // Bound the hole fill (DoS): a crafted sequence jump must never
+      // insert more than kWindow holes (the O(n) prune() would otherwise
+      // be fed up to 32766 entries per packet). Holes farther than
+      // kWindow behind the new high-water mark would be dropped by the
+      // prune() below anyway, so insert only the newest kWindow ones;
+      // the post-prune set and `gaps` are identical to the unbounded fill.
+      const int32_t holes = static_cast<int32_t>(d) - 1;
+      const int32_t kept = holes > kWindow ? kWindow : holes;
+      for (int32_t i = holes - kept + 1; i <= holes; ++i) {
         missing_.insert(static_cast<uint16_t>(highest + i));
       }
-      gaps += static_cast<uint32_t>(d - 1);
+      gaps += static_cast<uint32_t>(kept);
     }
     ++ordered;
     highest = seq;

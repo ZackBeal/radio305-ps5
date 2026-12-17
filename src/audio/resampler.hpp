@@ -3,6 +3,7 @@
 #pragma once
 // Stateful stereo s16 linear resampler, for local files that aren't 48 kHz (most are 44.1 kHz)
 // and the test tone. Spotify arrives at 48 kHz already (fake libpulse resamples it).
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -11,8 +12,15 @@ namespace sr {
 
 class LinearResampler {
  public:
-  LinearResampler(uint32_t inRate, uint32_t outRate)
-      : step_(static_cast<double>(inRate) / static_cast<double>(outRate)) {}
+  LinearResampler(uint32_t inRate, uint32_t outRate) {
+    // Both rates feed step_: a zero rate would make it inf, and the long cast
+    // of floor(pos_) in process() would then be undefined. Clamp into the band
+    // real audio uses, which also bounds the ratio to 1/24 .. 24.
+    inRate = clampRate(inRate);
+    outRate = clampRate(outRate);
+    step_ = static_cast<double>(inRate) / static_cast<double>(outRate);
+    assert(std::isfinite(step_));
+  }
 
   void reset() {
     pos_ = 0.0;
@@ -52,6 +60,12 @@ class LinearResampler {
   }
 
  private:
+  static uint32_t clampRate(uint32_t rate) {
+    if (rate < 8000) return 8000;
+    if (rate > 192000) return 192000;
+    return rate;
+  }
+
   double step_;
   double pos_ = 0.0;
   int16_t prev_[2] = {0, 0};

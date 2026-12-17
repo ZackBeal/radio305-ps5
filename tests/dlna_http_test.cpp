@@ -74,6 +74,12 @@ int main() {
   CHECK(!parseRequest("GET /x HTTP/1.1\r\nNoColonHere\r\n\r\n"));
   CHECK(!parseRequest("GET /x HTTP/1.1\r\nContent-Length: nope\r\n\r\n"));
 
+  // Repeated Content-Length: identical values are deduped, conflicting ones rejected.
+  const auto dupLen = parseRequest("POST /x HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: 3\r\n\r\nabc");
+  CHECK(dupLen && dupLen->req.body == "abc");
+  CHECK(!parseRequest("POST /x HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd"));
+  CHECK(!parseRequest("POST /x HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: nope\r\n\r\nabc"));
+
   // header() is case-insensitive, keeps every header, and the first match wins.
   const auto dup = parseRequest(
       "SUBSCRIBE /upnp/event HTTP/1.1\r\n"
@@ -97,6 +103,15 @@ int main() {
   // Caller headers come first, in order, before Content-Length.
   const std::string ordered = buildResponse(204, "No Content", {{"Server", "radio305"}, {"X-Test", "1"}}, "");
   CHECK(has(ordered, "HTTP/1.1 204 No Content\r\nServer: radio305\r\nX-Test: 1\r\nContent-Length: 0\r\n"));
+
+  // A header whose name or value holds CR/LF is dropped, never injected.
+  const std::string injected = buildResponse(
+      200, "OK", {{"X-Ok", "1"}, {"X-Bad", "a\r\nX-Evil: 1"}, {"X-Bad2\r\nX-Other", "2"}, {"X-Also", "b\nc"}}, "");
+  CHECK(has(injected, "HTTP/1.1 200 OK\r\nX-Ok: 1\r\n"));
+  CHECK(!has(injected, "X-Evil"));
+  CHECK(!has(injected, "X-Other"));
+  CHECK(!has(injected, "X-Bad"));
+  CHECK(!has(injected, "X-Also"));
 
   // ok(): 200 with the charset content type.
   const std::string okResp = ok("text/xml", "<xml/>");

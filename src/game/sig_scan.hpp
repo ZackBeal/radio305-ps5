@@ -31,7 +31,8 @@ struct Pattern {
 // false on a malformed pattern (odd hex, empty).
 bool parsePattern(const std::string& text, Pattern& out);
 
-// Offsets of every match in [data, data+n), at most `limit`.
+// Offsets of every match in [data, data+n), at most `limit`. An invalid Pattern
+// (mismatched bytes/mask lengths, or all wildcards) has no matches.
 std::vector<size_t> findAll(const uint8_t* data, size_t n, const Pattern& p, size_t limit = 16);
 
 // A loaded program image: segments at their virtual addresses (relative to the

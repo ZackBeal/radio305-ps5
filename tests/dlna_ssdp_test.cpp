@@ -117,12 +117,13 @@ int main() {
     }
   }
 
-  // Not for us: wrong/missing/unquoted MAN, an ST we don't advertise, no ST,
-  // a wrong first line, and garbage.
+  // Not for us: wrong/missing MAN, an ST we don't advertise, no ST,
+  // a wrong first line, and garbage. MAN is case-insensitive and may be
+  // unquoted; the ST must still match exactly (no prefix match).
   CHECK(ssdp.onSearch(search("ST: ssdp:all", "MAN: \"ssdp:other\"\r\n")).empty());
-  CHECK(ssdp.onSearch(search("ST: ssdp:all", "MAN: ssdp:discover\r\n")).empty());
   CHECK(ssdp.onSearch(search("ST: ssdp:all", "")).empty());
   CHECK(ssdp.onSearch(search("ST: urn:schemas-upnp-org:device:Printer:1")).empty());
+  CHECK(ssdp.onSearch(search("ST: urn:schemas-upnp-org:service:AVTransport")).empty());
   CHECK(ssdp.onSearch(search("")).empty());
   CHECK(ssdp.onSearch("NOTIFY * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nST: ssdp:all\r\n\r\n").empty());
   CHECK(ssdp.onSearch("").empty());
@@ -133,6 +134,13 @@ int main() {
   CHECK(lower.size() == 6);
   const auto mixed = ssdp.onSearch(search("St:\tupnp:rootdevice"));
   CHECK(mixed.size() == 1 && has(mixed[0].body, "ST: upnp:rootdevice\r\n"));
+
+  // Loose but still correct surface matching: unquoted MAN, lowercase
+  // MAN/ST values, and extra spaces in the request line.
+  CHECK(ssdp.onSearch(search("ST: ssdp:all", "MAN: ssdp:discover\r\n")).size() == 6);
+  CHECK(ssdp.onSearch(search("ST: UPNP:ROOTDEVICE", "MAN: SSDP:Discover\r\n")).size() == 1);
+  CHECK(ssdp.onSearch(search("ST: URN:SCHEMAS-UPNP-ORG:SERVICE:AVTRANSPORT:1")).size() == 1);
+  CHECK(ssdp.onSearch("M-SEARCH  *  HTTP/1.1\r\nMAN: ssdp:discover\r\nST: ssdp:all\r\n\r\n").size() == 6);
 
   // A different max-age goes out verbatim.
   SsdpConfig cfg2 = cfg;

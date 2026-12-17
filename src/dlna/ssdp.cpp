@@ -16,7 +16,7 @@ constexpr const char* kMediaRenderer = "urn:schemas-upnp-org:device:MediaRendere
 constexpr const char* kAvTransport = "urn:schemas-upnp-org:service:AVTransport:1";
 constexpr const char* kConnectionManager = "urn:schemas-upnp-org:service:ConnectionManager:1";
 constexpr const char* kRenderingControl = "urn:schemas-upnp-org:service:RenderingControl:1";
-constexpr const char* kDiscovered = "\"ssdp:discover\"";
+constexpr const char* kDiscovered = "ssdp:discover";
 
 // One advertised notification type and the USN that goes with it.
 struct NtUsn {
@@ -46,6 +46,32 @@ std::string lower(std::string_view s) {
   std::transform(out.begin(), out.end(), out.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   return out;
+}
+
+// Lowercased value with surrounding whitespace and one optional pair of
+// surrounding double quotes removed (common control points send MAN unquoted).
+std::string normalized(std::string_view s) {
+  s = trim(s);
+  if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
+  return lower(trim(s));
+}
+
+// "M-SEARCH * HTTP/1.1" with any run of spaces/tabs between the tokens and
+// case-insensitive method/version.
+bool isSearchRequest(std::string_view line) {
+  std::string_view tok[3];
+  int n = 0;
+  size_t i = 0;
+  while (i < line.size() && n < 3) {
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i >= line.size()) break;
+    size_t j = i;
+    while (j < line.size() && line[j] != ' ' && line[j] != '\t') ++j;
+    tok[n++] = line.substr(i, j - i);
+    i = j;
+  }
+  if (n != 3) return false;
+  return lower(tok[0]) == "m-search" && tok[1] == "*" && lower(tok[2]) == "http/1.1";
 }
 
 std::string notifyBody(const SsdpConfig& cfg, const NtUsn& p, bool alive) {
@@ -93,12 +119,15 @@ std::vector<SsdpPacket> Ssdp::byebyePackets() const {
 }
 
 std::vector<SsdpPacket> Ssdp::onSearch(std::string_view datagram) const {
-  if (datagram.substr(0, 11) != "M-SEARCH * ") return {};
+  const size_t firstEnd = datagram.find('\n');
+  if (firstEnd == std::string_view::npos) return {};
+  std::string_view requestLine = datagram.substr(0, firstEnd);
+  if (!requestLine.empty() && requestLine.back() == '\r') requestLine.remove_suffix(1);
+  if (!isSearchRequest(requestLine)) return {};
+
   std::string man, st;
   bool haveMan = false, haveSt = false;
-  size_t pos = datagram.find('\n');
-  if (pos == std::string_view::npos) return {};
-  pos += 1;  // first header line, just past the request line
+  size_t pos = firstEnd + 1;  // just past the request line
   while (pos < datagram.size()) {
     const size_t end = datagram.find('\n', pos);
     std::string_view line =
@@ -113,14 +142,16 @@ std::vector<SsdpPacket> Ssdp::onSearch(std::string_view datagram) const {
     if (name == "man" && !haveMan) man = value, haveMan = true;
     else if (name == "st" && !haveSt) st = value, haveSt = true;
   }
-  if (!haveMan || man != kDiscovered || !haveSt) return {};
-  if (st == "ssdp:all") {
+  if (!haveMan || normalized(man) != kDiscovered || !haveSt) return {};
+  const std::string stLower = lower(st);
+  if (stLower == "ssdp:all") {
     std::vector<SsdpPacket> out;
     for (const auto& p : advertised(cfg_)) out.push_back({searchBody(cfg_, p)});
     return out;
   }
+  // Exact (case-insensitive) service-type match only: no prefix or wildcard.
   for (const auto& p : advertised(cfg_)) {
-    if (p.nt == st) return {{searchBody(cfg_, p)}};
+    if (lower(p.nt) == stLower) return {{searchBody(cfg_, p)}};
   }
   return {};
 }

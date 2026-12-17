@@ -210,6 +210,48 @@ int main() {
     CHECK(t.outOfOrder == 1);
   }
 
+  // Sequence-jump DoS bound: a crafted jump forward is clamped to the
+  // active-gap window, so the hole set never holds more than kWindow
+  // entries and each push does bounded work.
+  {
+    SequenceTracker t;
+    t.push(1000);
+    t.push(static_cast<uint16_t>(1000 + 20000));
+    CHECK(t.highest == static_cast<uint16_t>(1000 + 20000));
+    CHECK(t.ordered == 2);
+    CHECK(t.missingCount() <= static_cast<std::size_t>(SequenceTracker::kWindow));
+    CHECK(t.missingCount() == static_cast<std::size_t>(SequenceTracker::kWindow));
+    CHECK(t.gaps == static_cast<uint32_t>(SequenceTracker::kWindow));
+
+    // The holes kept are the newest kWindow: the last one fills late.
+    t.push(static_cast<uint16_t>(1000 + 20000 - 1));
+    CHECK(t.outOfOrder == 1);
+    CHECK(t.missingCount() == static_cast<std::size_t>(SequenceTracker::kWindow - 1));
+    CHECK(t.gaps == static_cast<uint32_t>(SequenceTracker::kWindow - 1));
+
+    // Repeated maximal jumps keep the set bounded and gap counts consistent.
+    for (int i = 0; i < 256; ++i) {
+      t.push(static_cast<uint16_t>(t.highest + 32766));
+      CHECK(t.missingCount() <= static_cast<std::size_t>(SequenceTracker::kWindow));
+      CHECK(t.missingCount() == static_cast<std::size_t>(t.gaps));
+      CHECK(t.gaps <= static_cast<uint32_t>(SequenceTracker::kWindow));
+    }
+  }
+
+  // A jump just over the window keeps only the newest kWindow holes (the
+  // oldest ones are dropped by prune(), as before), and the newest hole
+  // fills late as an out-of-order arrival.
+  {
+    SequenceTracker t;
+    t.push(500);
+    t.push(static_cast<uint16_t>(500 + SequenceTracker::kWindow + 10));
+    CHECK(t.missingCount() == static_cast<std::size_t>(SequenceTracker::kWindow));
+    CHECK(t.gaps == static_cast<uint32_t>(SequenceTracker::kWindow));
+    t.push(static_cast<uint16_t>(500 + SequenceTracker::kWindow + 10 - 1));
+    CHECK(t.outOfOrder == 1);
+    CHECK(t.gaps == static_cast<uint32_t>(SequenceTracker::kWindow - 1));
+  }
+
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
   return g_fail ? 1 : 0;
 }

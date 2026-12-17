@@ -30,7 +30,8 @@ struct PopResult {
 class JitterBuffer {
  public:
   static constexpr size_t kCapacity = 128;
-  static constexpr size_t kMaxPayload = 8192;
+  // Matches the ALAC decoder's per-packet limit (alac.cpp).
+  static constexpr size_t kMaxPayload = 16384;
   // Upper bound on the buffered span (from the next expected sequence to
   // the highest seen) that pop() will wait over before declaring a loss.
   static constexpr size_t kMaxLead = kCapacity / 2;

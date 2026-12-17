@@ -64,6 +64,28 @@ int main() {
       "</u:SetAVTransportURI>\n"));
   CHECK(esc && esc->arg("CurrentURI") == "http://x.y/?a=1&b=<2>");
 
+  // parseEnvelope resolves the action's own prefix, not just the first xmlns
+  // attribute on the element.
+  const auto prefixed = parseEnvelope(envelope(
+      "    <u:Play xmlns:x=\"urn:other\" xmlns:u=\"" + std::string(kService) + "\"></u:Play>\n"));
+  CHECK(prefixed && prefixed->id.serviceType == kService);
+
+  // ... and inherits a binding declared on Body or Envelope.
+  const auto fromBody = parseEnvelope(
+      "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+      "<s:Body xmlns:u=\"" + std::string(kService) + "\"><u:Play/></s:Body></s:Envelope>");
+  CHECK(fromBody && fromBody->id.serviceType == kService);
+  const auto fromEnvelope = parseEnvelope(
+      "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:u=\"" +
+      std::string(kService) + "\"><s:Body><u:Play/></s:Body></s:Envelope>");
+  CHECK(fromEnvelope && fromEnvelope->id.serviceType == kService);
+
+  // The default namespace applies to an unprefixed action.
+  const auto defaultNs = parseEnvelope(
+      "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+      "<s:Body><Play xmlns=\"" + std::string(kService) + "\"/></s:Body></s:Envelope>");
+  CHECK(defaultNs && defaultNs->id.serviceType == kService);
+
   // parseEnvelope without a Body (or without an action element) fails.
   CHECK(!parseEnvelope("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"></s:Envelope>"));
   CHECK(!parseEnvelope(""));

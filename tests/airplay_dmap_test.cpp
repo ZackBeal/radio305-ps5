@@ -196,6 +196,22 @@ void testVolume() {
   assert(parseVolumeParameter("  volume  :   -1.25  \r\n", db));
   assert(near(db, -1.25f));
 
+  // Locale-independent number grammar: '.' is the separator, an exponent
+  // works, and a comma decimal separator is never accepted.
+  assert(parseVolumeParameter("volume: -1.5e1", db));
+  assert(near(db, -15.0f));
+  assert(parseVolumeParameter("volume: -.5", db));
+  assert(near(db, -0.5f));
+  assert(parseVolumeParameter("volume: -14.4E0", db));
+  assert(near(db, -14.4f));
+  assert(!parseVolumeParameter("volume: -14,4", db));
+  assert(!parseVolumeParameter("volume: -1e", db));
+  assert(!parseVolumeParameter("volume: -1e+", db));
+  assert(!parseVolumeParameter("volume: e3", db));
+  assert(!parseVolumeParameter("volume: .", db));
+  assert(!parseVolumeParameter("volume: -", db));
+  assert(!parseVolumeParameter("volume: 0x1p3", db));
+
   // Range: 0.0 is the top, -144.0 is mute, values outside are clamped.
   assert(parseVolumeParameter("volume: 0.0", db));
   assert(near(db, 0.0f));

@@ -261,6 +261,41 @@ int main() {
     expectReady(jb, 71);
   }
 
+  // A packet at the 16 KiB limit (matching the ALAC decoder's per-packet
+  // cap) is accepted; one byte more is still rejected.
+  {
+    static_assert(JitterBuffer::kMaxPayload == std::size_t{16384}, "matches alac.cpp");
+    JitterBuffer jb(2);
+    std::vector<uint8_t> maxPkt(JitterBuffer::kMaxPayload, 0x5A);
+    assert(jb.push(400, 7, maxPkt.data(), maxPkt.size()));
+    assert(jb.buffered() == 1);
+    std::vector<uint8_t> tooBig(JitterBuffer::kMaxPayload + 1, 0x5A);
+    assert(!jb.push(401, 7, tooBig.data(), tooBig.size()));
+    assert(jb.buffered() == 1);
+    assert(jb.push(401, 8, maxPkt.data(), maxPkt.size()));
+    assert(jb.primed());
+    const auto r = jb.pop();
+    assert(r.status == PopStatus::Ready);
+    assert(r.seq == 400);
+    assert(r.timestamp == 7);
+    assert(r.data.size() == JitterBuffer::kMaxPayload);
+    assert(r.data.front() == 0x5A && r.data.back() == 0x5A);
+  }
+
+  // Sequence-jump fuzz: a 20000-sequence jump is rejected outright by the
+  // ring window (one slot lookup, no buffering work) and the stream
+  // continues normally afterwards.
+  {
+    JitterBuffer jb(2);
+    assert(pushPkt(jb, 1));
+    assert(!pushPkt(jb, static_cast<uint16_t>(1 + 20000)));
+    assert(jb.buffered() == 1);
+    assert(pushPkt(jb, 2));
+    assert(jb.primed());
+    expectReady(jb, 1);
+    expectReady(jb, 2);
+  }
+
   // reset() returns to the unprimed, empty state.
   {
     JitterBuffer jb(2);

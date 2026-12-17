@@ -73,16 +73,26 @@ struct FmtpEntry {
   bool tokensValid = false;
 };
 
+struct MBlock {
+  std::vector<uint32_t> payloadTypes;
+};
+
+struct RtpmapEntry {
+  uint32_t payloadType = 0;
+  // Index into the m= blocks seen so far, or npos when no m= line preceded it.
+  size_t mBlock = static_cast<size_t>(-1);
+  bool appleLossless = false;
+  uint32_t sampleRate = 0;
+  uint32_t channels = 0;
+};
+
 }  // namespace
 
 bool parseSdp(std::string_view body, SdpInfo& out) {
   SdpInfo tmp;
 
-  bool haveRtpmap = false;
-  bool rtpmapValid = false;
-  bool isAppleLossless = false;
-  uint32_t rtpSampleRate = 0;
-  uint32_t rtpChannels = 0;
+  std::vector<MBlock> mBlocks;
+  std::vector<RtpmapEntry> rtpmaps;
   std::vector<FmtpEntry> fmtps;
   bool minLatencyBad = false;
 
@@ -96,32 +106,37 @@ bool parseSdp(std::string_view body, SdpInfo& out) {
     if (!line.empty()) {
       if (startsWith(line, "s=")) {
         tmp.sessionName = std::string(trim(line.substr(2)));
-      } else if (startsWith(line, "a=rtpmap:")) {
-        if (!haveRtpmap) {
-          haveRtpmap = true;
-          const std::vector<std::string_view> tokens =
-              splitWhitespace(trim(line.substr(std::string_view("a=rtpmap:").size())));
+      } else if (startsWith(line, "m=")) {
+        MBlock block;
+        const std::vector<std::string_view> tokens = splitWhitespace(line.substr(2));
+        // m=<media> <port> <proto> <fmt> ...: the payload types start at 3.
+        for (size_t i = 3; i < tokens.size(); ++i) {
           uint32_t pt = 0;
-          if (tokens.size() == 2 && parseUint32(tokens[0], pt) && pt <= 255) {
-            const std::string_view codecToken = tokens[1];
-            if (codecToken == "AppleLossless") {
-              tmp.payloadType = static_cast<uint8_t>(pt);
-              tmp.codec = "AppleLossless";
-              isAppleLossless = true;
-              rtpmapValid = true;
-            } else if (startsWith(codecToken, "L16/")) {
-              const std::vector<std::string_view> parts = splitChar(codecToken, '/');
-              uint32_t rate = 0;
-              uint32_t channels = 0;
-              if (parts.size() == 3 && parts[0] == "L16" && parseUint32(parts[1], rate) &&
-                  rate >= 8000 && rate <= 192000 && parseUint32(parts[2], channels) &&
-                  (channels == 1 || channels == 2)) {
-                tmp.payloadType = static_cast<uint8_t>(pt);
-                tmp.codec = "L16";
-                rtpSampleRate = rate;
-                rtpChannels = channels;
-                rtpmapValid = true;
-              }
+          if (parseUint32(tokens[i], pt) && pt <= 255) block.payloadTypes.push_back(pt);
+        }
+        mBlocks.push_back(std::move(block));
+      } else if (startsWith(line, "a=rtpmap:")) {
+        const std::vector<std::string_view> tokens =
+            splitWhitespace(trim(line.substr(std::string_view("a=rtpmap:").size())));
+        uint32_t pt = 0;
+        if (tokens.size() == 2 && parseUint32(tokens[0], pt) && pt <= 255) {
+          RtpmapEntry entry;
+          entry.payloadType = pt;
+          if (!mBlocks.empty()) entry.mBlock = mBlocks.size() - 1;
+          const std::string_view codecToken = tokens[1];
+          if (codecToken == "AppleLossless") {
+            entry.appleLossless = true;
+            rtpmaps.push_back(std::move(entry));
+          } else if (startsWith(codecToken, "L16/")) {
+            const std::vector<std::string_view> parts = splitChar(codecToken, '/');
+            uint32_t rate = 0;
+            uint32_t channels = 0;
+            if (parts.size() == 3 && parts[0] == "L16" && parseUint32(parts[1], rate) &&
+                rate >= 8000 && rate <= 192000 && parseUint32(parts[2], channels) &&
+                (channels == 1 || channels == 2)) {
+              entry.sampleRate = rate;
+              entry.channels = channels;
+              rtpmaps.push_back(std::move(entry));
             }
           }
         }
@@ -158,25 +173,57 @@ bool parseSdp(std::string_view body, SdpInfo& out) {
           tmp.minLatencySamples = latency;
         }
       }
-      // All other lines (v=, o=, m=, c=, t=, unknown a=, ...) are ignored.
+      // All other lines (v=, o=, c=, t=, unknown a=, ...) are ignored.
     }
 
     if (nl == std::string_view::npos) break;
     pos = nl + 1;
   }
 
-  if (!haveRtpmap || !rtpmapValid) return false;
+  // First supported rtpmap whose payload type the m= line advertises (when
+  // an m= line precedes it).
+  bool rtpmapValid = false;
+  bool isAppleLossless = false;
+  uint32_t rtpSampleRate = 0;
+  uint32_t rtpChannels = 0;
+  for (const RtpmapEntry& entry : rtpmaps) {
+    if (entry.mBlock != static_cast<size_t>(-1)) {
+      const std::vector<uint32_t>& advertised = mBlocks[entry.mBlock].payloadTypes;
+      bool found = false;
+      for (const uint32_t pt : advertised) {
+        if (pt == entry.payloadType) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) continue;
+    }
+    tmp.payloadType = static_cast<uint8_t>(entry.payloadType);
+    if (entry.appleLossless) {
+      tmp.codec = "AppleLossless";
+      isAppleLossless = true;
+    } else {
+      tmp.codec = "L16";
+      rtpSampleRate = entry.sampleRate;
+      rtpChannels = entry.channels;
+    }
+    rtpmapValid = true;
+    break;
+  }
+
+  if (!rtpmapValid) return false;
   if (minLatencyBad) return false;
 
   if (isAppleLossless) {
+    // Skip malformed fmtp lines: a later valid one for the same type wins.
     const FmtpEntry* match = nullptr;
     for (const FmtpEntry& entry : fmtps) {
-      if (entry.payloadType == tmp.payloadType) {
+      if (entry.payloadType == tmp.payloadType && entry.tokensValid) {
         match = &entry;
         break;
       }
     }
-    if (match == nullptr || !match->tokensValid || match->values.size() != 11) return false;
+    if (match == nullptr || match->values.size() != 11) return false;
     const std::vector<uint32_t>& v = match->values;
     if (v[1] > 255 || v[2] > 255 || v[3] > 255 || v[4] > 255 || v[5] > 255 || v[6] > 255 ||
         v[7] > 65535) {

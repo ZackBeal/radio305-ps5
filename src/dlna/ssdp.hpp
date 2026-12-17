@@ -38,7 +38,9 @@ class Ssdp {
 
   // Parses an incoming M-SEARCH datagram; returns the response packets to
   // send, or empty if the search is not for us (wrong first line, missing or
-  // wrong MAN, missing ST, or an ST we do not advertise). Accepted STs:
+  // wrong MAN, missing ST, or an ST we do not advertise). MAN ("ssdp:discover",
+  // quotes optional) and the ST are compared case-insensitively; the ST must
+  // match an advertised type exactly (no prefix/wildcard). Accepted STs:
   // "ssdp:all", "upnp:rootdevice",
   // "urn:schemas-upnp-org:device:MediaRenderer:1", and our own uuid.
   std::vector<SsdpPacket> onSearch(std::string_view datagram) const;

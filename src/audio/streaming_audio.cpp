@@ -184,11 +184,11 @@ size_t StreamingAudio::read(int16_t* stereoOut, size_t maxFrames) {
     const uint32_t ch = mp3_->channels();
     if (ch == 2) return mp3_->read(stereoOut, maxFrames);
     if (ch == 1) {
-      std::vector<int16_t> mono(maxFrames);
-      const size_t frames = mp3_->read(mono.data(), maxFrames);
+      monoScratch_.resize(maxFrames);
+      const size_t frames = mp3_->read(monoScratch_.data(), maxFrames);
       for (size_t i = 0; i < frames; ++i) {
-        stereoOut[i * 2] = mono[i];
-        stereoOut[i * 2 + 1] = mono[i];
+        stereoOut[i * 2] = monoScratch_[i];
+        stereoOut[i * 2 + 1] = monoScratch_[i];
       }
       return frames;
     }
