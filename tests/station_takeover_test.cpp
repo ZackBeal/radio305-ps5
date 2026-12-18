@@ -131,7 +131,7 @@ int main() {
   // unlocked: at index WHEEL, the stations in between moved up one, wheel + 1, asset changed
   CHECK(g.get<uint32_t>(MGR + OWHEEL) == WHEEL + 1 && listAt(g, WHEEL) == station(HIDDEN));
   CHECK(listAt(g, WHEEL + 1) == station(WHEEL) && listAt(g, HIDDEN) == station(HIDDEN - 1) && listAt(g, HIDDEN + 1) == station(HIDDEN + 1));
-  CHECK(g.get<uint8_t>(asset(HIDDEN) + 1) == 0x06 && g.get<uint32_t>(asset(HIDDEN) + 0xC) == 10u * (WHEEL - 1) + 1000 &&
+  CHECK(g.get<uint8_t>(asset(HIDDEN) + 1) == 0x06 && g.get<uint32_t>(asset(HIDDEN) + 0xC) == 10u * HIDDEN &&
         g.get<uint32_t>(asset(HIDDEN) + 0x2C) == 0xFFFFFFFFu);
   // hook on, for this station
   NoTrackHook probe(g, FN, BLOCK + StationTakeover::kOffStub);
