@@ -268,16 +268,18 @@ bool HealthSnapshotWriter::start(std::string path, std::chrono::milliseconds int
     st->trackTitle = state_->trackTitle;
     st->trackArtist = state_->trackArtist;
   }
-  state_ = st;
-  active_.store(st.get(), std::memory_order_release);
+  // Swap `active_` only after the worker thread is spawned: if std::thread throws (out of
+  // threads), the previous state_ keeps serving noteXxx() callers instead of a dead pointer.
   try {
     thread_ = std::thread([st, path = std::move(path), interval, includeTracks, logWarn = std::move(logWarn)]() mutable {
       healthWorker(std::move(st), std::move(path), interval, includeTracks, std::move(logWarn));
     });
   } catch (...) {
-    active_.store(nullptr, std::memory_order_release);
+    // st is dropped; keep the previous state_/active_. No worker runs, but notes still land.
     return false;
   }
+  state_ = st;
+  active_.store(st.get(), std::memory_order_release);
   return true;
 }
 

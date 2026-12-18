@@ -8,6 +8,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -175,9 +176,13 @@ void coverWorker(std::shared_ptr<SoloistCovers> c) {
       return;
     }
     if (gen != c->gen) logf("soloist: cover for an earlier track arrived late; dropped");
-    else if (bytes.empty()) logf("soloist: cover download failed (%s)", sr::redactUrl(url).c_str());
-    else if (!ok) logf("soloist: cover: %s", err.c_str());
-    else for (auto* m : c->meta) m->onCoverArt(rgba);
+    else if (bytes.empty()) {
+      logf("soloist: cover download failed (%s)", sr::redactUrl(url).c_str());
+      sr::healthSnapshot().noteWarn(sr::Component::Covers);
+    } else if (!ok) {
+      logf("soloist: cover: %s", err.c_str());
+      sr::healthSnapshot().noteWarn(sr::Component::Covers);
+    } else for (auto* m : c->meta) m->onCoverArt(rgba);
 
     if (!c->pending) {  // nothing queued: the gate closes
       c->inflight = false;
@@ -380,8 +385,15 @@ void SoloistLink::handle(const std::string& text) {
 // Any problem (absent, oversized, unreadable, a missing or bad value) leaves slxId_ invalid.
 void SoloistLink::readSlxId(const char* path) {
   slxId_ = SlxId{};  // invalid until a complete, well-formed file has been read
-  const int fd = ::open(path, O_RDONLY);
-  if (fd < 0) return;  // absent: sr-launch has not published it (or there is no slx)
+  // O_NOFOLLOW: a symlink in /data/soloist is never deliberate. S_ISREG below rejects
+  // a device or directory inode substituted in its place.
+  const int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return;  // absent, a symlink, or unreadable: treated the same
+  struct stat st;
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    ::close(fd);
+    return;
+  }
   char buf[kSlxIdMaxBytes + 1];
   size_t n = 0;
   bool ioError = false;
