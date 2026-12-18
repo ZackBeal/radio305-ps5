@@ -89,12 +89,6 @@ bool StationTakeover::unlock(const Mgr& g) {
   if (wheelOpen(g.ptr)) return wait("waiting for the radio wheel to close (to unlock the station)"), false;
   std::vector<uint64_t> list(g.count);
   if (!m_.read(g.ptr + a_.list, list.data(), 8 * size_t(g.count))) return false;
-  uint32_t maxOrder = 0;
-  for (uint32_t i = 0; i < g.wheel; ++i) {
-    uint64_t a = 0;
-    uint32_t o = 0;
-    if (list[i] && m_.read(list[i] + a_.asset, &a, 8) && a && m_.read(a + kAssetOrder, &o, 4)) maxOrder = std::max(maxOrder, o);
-  }
   uint8_t flags = 0;
   uint32_t order = 0, effect = 0;
   if (!m_.read(g.asset + kAssetFlags, &flags, 1) || !m_.read(g.asset + kAssetOrder, &order, 4) ||
@@ -106,9 +100,12 @@ bool StationTakeover::unlock(const Mgr& g) {
   if (!save()) return false;
   if (!(flags & kHiddenBit))
     logf("takeover: station %08x isn't flagged hidden (asset+1 %02x): moving it onto the wheel anyway (unproven)", hash_, flags);
-  // the asset first (harmless on its own), then the list, then the count the wheel reads
+  // the asset first (harmless on its own), then the list, then the count the wheel reads.
+  // Preserve the asset's natural order: an above-wheel value (the old "maxWheelOrder + 1000"
+  // design) sorts the station to list-end on the game's next full-list re-sort, which drops
+  // us off the wheel and churns the UI. Live-verified 2026-12-17.
   const uint8_t nf = uint8_t(flags & ~kHiddenBit);
-  const uint32_t no = maxOrder + 1000, ne = 0xFFFFFFFFu, nw = g.wheel + 1;
+  const uint32_t no = order, ne = 0xFFFFFFFFu, nw = g.wheel + 1;
   bool ok = m_.write(g.asset + kAssetFlags, &nf, 1) && m_.write(g.asset + kAssetOrder, &no, 4) &&
             m_.write(g.asset + kAssetEffect, &ne, 4);
   for (int i = g.index; ok && i > int(g.wheel); --i) ok = m_.write(g.ptr + a_.list + uint64_t(i) * 8, &list[size_t(i - 1)], 8);

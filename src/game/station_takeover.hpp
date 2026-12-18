@@ -4,9 +4,11 @@
 // Takes over one of the game's radio stations for our audio, with data writes plus the one
 // "no track" hook (docs/gta6-radio-re.md: unlock, name, now-playing; all proven live):
 //
-//  - unlock: a hidden station (asset+1 bit 0x10) goes onto the wheel. Clear the bit, order
-//    asset+0xC = highest wheel order + 1000 (last place), stereo effect asset+0x2C = 0xFFFFFFFF,
-//    move it in the station list to index `wheel`, wheel count + 1. Only with the wheel closed.
+//  - unlock: a hidden station (asset+1 bit 0x10) goes onto the wheel. Clear the bit, leave
+//    the asset's natural order asset+0xC alone (an above-wheel value would make the game's
+//    next full-list re-sort move the station to list-end; live 2026-12-17), stereo effect
+//    asset+0x2C = 0xFFFFFFFF, move it in the station list to index `wheel`, wheel count + 1.
+//    Only with the wheel closed.
 //  - name: the station's text objects point at our string "channel~n~title~n~artist". Two
 //    buffers in our block: the new text goes into the spare one, then one pointer write per
 //    object switches over, so the game never draws a half-written string.
