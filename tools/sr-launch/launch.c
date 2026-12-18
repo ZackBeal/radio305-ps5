@@ -871,6 +871,15 @@ int main(void) {
       if (comps[i].ident_valid && !sr_proc_identity_equal(&comps[i].ident, &cur)) clear_bound(&comps[i]);
       comps[i].started = time(0);
       comps[i].running = 1;
+      /* Adopted slx: publish its identity to slx.id so SoloistLink can correlate hang reports.
+       * The launcher still refuses to signal an adopted slx (no bound identity), but a stale
+       * slx.id from a previous run would otherwise make SoloistLink wait the full 10 s gate. */
+      if (comps[i].idfile && !comps[i].ident_valid && sr_proc_is_payload_comm(cur.comm)) {
+        comp tmp = comps[i];
+        tmp.ident = cur;
+        tmp.ident_valid = 1;
+        publish_identity(&tmp);
+      }
     } else if (!sr_proc_may_start_replacement(status, has_file, named_is_game(status, &cur))) {
       /* Unknown (or present but unidentified): fail closed, start no copy.
        * The watchdog loop rechecks every cycle and waits the same way. */

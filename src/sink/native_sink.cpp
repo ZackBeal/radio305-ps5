@@ -396,6 +396,7 @@ bool NativeSink::install(double now) {
   uint64_t now8 = 0;
   if (!mem_.write(slotVa, &block, 8) || !mem_.read(slotVa, &now8, 8) || now8 != block) {
     logf("native: installing the mixer failed (slot holds %#llx)", (unsigned long long)now8);
+    sr::healthSnapshot().noteWarn(sr::Component::Mixer);
     if (now8 == block) mem_.write(slotVa, &old, 8);
     nextTry_ = now + 10;
     return false;

@@ -407,6 +407,7 @@ int main(int argc, char** argv) {
                                                       sr::DlnaSource::CoverFn{});
       if (!created->start()) {
         sr::logf("dlna: failed to start on port %d; DLNA input disabled", cfg.dlnaPort);
+        sr::healthSnapshot().noteWarn(sr::Component::Dlna);
         return false;
       }
       dlnaSrc = std::move(created);
@@ -490,6 +491,7 @@ int main(int argc, char** argv) {
                                                          sr::AirPlaySource::CoverFn{});
       if (!created->start()) {
         sr::logf("airplay: failed to start on port %u; AirPlay input disabled", unsigned(cfg.airplayPort));
+        sr::healthSnapshot().noteWarn(sr::Component::AirPlay);
         return false;
       }
       airplaySrc = std::move(created);

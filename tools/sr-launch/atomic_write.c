@@ -35,7 +35,7 @@ static void sr_atomic_fsync_parent(const char* path) {
   } else {
     *slash = '\0';
   }
-  const int dfd = open(dir, O_RDONLY);
+  const int dfd = open(dir, O_RDONLY | O_CLOEXEC);
   if (dfd < 0) return;
   while (fsync(dfd) != 0 && errno == EINTR) {
   }
@@ -43,7 +43,7 @@ static void sr_atomic_fsync_parent(const char* path) {
 }
 
 int sr_launch_atomic_write(const char* path, const void* data, size_t len) {
-  if (!path) {
+  if (!path || (len > 0 && !data)) {
     errno = EINVAL;
     return -1;
   }
@@ -58,7 +58,7 @@ int sr_launch_atomic_write(const char* path, const void* data, size_t len) {
       errno = ENAMETOOLONG;
       return -1;
     }
-    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) {
       saved = 0;  /* clear a stale EEXIST from a prior retry */
       break;
