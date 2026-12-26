@@ -4,6 +4,17 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Fixed
+- The station no longer stays silent when Spotify was already playing before the station was tuned in and the input was then switched (L2+R2) or the song skipped. The flush emptied the game's ring while the radio was off air, and only audio in that ring could bring it back on air.
+- The radio follows the game to the address it is loaded at, read from the running game at each start, instead of assuming `0x400000`. On a console with firmware 14.42 that address was different at every start, so the signatures never matched.
+- Another mod's hook in low memory outside the game's image is chained to when it is code. Before, the radio refused to install.
+
+### Changed
+- After a game start the radio waits 8 seconds before it looks at the game, so that a game that is still loading isn't taken for another version.
+
+### Tested
+- Live with firmware 14.42, GTA VI PPSA38500 01.002.001, Soloist 2.1.1 and FGNG: station takeover, song text, album art, skips and Spotify audio without underruns.
+
 ## [1.0.4] - 2026-12-12
 
 ### Changed

@@ -4,7 +4,7 @@
 
 | Workflow | When | What |
 |---|---|---|
-| [`ci.yml`](../.github/workflows/ci.yml) | pull requests, pushes to branches other than `main`, manual | host build and all 17 test suites on Ubuntu (mbedTLS through `scripts/fetch-mbedtls.sh`, SHA-256 checked) |
+| [`ci.yml`](../.github/workflows/ci.yml) | pull requests, pushes to branches other than `main`, manual | host build and all 19 test suites on Ubuntu (mbedTLS through `scripts/fetch-mbedtls.sh`, SHA-256 checked) |
 | [`build-release.yml`](../.github/workflows/build-release.yml) | pushes to `main`, `v*` tags, manual | host tests, PS5 payloads built with the pinned SDK, `NOTICES.txt` and `SHA256SUMS`, uploaded as `ps5-payloads`; on a `v*` tag, also published as a GitHub Release |
 
 Actions are pinned by commit SHA. Both workflows only read the repository, except the release job, which needs `contents: write` to create the release.

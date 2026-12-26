@@ -13,7 +13,7 @@ cmake --build build-host -j
 (cd build-host && ctest --output-on-failure)
 ```
 
-- **17 test suites.** The Soloist loader's own tests (fake libpulse) run in its repository, [slx-ps5](https://github.com/ZackBeal/slx-ps5) (`port/slx`, `make test`).
+- **19 test suites.** The Soloist loader's own tests (fake libpulse) run in its repository, [slx-ps5](https://github.com/ZackBeal/slx-ps5) (`port/slx`, `make test`).
 - `-DSR_WITH_TLS=OFF` builds without mbedTLS and skips the fetch step. HTTPS artwork downloads require a TLS-enabled build.
 - The host build also produces the `sigscan` tool (`build-host/sigscan`).
 - `build*/` and `dist/` are git-ignored. Keep build trees out of `/tmp` if it is small on your machine; `-B` can point anywhere.
