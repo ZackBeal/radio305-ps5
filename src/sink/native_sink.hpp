@@ -49,7 +49,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   static constexpr uint64_t kOffState = 0x1000, kOffRing = 0x4000;
   static constexpr uint32_t kRingFrames = 16384;  // = mixer.c RING
   static constexpr uint32_t kHighWater = 48000 * 3 / 10;
-  static constexpr uint64_t kModuleBase = 0x400000;  // the eboot's load address
+  static constexpr uint64_t kModuleBase = GameMemory::kUsualImageBase;  // where most consoles load the eboot
 
   // Signature tables in order of preference (e.g. the console's gta6-sigs.txt, then the built-in
   // one). The first whose live checks match the running game is used; one without checks (an
@@ -59,7 +59,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
     SigValues values;
   };
   NativeSink(GameMemory& mem, GameKernel& kern, std::vector<SigTable> tables, bool allowUnchecked = false)
-      : mem_(mem), mapper_(mem, kern), tables_(std::move(tables)), allowUnchecked_(allowUnchecked) {}
+      : mem_(mem), kern_(kern), mapper_(mem, kern), tables_(std::move(tables)), allowUnchecked_(allowUnchecked) {}
   NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
       : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
   const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
@@ -175,6 +175,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
   void sleepS(double s);
 
   GameMemory& mem_;
+  GameKernel& kern_;
+  uint64_t base_ = kModuleBase;  // of the running game, from resolve()
   BlockMapper mapper_;
   std::vector<SigTable> tables_;
   bool allowUnchecked_;
@@ -182,6 +184,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   std::string sigsOrigin_;   // its origin; empty until chosen
   bool sigsRefused_ = false; // no table fits this game: never install
   bool chooseSigs();
+  void followGame();
   Addrs a_;
   bool resolved_ = false;
   int target_ = -1;  // the sound id our mixer serves (MixerState.target)

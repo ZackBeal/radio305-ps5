@@ -51,15 +51,25 @@ double steadyNow() {
 
 void NativeSink::sleepS(double s) { mapper_.sleep(s); }
 
+// Each game process can be loaded somewhere else, and every address moves with it.
+void NativeSink::followGame() {
+  const uint64_t b = mem_.imageBase();
+  if (!mem_.attached() || b == base_) return;
+  base_ = b;
+  resolved_ = false;
+  sigsOrigin_.clear();
+}
+
 // Picks the signature table for the running game: the first whose live checks match. Tables
 // without checks require an explicit opt-in. A table whose checks fail is never used.
 bool NativeSink::chooseSigs() {
+  followGame();
   if (!sigsOrigin_.empty()) return true;
   if (sigsRefused_) return false;
   const SigTable* unchecked = nullptr;
   std::string others;
   for (const auto& t : tables_) {
-    const auto v = t.values.verify(mem_, kModuleBase);
+    const auto v = t.values.verify(mem_, base_);
     using K = SigValues::Verdict::Kind;
     if (v.kind == K::Unreadable) return false;  // the game isn't readable yet: decide later
     if (v.kind == K::Match) {
@@ -94,6 +104,7 @@ bool NativeSink::chooseSigs() {
 }
 
 bool NativeSink::resolve() {
+  followGame();
   if (resolved_) return true;
   if (!chooseSigs()) return false;
   const struct {
@@ -124,7 +135,7 @@ bool NativeSink::resolve() {
         logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
         return false;
       }
-    if (songLineOn_ && !loadTrackInfoAddrs(songLineAddrs_.track, kModuleBase, [this](const char* key, uint64_t& value) {
+    if (songLineOn_ && !loadTrackInfoAddrs(songLineAddrs_.track, base_, [this](const char* key, uint64_t& value) {
           if (sigs_.get(key, value)) return true;
           logf("native: signature value '%s' missing: song_line disabled (refresh gta6-sigs.txt)", key);
           return false;
@@ -155,13 +166,13 @@ bool NativeSink::resolve() {
   sharedGaps_ = 0;
   for (int i = 0; i < kGapChoices; ++i) {
     const uint64_t gap = gapFor(a_.bssEnd, i);
-    if (!gap || gap > UINT64_MAX - kModuleBase - 0x100) continue;
+    if (!gap || gap > UINT64_MAX - base_ - 0x100) continue;
     const bool tail = i < kBssGapChoices;
     if (!tail && (!sigs_.checks() || a_.gotMprot != kAuditedGotMprotect || a_.gotErr != kAuditedGotError)) continue;
     const uint64_t lo = tail ? a_.bssEnd : kRelroFileEnd;
     const uint64_t hi = tail ? (a_.bssEnd + 0x3FFF) & ~0x3FFFull : kRelroMapEnd;
     if (gap < lo || gap + 0x100 > hi) continue;
-    gaps_.push_back(kModuleBase + gap);
+    gaps_.push_back(base_ + gap);
     if (tail) ++sharedGaps_;
   }
   if (gaps_.empty()) {
@@ -175,7 +186,7 @@ bool NativeSink::resolve() {
 int NativeSink::targetSoundId() {
   uint64_t mgr = 0;
   uint32_t count = 0;
-  if (!mem_.read(kModuleBase + a_.mgr, &mgr, 8) || !mgr || !mem_.read(mgr + a_.count, &count, 4) || !count ||
+  if (!mem_.read(base_ + a_.mgr, &mgr, 8) || !mgr || !mem_.read(mgr + a_.count, &count, 4) || !count ||
       count > 512)
     return -1;
   std::vector<uint64_t> list(count);
@@ -196,8 +207,8 @@ bool NativeSink::isOurBlock(uint64_t b) {
   if (mem_.read(b + kOffTag, tag, sizeof tag) && !std::memcmp(tag, kTag, 8) && tag[1] == b) return true;
   uint64_t mixer = 0, engine = 0;  // a block from before the tag: our mixer's state names the game's mixer
   return mem_.read(b + kOffState + offsetof(MixerState, mixer), &mixer, 8) &&
-         mem_.read(b + kOffState + offsetof(MixerState, engine), &engine, 8) && mixer == kModuleBase + a_.mixer &&
-         engine == kModuleBase + a_.engine;
+         mem_.read(b + kOffState + offsetof(MixerState, engine), &engine, 8) && mixer == base_ + a_.mixer &&
+         engine == base_ + a_.engine;
 }
 
 bool NativeSink::install(double now) {
@@ -212,9 +223,9 @@ bool NativeSink::install(double now) {
   // 0xFFFF = no sound id yet (the station is listed before it's set up, e.g. early in a game start:
   // live 2026-12-10, our mixer then caught ~140 unrelated players a tick and silenced them).
   if (target == 0xFFFF) return why("our station has no sound id yet (the radio is still loading)");
-  const uint64_t slotVa = kModuleBase + a_.vt;
+  const uint64_t slotVa = base_ + a_.vt;
   std::vector<uint64_t> blocks;
-  for (int i = 0; i < kBlockChoices; ++i) blocks.push_back(kModuleBase + blockFor(a_.bssEnd, i));
+  for (int i = 0; i < kBlockChoices; ++i) blocks.push_back(base_ + blockFor(a_.bssEnd, i));
   uint64_t old = 0;
   if (!mem_.read(slotVa, &old, 8) || !old) return why("wave player slot 0 unreadable");
   // Our mixer from an earlier run still installed (the payload died before uninstalling): take
@@ -228,8 +239,13 @@ bool NativeSink::install(double now) {
     sleepS(1);
     old = prev;
   }
-  const bool isGen = old == kModuleBase + a_.gen;
-  if (!isGen && !(old >= kModuleBase && old < kModuleBase + 0x10000000) && old < 0x100000000ull) {
+  const bool isGen = old == base_ + a_.gen;
+  // Another mod's hook may be anywhere, as long as it is code.
+  const auto isCode = [this](uint64_t va) {
+    const int prot = kern_.protection(va, 1);
+    return prot > 0 && (prot & 4);
+  };
+  if (!isGen && !(old >= base_ && old < base_ + 0x10000000) && old < 0x100000000ull && !isCode(old)) {
     logf("native: wave player slot 0 holds %#llx: unexpected, not installing", (unsigned long long)old);
     nextTry_ = now + 30;
     return false;
@@ -243,8 +259,8 @@ bool NativeSink::install(double now) {
   spec.blocks = blocks;
   spec.ours = [this](uint64_t b) { return isOurBlock(b); };
   spec.size = kBlockSize;
-  spec.gotMprotect = kModuleBase + a_.gotMprot;
-  spec.gotError = kModuleBase + a_.gotErr;
+  spec.gotMprotect = base_ + a_.gotMprot;
+  spec.gotError = base_ + a_.gotErr;
   const uint64_t block = mapper_.map(spec);
   if (!block) {
     const std::string why = mapper_.why() ? mapper_.why() : "?";
@@ -282,7 +298,7 @@ bool NativeSink::install(double now) {
       }
       const uint32_t tgt = uint32_t(target), on = 1;
       const float g = float(volume_.load()) / 100.0f / 32768.0f;
-      const uint64_t mixerVa = kModuleBase + a_.mixer, engineVa = kModuleBase + a_.engine;
+      const uint64_t mixerVa = base_ + a_.mixer, engineVa = base_ + a_.engine;
       uint32_t rpos = 0;
       mem_.read(block + kOffState + offsetof(MixerState, rpos), &rpos, 4);
       mem_.write(block + kOffState + offsetof(MixerState, mixer), &mixerVa, 8);
@@ -305,8 +321,8 @@ bool NativeSink::install(double now) {
   std::vector<uint8_t> back(sizeof kMixer);
   MixerState st{};
   st.old = old;
-  st.mixer = kModuleBase + a_.mixer;
-  st.engine = kModuleBase + a_.engine;
+  st.mixer = base_ + a_.mixer;
+  st.engine = base_ + a_.engine;
   st.poolOff = uint32_t(a_.pool);
   st.tickOff = uint32_t(a_.tick);
   st.target = uint32_t(target);
@@ -380,12 +396,12 @@ void NativeSink::checkHintFile(double now) {
 void NativeSink::stepTakeover(double now) {
   if (!tk_) {
     TakeoverAddrs t;
-    t.mgrGlobal = kModuleBase + a_.mgr;
+    t.mgrGlobal = base_ + a_.mgr;
     t.count = uint32_t(a_.count), t.list = uint32_t(a_.list), t.wheel = uint32_t(a_.wheel);
     t.callbacks = uint32_t(a_.callbacks), t.asset = uint32_t(a_.asset);
-    t.currentTrack = kModuleBase + a_.currentTrack;
-    t.textVtable = kModuleBase + a_.textVtable;
-    t.text = {kModuleBase + a_.tCount, kModuleBase + a_.tBitmap, kModuleBase + a_.tPool, kModuleBase + a_.tStride};
+    t.currentTrack = base_ + a_.currentTrack;
+    t.textVtable = base_ + a_.textVtable;
+    t.text = {base_ + a_.tCount, base_ + a_.tBitmap, base_ + a_.tPool, base_ + a_.tStride};
     if (songLineOn_) {
       songLineAddrs_.mgrGlobal = t.mgrGlobal;
       songLineAddrs_.tuned = a_.tuned;
@@ -398,7 +414,7 @@ void NativeSink::stepTakeover(double now) {
     icon_.reset();
     if (liveLabel_ != WheelRefresh::Mode::Off)
       wr_ = std::make_unique<WheelRefresh>(
-          mem_, WheelRefresh::Addrs{kModuleBase + a_.events, kModuleBase + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
+          mem_, WheelRefresh::Addrs{base_ + a_.events, base_ + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
           liveLabel_);
   }
   if (onInput_ && hint_) checkHintFile(now);
@@ -437,7 +453,7 @@ void NativeSink::stepTakeover(double now) {
 bool NativeSink::wheelOnOurs() {
   uint64_t mgr = 0, arr = 0, tuned = 0;
   uint32_t count = 0;
-  if (!tk_ || !tk_->station() || !mem_.read(kModuleBase + a_.mgr, &mgr, 8) || !mgr ||
+  if (!tk_ || !tk_->station() || !mem_.read(base_ + a_.mgr, &mgr, 8) || !mgr ||
       !mem_.read(mgr + a_.callbacks + 0x14, &count, 4) || !count || count > 16 ||
       !mem_.read(mgr + a_.callbacks + 0x18, &arr, 8) || !arr)
     return false;
@@ -447,7 +463,7 @@ bool NativeSink::wheelOnOurs() {
   bool open = false;
   for (uint32_t i = 0; i < n && !open; ++i) {
     uint64_t vt = 0;
-    open = ent[i] && mem_.read(ent[i], &vt, 8) && vt == kModuleBase + a_.cbVtable;
+    open = ent[i] && mem_.read(ent[i], &vt, 8) && vt == base_ + a_.cbVtable;
   }
   return open && mem_.read(mgr + a_.tuned, &tuned, 8) && tuned == tk_->station();
 }
@@ -460,7 +476,7 @@ void NativeSink::pollInput(double now) {
   if (open != wasOpen_) logf("native: radio wheel %s on our station", open ? "open" : "closed");
   wasOpen_ = open;
   uint32_t held = 0;
-  if (open || gesture_.active()) mem_.read(kModuleBase + a_.pad0 + a_.padHeld, &held, 4);
+  if (open || gesture_.active()) mem_.read(base_ + a_.pad0 + a_.padHeld, &held, 4);
   if (wr_) wr_->step(now, open, tk_ ? tk_->station() : 0, held);
   if (!open && !gesture_.active()) {
     gesture_.feed(int64_t(now * 1000), false, 0);
@@ -505,7 +521,7 @@ void NativeSink::uninstall() {
   if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
   tk_.reset();
   if (mem_.attached() && mem_.pid() == pid_) {
-    const uint64_t slotVa = kModuleBase + a_.vt;
+    const uint64_t slotVa = base_ + a_.vt;
     uint64_t cur = 0;
     bool restored = false;
     if (mem_.read(slotVa, &cur, 8) && cur == block_) restored = mem_.write(slotVa, &old_, 8);
@@ -552,7 +568,7 @@ void NativeSink::step(double now) {
     }
     return;
   }
-  const uint64_t slotVa = kModuleBase + a_.vt;
+  const uint64_t slotVa = base_ + a_.vt;
   if (now >= nextCheck_) {  // still ours? (another mod may hook again at game start)
     nextCheck_ = now + 1;
     uint64_t cur = 0;
@@ -578,7 +594,7 @@ void NativeSink::step(double now) {
     uint32_t calls = 0, tick = 0;
     uint64_t eng = 0;
     mem_.read(block_ + kOffState + offsetof(MixerState, calls), &calls, 4);
-    if (mem_.read(kModuleBase + a_.engine, &eng, 8) && eng) mem_.read(eng + a_.tick, &tick, 4);
+    if (mem_.read(base_ + a_.engine, &eng, 8) && eng) mem_.read(eng + a_.tick, &tick, 4);
     if (cur == block_) {
       behind_ = false;
     } else if (calls != lastCalls_) {
@@ -681,9 +697,9 @@ void NativeSink::stepIcon(double now) {
   if (!icon_) {
     icon_ = std::make_unique<StationIcon>(
         mem_,
-        StationIcon::Addrs{kModuleBase + a_.mgr, uint32_t(a_.ui), uint32_t(a_.uiCount), kModuleBase + a_.iconBuckets,
-                           kModuleBase + a_.iconCounts, kModuleBase + a_.iconPages, kModuleBase + a_.iconSlots,
-                           kModuleBase + a_.iconVt, block_ + kOffState},
+        StationIcon::Addrs{base_ + a_.mgr, uint32_t(a_.ui), uint32_t(a_.uiCount), base_ + a_.iconBuckets,
+                           base_ + a_.iconCounts, base_ + a_.iconPages, base_ + a_.iconSlots,
+                           base_ + a_.iconVt, block_ + kOffState},
         block_, hash_, std::string(kDataDir) + "/icon-orig.bin");
     iconGen_ = ~0ull, iconWhy_ = nullptr;
   }

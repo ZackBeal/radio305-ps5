@@ -23,7 +23,10 @@ static int g_fail = 0;
 #define CHECK(c) \
   do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
 
-constexpr uint64_t B = NativeSink::kModuleBase;
+#ifndef TEST_IMAGE_BASE  // the suite also runs with the game somewhere else (see CMakeLists.txt)
+#define TEST_IMAGE_BASE NativeSink::kModuleBase
+#endif
+constexpr uint64_t B = TEST_IMAGE_BASE;
 constexpr uint64_t VT = 0xA395598, GEN = 0x6049F0, MGR = 0xDCEC6C0, BSS_END = 0xE7C54E8;
 constexpr uint64_t GOT_MPROT = 0xA3EA9A8, GOT_ERR = 0xA3EA5F0;
 constexpr uint64_t MMAP = 0x800012970, MPROT = 0x800015000, ERR = 0x800002d80;
@@ -57,6 +60,8 @@ class FakeGame final : public GameMemory {
   bool attach() override { return pid_ > 0; }
   bool attached() const override { return pid_ > 0; }
   int pid() const override { return pid_; }
+  uint64_t imageBase() const override { return base; }
+  uint64_t base = B;
   bool read(uint64_t va, void* dst, size_t n) override {
     auto* d = static_cast<uint8_t*>(dst);
     for (size_t i = 0; i < n; ++i) {
@@ -752,6 +757,39 @@ int main() {
     CHECK(v.size() >= 60 && v.checks() >= 8 && v.get("wave_player_vtable", x) && x);
   }
 
+  {  // another mod's hook in low memory, outside the image: chained to if it is code, else refused
+    for (const int prot : {5, 3}) {
+      constexpr uint64_t HOOK = 0x70000000;
+      FakeKernel k;
+      FakeGame g(k);
+      setupGame(g, k);
+      k.prot[HOOK] = prot;
+      g.put<uint64_t>(B + VT, HOOK);
+      NativeSink s(g, k, sigs());
+      fakeTime(s);
+      PcmPipeline p(48000, {48000, 2});
+      CHECK(s.prepare(p));
+      s.step(5000);
+      CHECK(s.installed() == (prot == 5));
+      CHECK(g.get<uint64_t>(B + VT) == (prot == 5 ? BLK : HOOK));
+    }
+  }
+  {  // the next game process is loaded somewhere else: nothing of the old address is used
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    NativeSink s(g, k, sigs());
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(6000);
+    CHECK(s.installed());
+    g.pid_ = 101, g.base = B + 0x20000000;
+    const uint64_t before = g.get<uint64_t>(B + VT);
+    s.step(6010);
+    CHECK(!s.installed());  // the fake game has nothing at the new address
+    CHECK(g.get<uint64_t>(B + VT) == before);
+  }
   if (g_fail) return std::fprintf(stderr, "%d check(s) failed\n", g_fail), 1;
   std::puts("native_sink: all checks passed");
   return 0;

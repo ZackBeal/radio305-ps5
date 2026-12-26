@@ -117,11 +117,25 @@ class Ps5GameMemory final : public GameMemory {
  public:
   explicit Ps5GameMemory(std::string titleId) : titleId_(std::move(titleId)) {}
   bool attach() override {
-    pid_ = findTitle(titleId_);
+    pid_t found = findTitle(titleId_);
+    // A game that has just started may not have its pointers in place yet, and would look like another version.
+    constexpr time_t kSettle = 8;
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (found != seenPid_) seenPid_ = found, seenAt_ = ts.tv_sec;
+    if (found > 0 && ts.tv_sec - seenAt_ < kSettle) found = -1;
+    if (found > 0 && found != basePid_) {
+      std::lock_guard<std::mutex> lk(kernelLock());
+      base_ = uint64_t(kernel_dynlib_mapbase_addr(found, 0));
+      basePid_ = base_ ? found : -1;
+      if (base_) logf("game: pid %d, eboot loaded at %#llx", int(found), (unsigned long long)base_);
+    }
+    pid_ = found > 0 && base_ && basePid_ == found ? found : -1;  // too early in its start: next time
     return pid_ > 0;
   }
   bool attached() const override { return pid_ > 0; }
   int pid() const override { return int(pid_); }
+  uint64_t imageBase() const override { return base_; }
   bool read(uint64_t va, void* dst, size_t n) override {
     auto* d = static_cast<uint8_t*>(dst);
     return paged(va, n, [&](uint64_t a, size_t off, size_t k) { return copyOut(pid_, a, d + off, k); });
@@ -149,6 +163,10 @@ class Ps5GameMemory final : public GameMemory {
 
   std::string titleId_;
   pid_t pid_ = -1;
+  pid_t basePid_ = -1;  // the process base_ belongs to
+  uint64_t base_ = 0;
+  pid_t seenPid_ = -1;
+  time_t seenAt_ = 0;
 };
 
 }  // namespace

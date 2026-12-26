@@ -20,6 +20,9 @@ class GameMemory {
   virtual bool write(uint64_t va, const void* src, size_t n) = 0;
   // The attached process (PS5 pid); -1 if none / not applicable.
   virtual int pid() const { return -1; }
+  // Where the attached game's eboot is loaded. Some consoles put it somewhere else at each start.
+  virtual uint64_t imageBase() const { return kUsualImageBase; }
+  static constexpr uint64_t kUsualImageBase = 0x400000;
 };
 
 inline constexpr const char* kGta6TitleId = "PPSA38500";  // GTA VI (the signatures are for v01.002.001)

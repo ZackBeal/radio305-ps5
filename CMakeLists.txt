@@ -135,6 +135,17 @@ target_include_directories(native_sink_test PRIVATE src)
 target_link_libraries(native_sink_test PRIVATE Threads::Threads)
 add_test(NAME native_sink COMMAND native_sink_test)
 
+# The same with the game at an address that a console with a random one gave it.
+add_executable(native_sink_moved_test tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
+  src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
+  src/game/track_info.cpp src/game/song_line.cpp
+  src/game/station_icon.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
+  src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
+target_include_directories(native_sink_moved_test PRIVATE src)
+target_link_libraries(native_sink_moved_test PRIVATE Threads::Threads)
+add_test(NAME native_sink_moved COMMAND native_sink_moved_test)
+target_compile_definitions(native_sink_moved_test PRIVATE TEST_IMAGE_BASE=0x6234000)
+
 add_executable(no_track_test tests/no_track_test.cpp src/game/no_track.cpp)
 target_include_directories(no_track_test PRIVATE src)
 add_test(NAME no_track COMMAND no_track_test)
