@@ -230,6 +230,28 @@ int main() {
   s.step(t += 0.01);
   CHECK(g.get<uint32_t>(BLK + 0x1000 + 0x24) == 4096);
 
+  // audio queued before the station was tuned in, then a flush (another input, a skip) while off air: the feed
+  // starts again. With an empty ring the mixer cannot move rpos, so waiting for that would mean silence forever.
+  {
+    const auto push = [&](size_t frames) {
+      std::vector<int16_t> more(frames * 2, 500);
+      pipe.pushInput(reinterpret_cast<const uint8_t*>(more.data()), more.size() * 2);
+    };
+    const uint32_t rp = g.get<uint32_t>(BLK + 0x1000 + 0x28);
+    const auto queued = [&] { return g.get<uint32_t>(BLK + 0x1000 + 0x24) - rp; };
+    for (int i = 0; i < 4; ++i) push(9600), s.step(t += 0.01);
+    CHECK(queued() >= NativeSink::kHighWater / 2);
+    s.step(t += 1.6);
+    CHECK(s.offAir());
+    pipe.requestFlush();
+    s.step(t += 0.01);
+    for (int i = 0; i < 4; ++i) push(9600), s.step(t += 0.01);
+    CHECK(!s.offAir());
+    CHECK(queued() >= NativeSink::kHighWater / 2);  // there is something to play once it is tuned in
+    pipe.requestFlush();
+    s.step(t += 0.01);
+  }
+
   // another hook that took our mixer as its original (keeps calling us): we stay behind it
   const uint64_t eng = 0x1100000000ull;
   s.step(t += 1.1);  // baselines

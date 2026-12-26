@@ -640,11 +640,14 @@ void NativeSink::step(double now) {
   const uint64_t gen = pipe_->flushGeneration();
   if (gen != seenFlushGen_) {  // skip / seek: drop what is queued in the game
     seenFlushGen_ = gen;
+    // Feed the emptied ring again, also when off air: only audio in it can bring us back on air.
+    offAir_ = false, lastRposT_ = now;
     w_ = rpos;
     mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
   }
   uint32_t queued = w_ - rpos;
   if (queued > kRingFrames) {
+    offAir_ = false, lastRposT_ = now;
     w_ = rpos;
     mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
     queued = 0;
