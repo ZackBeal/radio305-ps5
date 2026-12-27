@@ -20,6 +20,7 @@
 // the wheel's triggers, the icon and the live label follow. Without it (unit tests): audio only.
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -33,15 +34,39 @@
 #include "../game/block_mapper.hpp"
 #include "../game/game_kernel.hpp"
 #include "../game/game_memory.hpp"
+#include "../game/radio_hint.hpp"
 #include "../game/settings_menu.hpp"
 #include "../game/sig_values.hpp"
 #include "../game/station_icon.hpp"
 #include "../game/station_takeover.hpp"
 #include "../game/trigger_gesture.hpp"
 #include "../game/wheel_refresh.hpp"
+#include "../source/controllable.hpp"
 #include "sinks.hpp"
 
 namespace sr {
+
+// = struct St in src/game/mixer/mixer.c (mixer.c's _Static_asserts pin the offsets).
+struct MixerState {
+  uint64_t old, mixer, engine;
+  uint32_t poolOff, tickOff, target, wpos, rpos, lastTick;
+  float gain;
+  uint32_t calls, hits, ticks, under, enabled;
+  uint64_t owner;  // at +0x48 (natural alignment, as in mixer.c)
+  uint32_t ownerTick, silenced, switches;
+  uint32_t jobSeq;  // +0x5C: copy jobs (the wheel icon), see mixer.c
+  uint64_t jobSrc, jobDst, jobSlot, jobTex;
+  uint32_t jobLen, jobDone, jobOk, jobRefused, jobBusy;
+  float lastL, lastR;  // +0x94: the fade-out's start
+  uint32_t quiet;      // +0x9C
+};
+static_assert(offsetof(MixerState, quiet) == 0x9C && offsetof(MixerState, wpos) == 0x24 && offsetof(MixerState, rpos) == 0x28 &&
+                  offsetof(MixerState, gain) == 0x30 && offsetof(MixerState, enabled) == 0x44 &&
+                  offsetof(MixerState, owner) == 0x48 && offsetof(MixerState, switches) == 0x58 &&
+                  offsetof(MixerState, jobSeq) == 0x5C && offsetof(MixerState, jobSrc) == 0x60 &&
+                  offsetof(MixerState, jobLen) == 0x80 && offsetof(MixerState, jobBusy) == 0x90 &&
+                  sizeof(MixerState) == 0xA0,
+              "MixerState must match mixer.c");
 
 class NativeSink final : public PcmSink, public MetadataSink {
  public:
@@ -60,7 +85,11 @@ class NativeSink final : public PcmSink, public MetadataSink {
     SigValues values;
   };
   NativeSink(GameMemory& mem, GameKernel& kern, std::vector<SigTable> tables, bool allowUnchecked = false)
-      : mem_(mem), mapper_(mem, kern), tables_(std::move(tables)), allowUnchecked_(allowUnchecked) {}
+      : mem_(mem), mapper_(mem, kern), tables_(std::move(tables)), allowUnchecked_(allowUnchecked) {
+    // The hint controller starts in step with hintMode_ (Auto) and the default capabilities.
+    hintCtrl_.setMode(hintMode());
+    hintCtrl_.setCapabilities(0, HintCapabilities{true, PauseAction::None, false, false, std::string()});
+  }
   NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
       : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
   const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
@@ -85,16 +114,31 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // MetadataSink: the song shown under the channel name (takeover only).
   void onNowPlaying(const NowPlaying& np) override;
   StationTakeover::Status takeoverStatus() const { return tkStatus_; }
-  // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel
-  // (TriggerGesture). The handler runs on its own thread, never on the audio one.
+  // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel,
+  // Triangle play/pause (TriggerGesture). The handler runs on its own thread, never on the audio one.
   void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
-  // The trigger hint line (the game's button glyphs) under the song; off = plain text only.
-  void setHint(bool on) { hint_ = on; ++textGen_; }
-  bool hint() const { return hint_.load(); }
-  // The hint line: L2 / R2 skip; L2+R2 together = the next input (Spotify, music folders).
-  static constexpr const char* kHintSkip = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip";
-  static constexpr const char* kHintInputs = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   Both: Input";
-  static constexpr const char* kHintInputOnly = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Both: Input";  // nothing to skip
+  // Periodic housekeeping (~500 ms) on the input thread, never on the audio thread. Runs even
+  // without setOnInput and stops cleanly on stop().
+  void setOnTick(std::function<void()> cb) { onTick_ = std::move(cb); }
+  // The trigger hint line (the game's button glyphs) under the song: Off = none, Minimal = compact,
+  // Auto = expanded until the listener knows the controls, Always = expanded (RadioHintController).
+  // setHint(bool) keeps the old switch: on = Always, off = Off.
+  void setHintMode(HintMode m);
+  HintMode hintMode() const { return clampHintMode(hintMode_.load()); }
+  void setHint(bool on) { setHintMode(on ? HintMode::Always : HintMode::Off); }
+  bool hint() const { return hintMode() != HintMode::Off; }
+  // The hint line: Triangle play/pause, L2 or R2 skip; L2+R2 together = the next input (Spotify, music folders).
+  static constexpr const char* kHintSkip = "~INPUT_SCRIPT_LT~/~INPUT_SCRIPT_RT~ Skip";
+  static constexpr const char* kHintInputs = "~INPUT_SCRIPT_LT~/~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input";
+  static constexpr const char* kHintInputOnly = "~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input";  // nothing to skip
+  // Builds the wheel hint (the game's button glyphs) for a mode, via NativeWheelHintAdapter:
+  // Play/Pause (Triangle) on the left when pause != None, Skip (L2/R2) in the middle when
+  // skippable, and Input (L2+R2) on the right when multiInput (Minimal drops Input (L2+R2) when a
+  // Skip or Pause is shown; Off gives nothing). A non-empty hint file override applies as a
+  // complete replacement only while skippable (never resurrecting Skip on DLNA or idle Spotify).
+  static std::string buildHint(bool skippable, PauseAction pause, bool multiInput,
+                               const std::string& customMulti, const std::string& customSingle,
+                               HintMode mode = HintMode::Always);
   // Preview file: line 1 replaces the hint with several inputs, line 2 (optional) with one;
   // picked up within a second, shown at once in an open wheel (live label).
   static constexpr const char* kHintFile = "/data/radio305/wheel-hint.txt";
@@ -127,17 +171,17 @@ class NativeSink final : public PcmSink, public MetadataSink {
   void onCoverArt(const std::vector<uint8_t>& rgba) override;
   // A music folder's (or song's) picture, 128x128 RGBA; empty = our "no artwork" picture. Any thread.
   void setFolderPicture(const std::vector<uint8_t>& rgba);
-  // Channels behind the station (> 1 adds the L2+R2 hint to the station's text).
-  void setChannelCount(int n) { channels_ = n; ++textGen_; }
-  // Whether more than one input is enabled (> 1 adds the L2+R2 hint). Any thread: channels_
-  // and textGen_ are atomic, so the settings worker may call this directly.
-  void setMultiInput(bool on) { channels_ = on ? 2 : 1; ++textGen_; }
+  // Channels behind the station (> 1 adds the L2+R2 hint to the station's text). Any thread.
+  void setChannelCount(int n);
+  // Whether more than one input is enabled (> 1 adds the L2+R2 hint). Any thread: the settings
+  // worker may call this directly.
+  void setMultiInput(bool on);
   // Whether the input has something to skip (Spotify with nothing playing hasn't): the hint
-  // then only offers the input switch, or nothing with a single input.
-  void setSkippable(bool on) {
-    std::lock_guard<std::mutex> l(textMu_);
-    if (skippable_ != on) skippable_ = on, ++textGen_;
-  }
+  // then only offers the input switch, or nothing with a single input. Any thread.
+  void setSkippable(bool on);
+  // The Skip / Pause or Play hint state together. Any thread. Each change of the state goes to
+  // the hint controller (textMu_); textGen_ moves only when its line does.
+  void setControls(bool skippable, PauseAction pause);
   bool installed() const { return block_ != 0; }
   bool offAir() const { return offAir_; }
 
@@ -187,6 +231,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
     uint64_t bssEnd = 0, gotMprot = 0, gotErr = 0;
     uint64_t wheel = 0, callbacks = 0, currentTrack = 0, tCount = 0, tBitmap = 0, tPool = 0, tStride = 0;  // takeover
     uint64_t tuned = 0, textVtable = 0;
+    uint64_t listDirty = 0, reception = 0;  // radio_mgr.list_dirty (takeover), station.reception (geofence)
+    uint64_t vehVt = 0, vehEvict = 0, portVt = 0, portEvict = 0, evictSlot = 0;  // emitter vtables + eviction
+    uint64_t vehChecks[4] = {}, portChecks[4] = {};  // immutable slot values (module base + expected RVA)
     uint64_t pad0 = 0, padHeld = 0, cbVtable = 0;                                                         // input
     uint64_t events = 0;  // live label (optional)
     uint64_t ui = 0, uiCount = 0, iconBuckets = 0, iconCounts = 0, iconPages = 0, iconSlots = 0, iconVt = 0;  // icon (optional)
@@ -198,7 +245,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
   };
   void stepTakeover(double now);
   void pollInput(double now);
-  bool wheelOnOurs();
+  // The radio wheel is open: its station callback is registered (fills mgr, the radio manager,
+  // for wheelStationIsOurs; one read group). The tuned station is read only when this holds.
+  bool wheelCallbackOpen(uint64_t& mgr);
+  bool wheelStationIsOurs(uint64_t mgr);  // the tuned station is ours (after wheelCallbackOpen)
+  void syncText(double now);              // sink thread: pushes the text once it has settled
+  void applyCapsLocked();                 // textMu_ held: the hint controller's capabilities
   bool resolve();
   bool install(double now);
   bool isOurBlock(uint64_t b);  // our tag, or (a block from before the tag) our mixer state
@@ -212,6 +264,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   bool allowUnchecked_;
   SigValues sigs_;           // the chosen table
   std::string sigsOrigin_;   // its origin; empty until chosen
+  bool sigsHaveChecks_ = false;  // the chosen table carries live checks
   bool sigsRefused_ = false; // no table fits this game: never install
   bool chooseSigs();
   Addrs a_;
@@ -232,14 +285,16 @@ class NativeSink final : public PcmSink, public MetadataSink {
   uint64_t tkTextGen_ = 0;
   std::atomic<int> channels_{1};
   bool skippable_ = true;  // textMu_
+  PauseAction pauseAction_ = PauseAction::None;  // textMu_
   // input: polled from the sink thread, handled on inputThread_
   TriggerGesture gesture_;
   double nextPoll_ = 0;
   bool wasOpen_ = false;
   std::function<void(TriggerGesture::Event)> onInput_;
-  std::atomic<bool> hint_{true};
+  std::function<void()> onTick_;
+  std::atomic<int> hintMode_{int(HintMode::Auto)};  // a HintMode, clamped on read
+  RadioHintController hintCtrl_;                     // guarded by textMu_
   void checkHintFile(double now);
-  std::string hintOverride_[2];  // guarded by textMu_
   double nextHintCheck_ = 0;
   long long hintStamp_ = -1;
   std::atomic<int> liveLabel_{int(WheelRefresh::Mode::On)};
@@ -301,7 +356,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
   uint64_t block_ = 0, old_ = 0;
   int pid_ = -1;
   uint32_t w_ = 0, lastRpos_ = 0, lastCalls_ = 0, lastTick_ = 0;
+  uint32_t lastOffAirTicks_ = 0;  // MixerState::ticks when offAir_ was entered
   bool behind_ = false;  // another hook in slot 0 calls us
+  uint8_t targetMisses_ = 0;  // consecutive 1 s checks without our station in the list (reset in install())
   double nextStats_ = 0, nextSummary_ = 0;
   void meter(const int16_t* s, size_t frames, double now);
   double lvSum_ = 0, lvAvg_ = -999, lvMin_ = 999, lvMax_ = -999, lvNextLog_ = 0;

@@ -8,8 +8,8 @@
 //
 // What the Spotify input shows follows what Spotify can do right now (showSpotify): the song
 // (name "Spotify (paused)" while paused), or, with nothing to play, a status line ("Starting...",
-// "Offline", "Not signed in", "Nothing playing" + how to connect) with the idle picture and no
-// Skip hint.
+// "Offline", "Not signed in", "Spotify stalled", "Nothing playing" + how to connect) with the idle
+// picture and no Skip hint.
 //
 // The DLNA input (opt-in) follows the same shape through showDlna, fed by onDlnaState /
 // onDlnaCover from whoever feeds the renderer. This class stays decoupled from the DLNA
@@ -52,6 +52,16 @@ class StationSwitch final : public Controllable {
     // each song's own embedded cover, or the folder's picture again for a song without one
     std::function<void(const std::vector<uint8_t>&)> folderPicture;
     std::function<void(bool)> setSkippable;  // false: nothing to skip (the Skip hint goes)
+    // The wheel's skip and Triangle pause hints together. Overrides, or setControlsFn when the display
+    // is a plain struct of callbacks; neither set: the skip part goes to setSkippable.
+    // Note: StationSwitch keeps its Display by value, so a derived override is sliced away there.
+    std::function<void(bool, PauseAction)> setControlsFn;
+    virtual void setControls(bool skippable, PauseAction pause) {
+      if (setControlsFn)
+        setControlsFn(skippable, pause);
+      else if (setSkippable)
+        setSkippable(skippable);
+    }
   };
   // What the DLNA renderer is doing right now, as far as the wheel shows.
   struct DlnaInfo {
@@ -103,7 +113,8 @@ class StationSwitch final : public Controllable {
   // The AirPlay receiver's controls (next/previous/pause go to the sender), its active flag
   // (receives true exactly while an AirPlay folder is current), and the name shown in
   // "pick ..." while waiting. Pass nullptr, nullptr to unbind (before the receiver is destroyed).
-  // Set before start(), like setDlna; may also be called live.
+  // A different receiver (or none) inherits neither the listener's AirPlay hold nor the last one's
+  // state. Set before start(), like setDlna; may also be called live.
   void setAirPlay(Controllable* control, std::function<void(bool)> setActive,
                   std::string displayName = "AirPlay");
   void onAirPlayState(const AirPlayInfo& info);                 // the receiver's playback state
@@ -114,8 +125,9 @@ class StationSwitch final : public Controllable {
   }
   // Give this to the Spotify side instead of the real sinks.
   MetadataSink& spotifyMeta() { return spotifyMeta_; }
-  // FilePlayer's track callback.
-  void onFileTrack(const NowPlaying& np);
+  // FilePlayer's track callback. folder: the FilePlayer's folder index for this song (-1 = not
+  // known); a song from a folder that is no longer current is dropped.
+  void onFileTrack(const NowPlaying& np, int folder = -1);
 
   // Thread-safety: the public calls below may be made from any thread (the wheel, the settings
   // worker, the receivers' sessions). Lock order: ctlMx_, then mx_; the AirPlay receiver is
@@ -150,6 +162,15 @@ class StationSwitch final : public Controllable {
   void next() override;
   void previous() override;
   void setPaused(bool p) override;
+  // Triangle: pauses or resumes the tuned input only. Spotify: its own pause (the Soloist echo confirms
+  // it); Local, DLNA, AirPlay: a hold in that input's own flag. Triangle never writes the wheel's pause
+  // (userPaused_), so while the wheel's pause is on, Triangle cannot release it. Silent idle: no-op.
+  void togglePaused() override;
+  // Tests: the clock behind the Spotify pending pause (ms). Default: the steady clock.
+  void setClockForTest(std::function<int64_t()> clockMs);
+  // Expires an unconfirmed Spotify Triangle intent that has run out and repaints Spotify's own state. No
+  // Soloist event is needed, so a caller on a timer can call it at any rate.
+  void reconcilePending();
 
  private:
   class SpotifyMeta final : public MetadataSink {
@@ -167,6 +188,15 @@ class StationSwitch final : public Controllable {
   void showSpotify(bool force);  // mx_ held, the Spotify input on
   void showDlna(bool force);     // mx_ held, the DLNA input on
   void showAirPlay(bool force);  // mx_ held, the AirPlay input on
+  // mx_ held: the Local (Files) input's name, pause hint and, when repaintCover, its cached song.
+  void showLocal(bool repaintCover);
+  // mx_ held: Spotify's playing state as the wheel shows it, including a pending Triangle intent.
+  // Clears an expired intent.
+  bool spotifyEffectivePlayingLocked(int64_t now);
+  int64_t nowLocked() const;  // mx_ held: the clock (setClockForTest, else steady)
+  // mx_ held: the Triangle toggle for the tuned input. True when the caller must flush after releasing
+  // mx_ (a pause of DLNA or AirPlay).
+  bool togglePausedLocked();
   // The *Locked bodies of the public calls: mx_ held, ctlMx_ held by the caller. AirPlay pauses
   // they need are queued in airPlayQueue_ and drained by the caller after mx_ is released.
   void startLocked(int k);
@@ -220,7 +250,7 @@ class StationSwitch final : public Controllable {
   bool resumeAirPlay_ = false;             // mx_: we paused the sender on the way out; resume on return
   std::vector<bool> airPlayQueue_;         // mx_: setPaused values for airPlay_, sent after mx_ is released
   std::atomic<bool>* netMuted_ = nullptr;
-  bool userPaused_ = false;      // setPaused(true)
+  bool userPaused_ = false;      // setPaused(true); written only by setPaused
   bool spotifyPlaying_ = false;  // Soloist's last playback_state
   bool resumeSpotify_ = false;   // we paused it when leaving folder 0
   bool haveSpotifyNp_ = false;
@@ -230,6 +260,22 @@ class StationSwitch final : public Controllable {
   std::string connectHint_ = "Pick this console in Spotify";
   std::string shownName_, shownText_;    // what showSpotify last sent (sent again only on a change)
   int shownPic_ = 0;                     // 0 none yet, 1 the idle picture, 2 album art
+  // Triangle pauses, each held by its own input (never written into userPaused_).
+  bool localPaused_ = false;             // the Local (Files) input
+  bool dlnaLocalPaused_ = false;         // the DLNA input
+  bool airPlayLocalPaused_ = false;      // the AirPlay input; outlives the sender, cleared on unbind
+  // A Spotify pause or play asked for by Triangle, shown until Soloist's echo confirms it (or it expires).
+  struct PendingSpotifyPause {
+    bool active = false;
+    bool wantPaused = false;
+    int64_t atMs = 0;
+  };
+  PendingSpotifyPause spotifyPending_;
+  static constexpr int64_t kSpotifyPendingMs = 3000;
+  std::function<int64_t()> clockMs_;     // null: the steady clock
+  NowPlaying localNp_;                   // the last song of the Local input ...
+  bool haveLocalNp_ = false;             // ... whether it has a title ...
+  int localNpFolder_ = -1;               // ... and the folder it belongs to
 
   std::mutex artMx_;  // taken after mx_ when both are needed
   std::condition_variable artCv_;

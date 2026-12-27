@@ -312,7 +312,7 @@ static void testSwitch(const std::string& r) {
   sw.next();
   CHECK(sp.nexts == 1);
 
-  // L3 -> folder 2: Spotify pauses, its audio is muted, the folder's first song plays.
+  // select folder 2: Spotify pauses, its audio is muted, the folder's first song plays.
   sw.selectFolder(2);
   CHECK(sp.pauses == 1);
   CHECK(muted);
@@ -1597,6 +1597,755 @@ static void testAirPlayGain(const std::string& r) {
   CHECK(sw.folder() == 0 && boost == 7.0f);
 }
 
+// ---- Triangle play/pause (StationSwitch::togglePaused): each input holds its own pause ----
+
+// Triangle on the Local (Files) input: its audio is held and the wheel says Play; the wheel's own
+// resume does not release the hold; L2+R2 away and back keeps it held and shows the Local song
+// again; L2+R2 to Spotify resumes Spotify, which only the leave had paused.
+static void testLocalPause(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local (a.mp3), 2 Chill (b.flac, c.ogg)
+  CHECK(lib.folders().size() == 3);
+  if (lib.folders().size() != 3) return;
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> running{true}, muted{false};
+  StationSwitch* swp = nullptr;
+  FilePlayer files(lib, [&](const NowPlaying& np) {
+    if (swp) swp->onFileTrack(np);
+  });
+  std::string name;
+  PauseAction pa = PauseAction::None;
+  bool skippable = false;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool s, PauseAction p) {
+    skippable = s;
+    pa = p;
+  };
+  RecSpotify sp;
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  swp = &sw;
+  sw.setSpotify(&sp, &muted);
+  sw.spotifyMeta().onNowPlaying({"Spotify Song", "Spotify Artist", "", "", "spotify:track:1", 0});
+  sw.spotifyMeta().onPlaybackState(true);
+  sw.start(0);
+  std::thread ft([&] { files.run(pipe, running); });
+
+  sw.nextFolder();  // -> Local: Spotify pauses for it
+  CHECK(sw.folder() == 1 && sp.pauses == 1 && muted);
+  CHECK(waitFor([&] { return out.last().title == "Sine Song"; }));
+  CHECK(name == "Local" && skippable && pa == PauseAction::Pause);
+
+  sw.togglePaused();  // Triangle: the Local input is held, Spotify is not touched
+  CHECK(name == "Local (paused)" && skippable && pa == PauseAction::Play);
+  CHECK(sp.pauses == 1 && sp.plays == 0);
+
+  // The wheel's resume does not release the Triangle hold of this input.
+  sw.setPaused(false);
+  CHECK(name == "Local (paused)" && pa == PauseAction::Play);
+
+  // L2+R2 away: the Files input stays held in the next folder; Spotify is not paused again.
+  sw.nextFolder();  // -> Chill
+  CHECK(sw.folder() == 2 && name == "Chill|Vibes (paused)" && sp.pauses == 1);
+  CHECK(waitFor([&] { return out.last().title == "Flac Title"; }));
+
+  // L2+R2 to Spotify resumes it: the pause was the leave's, not the listener's on Spotify.
+  sw.nextFolder();  // -> Spotify (wraps)
+  CHECK(sw.folder() == 0 && sp.plays == 1 && !muted && out.last().title == "Spotify Song");
+
+  // Back on Local: still held, and its own song shows, not the Spotify one.
+  sw.selectFolder(1);
+  CHECK(sw.folder() == 1 && name == "Local (paused)");
+  CHECK(waitFor([&] { return out.last().title == "Sine Song"; }));
+  CHECK(out.last().title != "Spotify Song" && pa == PauseAction::Play);
+
+  sw.togglePaused();  // Triangle again: the Local input plays
+  CHECK(name == "Local" && pa == PauseAction::Pause && skippable);
+  CHECK(sp.plays == 1);
+
+  running = false;
+  ft.join();
+}
+
+// Next and Prev while the Local input is held: the wheel moves to the other song and nothing is
+// played (the pipeline gets no audio); resuming plays the song that is shown.
+static void testLocalPauseSkip(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local, 2 Chill (b.flac "Flac Title", c.ogg "Ogg Title")
+  CHECK(lib.folders().size() == 3);
+  if (lib.folders().size() != 3) return;
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> running{true};
+  StationSwitch* swp = nullptr;
+  FilePlayer files(lib, [&](const NowPlaying& np) {
+    if (swp) swp->onFileTrack(np);
+  });
+  std::string name;
+  PauseAction pa = PauseAction::None;
+  bool skippable = false;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool s, PauseAction p) {
+    skippable = s;
+    pa = p;
+  };
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  swp = &sw;
+  sw.start(2);  // Chill
+  std::thread ft([&] { files.run(pipe, running); });
+  std::atomic<uint64_t> pulled{0};
+  std::thread consumer([&] {  // the game pulling audio
+    std::vector<int16_t> buf(960 * 2);
+    while (running) {
+      pulled += pipe.pullAvailable(buf.data(), 960);
+      std::this_thread::sleep_for(5ms);
+    }
+  });
+  CHECK(waitFor([&] { return out.last().title == "Flac Title"; }));
+  CHECK(waitFor([&] { return pulled > 9600; }));  // it plays
+
+  sw.togglePaused();
+  CHECK(name == "Chill|Vibes (paused)" && pa == PauseAction::Play && skippable);
+  std::this_thread::sleep_for(1500ms);  // what was buffered drains
+  const uint64_t held = pulled;
+  std::this_thread::sleep_for(400ms);
+  CHECK(pulled == held);  // no audio while held
+
+  // Next while held: the next song shows, still held, and still no audio.
+  sw.next();
+  CHECK(waitFor([&] { return out.last().title == "Ogg Title"; }));
+  CHECK(name == "Chill|Vibes (paused)" && pa == PauseAction::Play);
+  std::this_thread::sleep_for(1500ms);
+  const uint64_t held2 = pulled;
+  std::this_thread::sleep_for(400ms);
+  CHECK(pulled == held2);
+
+  // Prev while held: back to the first song, still held.
+  sw.previous();
+  CHECK(waitFor([&] { return out.last().title == "Flac Title"; }));
+  CHECK(name == "Chill|Vibes (paused)" && pa == PauseAction::Play);
+
+  // Resume: the song on the wheel plays.
+  const uint64_t held3 = pulled;
+  sw.togglePaused();
+  CHECK(name == "Chill|Vibes" && pa == PauseAction::Pause);
+  CHECK(waitFor([&] { return pulled > held3 + 9600; }));
+
+  running = false;
+  ft.join();
+  consumer.join();
+}
+
+// Triangle on Spotify: a tap asks Soloist for the opposite state at once and the wheel shows it;
+// Soloist's echo settles it, and an intent without an echo runs out after kSpotifyPendingMs.
+// A confirmed pause flushes. Triangle with Spotify pausing and leaving at once does not arm the resume.
+// Spotify offline, stalled or with nothing loaded: Triangle does nothing.
+static void testSpotifyPauseToggle(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local, 2 Chill
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false};
+  std::atomic<int64_t> fakeNow{1000};
+  std::string name;
+  PauseAction pa = PauseAction::None;
+  bool skippable = false;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool s, PauseAction p) {
+    skippable = s;
+    pa = p;
+  };
+  FilePlayer files(lib, nullptr);
+  RecSpotify sp;
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  sw.setSpotify(&sp, &muted);
+  sw.setClockForTest([&] { return fakeNow.load(); });
+  sw.start(0);
+  MetadataSink& m = sw.spotifyMeta();
+  m.onLink(SourceLink::Ready);
+  m.onNowPlaying({"Song", "Artist", "", "", "spotify:track:1", 0});
+  m.onPlaybackState(true);
+  CHECK(name == "Spotify" && skippable && pa == PauseAction::Pause);
+
+  // Rapid double tap before the echo: pause, then play, each shown at once.
+  sw.togglePaused();
+  CHECK(sp.pauses == 1 && name == "Spotify (paused)" && pa == PauseAction::Play);
+  sw.togglePaused();
+  CHECK(sp.plays == 1 && name == "Spotify" && pa == PauseAction::Pause);
+  m.onPlaybackState(true);  // Soloist confirms the last intent
+  CHECK(name == "Spotify" && sp.pauses == 1 && sp.plays == 1);
+
+  // An intent with no echo runs out after kSpotifyPendingMs (3000 ms).
+  fakeNow = 5000;
+  sw.togglePaused();  // pause, pending from 5000
+  CHECK(sp.pauses == 2 && name == "Spotify (paused)");
+  fakeNow = 5000 + 2999;
+  m.onNowPlaying({"Song", "Artist", "", "", "spotify:track:1", 0});  // still pending
+  CHECK(name == "Spotify (paused)");
+  fakeNow = 5000 + 3000;
+  m.onNowPlaying({"Song", "Artist", "", "", "spotify:track:1", 0});  // expired: Soloist's state (playing)
+  CHECK(name == "Spotify" && pa == PauseAction::Pause);
+
+  // A confirmed pause echo settles the intent and flushes what is left of Spotify's audio.
+  fakeNow = 9000;
+  sw.togglePaused();
+  CHECK(sp.pauses == 3);
+  const uint64_t flushBefore = pipe.flushGeneration();
+  m.onPlaybackState(false);
+  CHECK(pipe.flushGeneration() > flushBefore && name == "Spotify (paused)" && pa == PauseAction::Play);
+  sw.togglePaused();  // held by the echo: play
+  CHECK(sp.plays == 2 && name == "Spotify" && pa == PauseAction::Pause);
+  m.onPlaybackState(true);
+  CHECK(name == "Spotify");
+
+  // Triangle pause, then L2+R2 before the echo: the resume is not armed (no second pause, no resume).
+  sw.togglePaused();
+  const int pausesNow = sp.pauses;
+  sw.nextFolder();  // -> Local
+  CHECK(sw.folder() == 1 && sp.pauses == pausesNow);
+  sw.nextFolder();  // -> Chill
+  sw.nextFolder();  // -> Spotify (wraps)
+  CHECK(sw.folder() == 0 && sp.plays == 2);
+
+  // Offline, stalled, or nothing loaded: Triangle does nothing and offers no hint.
+  const int pauses0 = sp.pauses, plays0 = sp.plays;
+  m.onLink(SourceLink::Offline);
+  sw.togglePaused();
+  CHECK(name == "Spotify" && pa == PauseAction::None && !skippable);
+  m.onLink(SourceLink::Stalled);
+  sw.togglePaused();
+  m.onLink(SourceLink::Ready);
+  m.onNowPlaying(NowPlaying{});
+  sw.togglePaused();
+  CHECK(sp.pauses == pauses0 && sp.plays == plays0);
+  CHECK(name == "Spotify" && pa == PauseAction::None && !skippable);
+}
+
+// Triangle on AirPlay (over DACP): pauses and resumes the sender, flushes on the pause, resumes a
+// sender the phone paused, and does nothing without remote commands or while disconnected. A
+// disconnect keeps the listener's hold: the next sender comes back held, and Triangle releases it.
+static void testAirPlayTogglePause(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  CHECK(lib.addAirPlayFolder());   // 2 AirPlay
+  if (lib.folders().size() != 3) return;
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, airPlayOn{false};
+  std::string name;
+  PauseAction pa = PauseAction::None;
+  bool skippable = false;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool s, PauseAction p) {
+    skippable = s;
+    pa = p;
+  };
+  FilePlayer files(lib, nullptr);
+  RecSpotify sp, ap;
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  sw.setSpotify(&sp, &muted);
+  sw.setAirPlay(&ap, [&](bool on) { airPlayOn = on; });
+  sw.start(2);
+  CHECK(sw.folder() == 2 && airPlayOn);
+
+  StationSwitch::AirPlayInfo info;
+  info.connected = true;
+  info.playing = true;
+  info.title = "Song";
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay" && pa == PauseAction::Pause);
+
+  // Pause: the sender is paused, the wheel says Play, and the pipeline flushes.
+  const uint64_t flushBefore = pipe.flushGeneration();
+  sw.togglePaused();
+  CHECK(ap.pauses == 1 && sp.pauses == 0);
+  CHECK(name == "AirPlay (paused)" && pa == PauseAction::Play);
+  CHECK(pipe.flushGeneration() > flushBefore);
+
+  // Play: the sender resumes, and nothing is flushed.
+  const uint64_t flushPaused = pipe.flushGeneration();
+  sw.togglePaused();
+  CHECK(ap.plays == 1 && name == "AirPlay" && pa == PauseAction::Pause);
+  CHECK(pipe.flushGeneration() == flushPaused);
+
+  // The sender echoes a pause: Triangle resumes it.
+  sw.togglePaused();
+  CHECK(ap.pauses == 2);
+  info.paused = true;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay (paused)");
+  sw.togglePaused();
+  CHECK(ap.plays == 2);
+  info.paused = false;  // the sender's echo of the resume
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay" && pa == PauseAction::Pause);
+
+  // The phone stopped the sender (not playing): Triangle resumes it.
+  info.paused = false;
+  info.playing = false;
+  sw.onAirPlayState(info);
+  sw.togglePaused();
+  CHECK(ap.plays == 3);
+
+  // No remote commands, or disconnected: Triangle sends nothing.
+  info.playing = true;
+  info.canSkip = false;
+  sw.onAirPlayState(info);
+  const int pauses0 = ap.pauses, plays0 = ap.plays;
+  sw.togglePaused();
+  CHECK(ap.pauses == pauses0 && ap.plays == plays0);
+  info.canSkip = true;
+  info.connected = false;
+  sw.onAirPlayState(info);
+  sw.togglePaused();
+  CHECK(ap.pauses == pauses0 && ap.plays == plays0);
+
+  // The listener's hold outlives the sender: a disconnect shows "Waiting for AirPlay" with no hint,
+  // and the next sender comes back held (Play), so Triangle releases it.
+  info.connected = true;
+  info.playing = true;
+  info.paused = false;
+  sw.onAirPlayState(info);
+  sw.togglePaused();
+  CHECK(ap.pauses == pauses0 + 1 && name == "AirPlay (paused)");
+  info.connected = false;
+  info.playing = false;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay" && pa == PauseAction::None);
+  info.connected = true;
+  info.playing = true;
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay (paused)" && pa == PauseAction::Play);
+  sw.togglePaused();
+  CHECK(ap.plays == plays0 + 1 && name == "AirPlay" && pa == PauseAction::Pause);
+}
+
+// Triangle on DLNA: holds the renderer while the cast plays (Play on the wheel) and flushes on the hold.
+// A pause the caster made is not the listener's: no hint, and Triangle leaves it. A finished cast drops
+// the hold, so the next cast starts playing.
+static void testDlnaTogglePause(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local, 2 Chill
+  CHECK(lib.addDlnaFolder("DLNA"));  // 3 DLNA
+  if (lib.folders().size() != 4) return;
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false}, dlnaOn{false};
+  std::string name;
+  PauseAction pa = PauseAction::None;
+  bool skippable = true;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool s, PauseAction p) {
+    skippable = s;
+    pa = p;
+  };
+  FilePlayer files(lib, nullptr);
+  RecSpotify sp, dl;
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  sw.setSpotify(&sp, &muted);
+  sw.setDlna(&dl, [&](bool on) { dlnaOn = on; });
+  sw.start(3);
+  CHECK(sw.folder() == 3 && dlnaOn && !skippable && pa == PauseAction::None);
+  const int playsStart = dl.plays;  // entering applies the (unpaused) wheel state: one play
+
+  sw.onDlnaState({true, false, "Cast", "Artist"});
+  CHECK(name == "DLNA" && pa == PauseAction::Pause);
+
+  // Hold: the renderer is paused, the wheel says Play, and the pipeline flushes.
+  const uint64_t flushBefore = pipe.flushGeneration();
+  sw.togglePaused();
+  CHECK(dl.pauses == 1 && name == "DLNA (paused)" && pa == PauseAction::Play);
+  CHECK(pipe.flushGeneration() > flushBefore);
+
+  // Play: the renderer resumes.
+  sw.togglePaused();
+  CHECK(dl.plays == playsStart + 1 && name == "DLNA" && pa == PauseAction::Pause);
+
+  // The caster paused the cast itself: no hint, and Triangle does nothing.
+  sw.onDlnaState({false, true, "Cast", "Artist"});
+  CHECK(name == "DLNA (paused)" && pa == PauseAction::None);
+  const int pauses0 = dl.pauses, plays0 = dl.plays;
+  sw.togglePaused();
+  CHECK(dl.pauses == pauses0 && dl.plays == plays0);
+
+  // Playing again: Triangle holds it; the cast ends: the hold is dropped and the renderer resumed.
+  sw.onDlnaState({true, false, "Cast", "Artist"});
+  sw.togglePaused();
+  CHECK(dl.pauses == pauses0 + 1 && pa == PauseAction::Play);
+  const int plays1 = dl.plays;
+  sw.onDlnaState({false, false, "", ""});
+  CHECK(dl.plays == plays1 + 1);
+
+  // The next cast starts unheld: Triangle pauses it (not resumes).
+  sw.onDlnaState({true, false, "Next", "Artist"});
+  CHECK(name == "DLNA" && pa == PauseAction::Pause);
+  sw.togglePaused();
+  CHECK(dl.pauses == pauses0 + 2);
+}
+
+// With every input off, Triangle is a no-op: nothing is paused or played, and the wheel shows no hint.
+static void testTogglePausedSilentIdle(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local, 2 Chill
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false};
+  std::string name;
+  PauseAction pa = PauseAction::Pause;
+  bool skippable = true;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool s, PauseAction p) {
+    skippable = s;
+    pa = p;
+  };
+  FilePlayer files(lib, nullptr);
+  RecSpotify sp;
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  sw.setSpotify(&sp, &muted);
+  sw.start(0);  // Spotify, with nothing playing
+  sw.setInputEnabled(FolderKind::Spotify, false);  // -> Local
+  sw.setInputEnabled(FolderKind::Files, false);    // -> silent idle
+  CHECK(sw.folder() == -1 && name == "Radio 305" && !skippable && pa == PauseAction::None);
+  const int pauses = sp.pauses, plays = sp.plays;
+  sw.togglePaused();
+  CHECK(sw.folder() == -1 && sp.pauses == pauses && sp.plays == plays);
+  CHECK(name == "Radio 305" && !skippable && pa == PauseAction::None);
+}
+
+// ---- Post-review polish (Slice A): per-input holds, pending expiry, stale folders, display ----
+
+// The Triangle holds are each input's own: a Local hold taken while the wheel's pause is on writes
+// nothing to the wheel's pause, so a DLNA folder entered afterwards still starts held, and the
+// wheel's resume is what releases it.
+static void testUserPausedIsolation(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local (a.mp3), 2 Chill
+  CHECK(lib.addDlnaFolder("DLNA"));  // 3 DLNA
+  if (lib.folders().size() != 4) return;
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false};
+  std::string name;
+  PauseAction pa = PauseAction::None;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool, PauseAction p) { pa = p; };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  RecSpotify sp, dl;
+  sw.setSpotify(&sp, &muted);
+  sw.setDlna(&dl, [](bool) {});
+  sw.start(0);
+  sw.setPaused(true);  // the wheel's pause, on Spotify
+  CHECK(sp.pauses == 1);
+  sw.selectFolder(1);  // Local, with a song on the wheel
+  sw.onFileTrack({"Sine Song", "Test Artist", "", "", "", 0});
+  CHECK(name == "Local (paused)" && pa == PauseAction::Play);
+
+  // Triangle with the wheel's pause on: Local's own flag is the only one it touches, and the wheel's
+  // pause still holds, so nothing visible changes.
+  sw.togglePaused();
+  CHECK(name == "Local (paused)" && pa == PauseAction::Play);
+
+  // Away and into DLNA: the wheel's pause came along, so the renderer is entered paused.
+  sw.nextFolder();  // -> Chill
+  sw.nextFolder();  // -> DLNA
+  CHECK(sw.folder() == 3 && dl.pauses == 1 && dl.plays == 0);
+
+  // The wheel's resume is what releases it.
+  sw.setPaused(false);
+  CHECK(dl.plays == 1);
+}
+
+// Spotify's pending Triangle intent: reconcilePending() expires an unconfirmed one with no Soloist event
+// and repaints; it survives leaving and re-entering Spotify until it runs out; a late "paused" echo
+// of a pause-then-play double tap does not flush, while a confirmed pause does.
+static void testSpotifyPendingExpiry(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local, 2 Chill
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false};
+  std::atomic<int64_t> fakeNow{1000};
+  std::string name;
+  PauseAction pa = PauseAction::None;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool, PauseAction p) { pa = p; };
+  FilePlayer files(lib, nullptr);
+  RecSpotify sp;
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  sw.setSpotify(&sp, &muted);
+  sw.setClockForTest([&] { return fakeNow.load(); });
+  sw.start(0);
+  MetadataSink& m = sw.spotifyMeta();
+  m.onLink(SourceLink::Ready);
+  m.onNowPlaying({"Song", "Artist", "", "", "spotify:track:1", 0});
+  m.onPlaybackState(true);
+  CHECK(name == "Spotify" && pa == PauseAction::Pause);
+
+  // 1. A Triangle pause at t=1000 is pending. Before it runs out, reconcilePending() changes nothing.
+  sw.togglePaused();
+  CHECK(sp.pauses == 1 && name == "Spotify (paused)" && pa == PauseAction::Play);
+  fakeNow = 1000 + 2999;
+  sw.reconcilePending();
+  CHECK(name == "Spotify (paused)" && pa == PauseAction::Play);
+
+  // 2. It runs out with no Soloist event at all: reconcilePending repaints Soloist's own state.
+  fakeNow = 1000 + 3000;
+  sw.reconcilePending();
+  CHECK(name == "Spotify" && pa == PauseAction::Pause);
+  const size_t sent = out.npCount();
+  sw.reconcilePending();  // nothing pending: nothing sent
+  CHECK(name == "Spotify" && out.npCount() == sent);
+
+  // 3. A pending intent survives leaving Spotify and coming back, until it is confirmed or runs out.
+  fakeNow = 5000;
+  sw.togglePaused();  // pending pause at 5000
+  CHECK(sp.pauses == 2 && name == "Spotify (paused)");
+  sw.nextFolder();  // -> Local: no resume is armed for the pending pause
+  CHECK(sw.folder() == 1 && sp.pauses == 2 && sp.plays == 0);
+  fakeNow = 6000;
+  sw.selectFolder(0);  // back to Spotify one second on: the intent still stands
+  CHECK(sw.folder() == 0 && sp.plays == 0 && name == "Spotify (paused)" && pa == PauseAction::Play);
+  m.onPlaybackState(false);  // Soloist's echo confirms it
+
+  // 4. Pause-then-play double tap: the late "paused" echo of the first tap does not flush, and the
+  // play intent still shows; a confirmed pause (no double tap) does flush.
+  m.onPlaybackState(true);
+  sw.togglePaused();  // pending pause
+  sw.togglePaused();  // pending play, before any echo
+  const uint64_t flushBefore = pipe.flushGeneration();
+  m.onPlaybackState(false);  // the late "paused" echo of the first tap
+  CHECK(pipe.flushGeneration() == flushBefore);
+  CHECK(name == "Spotify" && pa == PauseAction::Pause);
+  m.onPlaybackState(true);  // the play echo settles it
+  CHECK(name == "Spotify" && pa == PauseAction::Pause);
+  sw.togglePaused();  // a pause, then its echo
+  const uint64_t flushPause = pipe.flushGeneration();
+  m.onPlaybackState(false);
+  CHECK(pipe.flushGeneration() > flushPause && name == "Spotify (paused)");
+}
+
+// A track announced by a Files folder that is no longer current is dropped: it neither replaces
+// the current folder's song on the wheel nor the song cached for that folder.
+static void testStaleFileTrack(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local, 2 Chill
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, {}, {}, "");
+  RecSpotify sp;
+  std::atomic<bool> muted{false};
+  sw.setSpotify(&sp, &muted);
+  sw.start(2);  // Chill
+  sw.onFileTrack({"Good Song", "Good Artist", "", "", "", 0}, 2);  // the current folder: accepted
+  CHECK(out.last().title == "Good Song");
+  const size_t before = out.npCount();
+  sw.onFileTrack({"Stale Song", "Stale Artist", "", "", "", 0}, 1);  // Local: no longer current
+  CHECK(out.npCount() == before && out.last().title == "Good Song");
+  sw.selectFolder(0);
+  sw.selectFolder(2);  // back on Chill: its own song again, not the stale one
+  CHECK(sw.folder() == 2 && out.last().title == "Good Song" && out.last().artist == "Good Artist");
+  sw.onFileTrack({"Next Song", "", "", "", "", 0}, 2);  // the current folder's song is accepted
+  CHECK(out.last().title == "Next Song");
+}
+
+// setOnTrackFolder: each song comes with its folder index, and the plain callback is not used
+// while the folder callback is set.
+static void testFilePlayerFolderCallback(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 2 Chill: b.flac, c.ogg
+  PcmPipeline pipe(48000, {48000, 2});
+  std::atomic<bool> running{true};
+  std::atomic<int> folderSeen{-1};
+  std::atomic<int> plainCalls{0};
+  FilePlayer files(lib, [&](const NowPlaying&) { ++plainCalls; });
+  files.setOnTrackFolder([&](int f, const NowPlaying& np) {
+    if (!np.title.empty()) folderSeen = f;
+  });
+  files.activate(2);
+  std::thread ft([&] { files.run(pipe, running); });
+  CHECK(waitFor([&] { return folderSeen.load() == 2; }));
+  CHECK(plainCalls == 0);
+  running = false;
+  ft.join();
+}
+
+// Skip is flushed on the paused skip too (pre-skip audio never plays on resume). togglePaused()
+// itself flushes nothing; next() while held does.
+static void testLocalPausedSkipFlush(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 2 Chill: b.flac "Flac Title", c.ogg "Ogg Title"
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> running{true};
+  StationSwitch* swp = nullptr;
+  FilePlayer files(lib, [&](const NowPlaying& np) {
+    if (swp) swp->onFileTrack(np);
+  });
+  StationSwitch sw(lib, files, pipe, {&out}, {}, {}, "");
+  swp = &sw;
+  sw.start(2);
+  std::thread ft([&] { files.run(pipe, running); });
+  CHECK(waitFor([&] { return !out.last().title.empty(); }));
+  const uint64_t g0 = pipe.flushGeneration();
+  sw.togglePaused();
+  CHECK(pipe.flushGeneration() == g0);
+  std::this_thread::sleep_for(100ms);
+  const std::string before = out.last().title;
+  const uint64_t g1 = pipe.flushGeneration();
+  CHECK(g1 == g0);
+  sw.next();  // the skip while held
+  CHECK(waitFor([&] { const auto t = out.last().title; return !t.empty() && t != before; }));
+  CHECK(pipe.flushGeneration() > g1);
+  running = false;
+  ft.join();
+}
+
+// The Local input's name is sent only when it changes (a song change never resends it), and Skip
+// is offered on a Files folder with songs before its first song is announced.
+static void testLocalDisplayPolish(const std::string& r) {
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local (a.mp3)
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  int nameSends = 0;
+  std::string name;
+  PauseAction pa = PauseAction::Pause;
+  bool skippable = false;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) {
+    name = n;
+    ++nameSends;
+  };
+  d.setControlsFn = [&](bool s, PauseAction p) {
+    skippable = s;
+    pa = p;
+  };
+  FilePlayer files(lib, nullptr);
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  RecSpotify sp;
+  std::atomic<bool> muted{false};
+  sw.setSpotify(&sp, &muted);
+  sw.start(1);
+  CHECK(name == "Local" && skippable && pa == PauseAction::None);  // no song yet: Skip on, no Triangle
+  const int sendsAfterEntry = nameSends;
+  sw.onFileTrack({"Sine Song", "Test Artist", "", "", "", 0}, 1);
+  sw.onFileTrack({"Sine Song", "Test Artist", "", "", "", 0}, 1);
+  CHECK(nameSends == sendsAfterEntry);  // repeated songs: the name is not sent again
+  CHECK(name == "Local" && skippable && pa == PauseAction::Pause);
+}
+
+// The AirPlay hold is the listener's and outlives the sender. A disconnected receiver always reads
+// "Waiting for AirPlay" with no Triangle hint, even while the fake sender keeps its pause across the
+// disconnect. A reconnect without DACP (canSkip false) comes back held (Play), and Triangle releases the
+// listener's hold with no DACP needed. Unbinding clears the hold and the receiver's state; a new
+// receiver starts unheld.
+static void testAirPlayHoldAcrossDisconnect() {
+  char tmpl[] = "/tmp/sr_airplay_hold_XXXXXX";
+  const std::string root = mkdtemp(tmpl);
+  const std::string r = root + "/radio";
+  mkdir(r.c_str(), 0777);
+  copyFile(g_assets + "/a.mp3", r + "/a.mp3");  // songs right in radio/: the Local input
+
+  MusicLibrary lib;
+  lib.scan(r, {}, "Spotify", {});  // 0 Spotify, 1 Local
+  CHECK(lib.addAirPlayFolder());   // 2 AirPlay
+  if (lib.folders().size() != 3) {
+    std::system(("rm -rf '" + root + "'").c_str());
+    return;
+  }
+
+  PcmPipeline pipe(48000, {48000, 2});
+  RecMeta out;
+  std::atomic<bool> muted{false};
+  std::string name;
+  PauseAction pa = PauseAction::None;
+  bool skippable = false;
+  StationSwitch::Display d;
+  d.setName = [&](const std::string& n) { name = n; };
+  d.setControlsFn = [&](bool s, PauseAction p) {
+    skippable = s;
+    pa = p;
+  };
+  FilePlayer files(lib, nullptr);
+  RecSpotify sp, ap, ap2;
+  StationSwitch sw(lib, files, pipe, {&out}, std::move(d), {}, "");
+  sw.setSpotify(&sp, &muted);
+  sw.setAirPlay(&ap, [](bool) {});
+  sw.start(2);
+
+  StationSwitch::AirPlayInfo info;
+  info.connected = true;
+  info.playing = true;
+  info.title = "Song";
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay" && pa == PauseAction::Pause && skippable);
+  sw.togglePaused();  // the listener's hold
+  CHECK(ap.pauses == 1 && name == "AirPlay (paused)" && pa == PauseAction::Play);
+
+  // The sender drops, still paused (the fake keeps its pause across the disconnect).
+  info.connected = false;
+  info.playing = false;
+  info.paused = true;
+  info.canSkip = false;
+  sw.onAirPlayState(info);
+  CHECK(out.last().title == "Waiting for AirPlay" && name == "AirPlay" && pa == PauseAction::None && !skippable);
+  CHECK(!out.lastPlayback());
+
+  // Back without DACP, still paused by the sender: the hold is shown, so Play.
+  info.connected = true;
+  info.playing = true;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay (paused)" && pa == PauseAction::Play && !out.lastPlayback());
+
+  // Triangle releases the listener's hold; that needs no DACP. The sender's own pause still holds.
+  sw.togglePaused();
+  CHECK(ap.plays == 1 && ap.pauses == 1);
+  CHECK(name == "AirPlay (paused)" && pa == PauseAction::Play);
+  info.paused = false;  // the phone resumes it
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay" && pa == PauseAction::None && out.lastPlayback());
+
+  // With DACP up, a new hold is taken and released as usual.
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay" && pa == PauseAction::Pause);
+  sw.togglePaused();
+  CHECK(ap.pauses == 2 && name == "AirPlay (paused)" && pa == PauseAction::Play);
+
+  // Unbinding clears the hold and the receiver's state: the wheel reads "Waiting for AirPlay", and
+  // nothing reaches the old receiver.
+  sw.setAirPlay(nullptr, nullptr);
+  CHECK(out.last().title == "Waiting for AirPlay" && name == "AirPlay" && pa == PauseAction::None);
+  sw.togglePaused();
+  sw.setPaused(false);
+  CHECK(ap.pauses == 2 && ap.plays == 1 && ap.nexts == 0);
+
+  // A new receiver starts unheld: its sender's play shows plainly, and Triangle pauses it.
+  sw.setAirPlay(&ap2, [](bool) {});
+  info.paused = false;
+  info.playing = true;
+  info.canSkip = true;
+  sw.onAirPlayState(info);
+  CHECK(name == "AirPlay" && pa == PauseAction::Pause);
+  sw.togglePaused();
+  CHECK(ap2.pauses == 1 && ap.pauses == 2 && name == "AirPlay (paused)");
+
+  std::system(("rm -rf '" + root + "'").c_str());
+}
+
 int main(int argc, char** argv) {
   g_assets = argc > 1 ? argv[1] : "tests/assets/music";
   testDecoders();
@@ -1622,6 +2371,19 @@ int main(int argc, char** argv) {
   testAirPlaySkipGate();
   testAirPlayPauseCarry();
   testAirPlayGain(r);
+  testLocalPause(r);
+  testLocalPauseSkip(r);
+  testSpotifyPauseToggle(r);
+  testAirPlayTogglePause(r);
+  testDlnaTogglePause(r);
+  testTogglePausedSilentIdle(r);
+  testUserPausedIsolation(r);
+  testSpotifyPendingExpiry(r);
+  testStaleFileTrack(r);
+  testFilePlayerFolderCallback(r);
+  testLocalDisplayPolish(r);
+  testLocalPausedSkipFlush(r);
+  testAirPlayHoldAcrossDisconnect();
   std::system(("rm -rf '" + r.substr(0, r.rfind('/')) + "'").c_str());
   if (g_fail) {
     std::fprintf(stderr, "%d check(s) failed\n", g_fail);

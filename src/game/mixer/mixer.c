@@ -57,6 +57,39 @@ struct St {
   float lastL, lastR; /* +0x94 +0x98 the last frame given out (the fade-out starts there) */
   u32 quiet;         /* +0x9C 1 = the last block was silence (the next audio fades in) */
 };
+_Static_assert(sizeof(struct St) == 0xA0, "St size");
+_Static_assert(__builtin_offsetof(struct St, old) == 0x00, "St.old");
+_Static_assert(__builtin_offsetof(struct St, mixer) == 0x08, "St.mixer");
+_Static_assert(__builtin_offsetof(struct St, engine) == 0x10, "St.engine");
+_Static_assert(__builtin_offsetof(struct St, poolOff) == 0x18, "St.poolOff");
+_Static_assert(__builtin_offsetof(struct St, tickOff) == 0x1C, "St.tickOff");
+_Static_assert(__builtin_offsetof(struct St, target) == 0x20, "St.target");
+_Static_assert(__builtin_offsetof(struct St, wpos) == 0x24, "St.wpos");
+_Static_assert(__builtin_offsetof(struct St, rpos) == 0x28, "St.rpos");
+_Static_assert(__builtin_offsetof(struct St, lastTick) == 0x2C, "St.lastTick");
+_Static_assert(__builtin_offsetof(struct St, gain) == 0x30, "St.gain");
+_Static_assert(__builtin_offsetof(struct St, calls) == 0x34, "St.calls");
+_Static_assert(__builtin_offsetof(struct St, hits) == 0x38, "St.hits");
+_Static_assert(__builtin_offsetof(struct St, ticks) == 0x3C, "St.ticks");
+_Static_assert(__builtin_offsetof(struct St, under) == 0x40, "St.under");
+_Static_assert(__builtin_offsetof(struct St, enabled) == 0x44, "St.enabled");
+_Static_assert(__builtin_offsetof(struct St, owner) == 0x48, "St.owner");
+_Static_assert(__builtin_offsetof(struct St, ownerTick) == 0x50, "St.ownerTick");
+_Static_assert(__builtin_offsetof(struct St, silenced) == 0x54, "St.silenced");
+_Static_assert(__builtin_offsetof(struct St, switches) == 0x58, "St.switches");
+_Static_assert(__builtin_offsetof(struct St, jobSeq) == 0x5C, "St.jobSeq");
+_Static_assert(__builtin_offsetof(struct St, jobSrc) == 0x60, "St.jobSrc");
+_Static_assert(__builtin_offsetof(struct St, jobDst) == 0x68, "St.jobDst");
+_Static_assert(__builtin_offsetof(struct St, jobSlot) == 0x70, "St.jobSlot");
+_Static_assert(__builtin_offsetof(struct St, jobTex) == 0x78, "St.jobTex");
+_Static_assert(__builtin_offsetof(struct St, jobLen) == 0x80, "St.jobLen");
+_Static_assert(__builtin_offsetof(struct St, jobDone) == 0x84, "St.jobDone");
+_Static_assert(__builtin_offsetof(struct St, jobOk) == 0x88, "St.jobOk");
+_Static_assert(__builtin_offsetof(struct St, jobRefused) == 0x8C, "St.jobRefused");
+_Static_assert(__builtin_offsetof(struct St, jobBusy) == 0x90, "St.jobBusy");
+_Static_assert(__builtin_offsetof(struct St, lastL) == 0x94, "St.lastL");
+_Static_assert(__builtin_offsetof(struct St, lastR) == 0x98, "St.lastR");
+_Static_assert(__builtin_offsetof(struct St, quiet) == 0x9C, "St.quiet");
 #define RING 16384u /* frames, power of two */
 
 extern struct St st __attribute__((visibility("hidden")));

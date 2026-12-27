@@ -4,6 +4,7 @@
 // Small network helpers for the console (no libc resolver there): TCP connect with a real
 // timeout, an A-record lookup against a given DNS server, and an HTTP GET that can do HTTPS
 // (mbedTLS, certificates checked against a CA bundle) and follow redirects.
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -15,6 +16,11 @@ uint32_t rnd32();
 // Connected TCP socket or -1 (errno set); connect is bounded by timeoutMs.
 int tcpConnect(uint32_t ipv4 /* network order */, uint16_t port, int timeoutMs);
 bool sendAll(int fd, const void* p, size_t n);
+// Sends exactly n bytes under one absolute monotonic deadline (timeoutMs total). Waits with
+// poll(POLLOUT) between MSG_DONTWAIT sends, retries EINTR, and returns false on timeout/error.
+// When `running` is non-null and turns false, gives up promptly (poll slices are bounded).
+bool sendAllBounded(int fd, const void* p, size_t n, uint32_t timeoutMs,
+                    const std::atomic<bool>* running = nullptr);
 // A-record lookup against `server` (IPv4 string): every address, empty on failure.
 std::vector<uint32_t> dnsAll(const std::string& server, const std::string& name);
 uint32_t dnsA(const std::string& server, const std::string& name);

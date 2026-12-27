@@ -91,7 +91,7 @@ int32_t SettingsMenu::valueOf(const SettingsValues& v, RowKind kind) {
     case RowKind::AirPlayInput: return v.airplayInput ? 1 : 0;
     case RowKind::CoverSource: return v.coverSource;
     case RowKind::WheelIcon: return v.wheelIcon ? 1 : 0;
-    case RowKind::WheelHint: return v.wheelHint ? 1 : 0;
+    case RowKind::WheelHint: return v.wheelHint;
     case RowKind::LiveLabel: return v.liveLabel;
   }
   return 0;
@@ -109,7 +109,7 @@ void SettingsMenu::assignValue(SettingsValues& v, RowKind kind, int32_t value) {
     case RowKind::AirPlayInput: v.airplayInput = value != 0; break;
     case RowKind::CoverSource: v.coverSource = int32_t(value); break;
     case RowKind::WheelIcon: v.wheelIcon = value != 0; break;
-    case RowKind::WheelHint: v.wheelHint = value != 0; break;
+    case RowKind::WheelHint: v.wheelHint = int32_t(value); break;
     case RowKind::LiveLabel: v.liveLabel = int32_t(value); break;
   }
 }
@@ -145,8 +145,9 @@ SettingsMenu::SettingsMenu(GameMemory& mem, uint64_t blockBase, SettingsAddrs ad
                      SR_WIDGET_STEPPER, nextSortKey(), 0, 2, 1, joaat("R305_COVERS")});
   rows_.push_back({RowKind::WheelIcon, "Wheel Album Art", "Show album art on the radio wheel icon", SR_TYPE_BOOL,
                    SR_WIDGET_TOGGLE, nextSortKey(), 0, 1, 1, 0});
-  rows_.push_back({RowKind::WheelHint, "Wheel Button Hint", "Show the button hint under the song name", SR_TYPE_BOOL,
-                   SR_WIDGET_TOGGLE, nextSortKey(), 0, 1, 1, 0});
+  rows_.push_back({RowKind::WheelHint, "Wheel Button Hint",
+                   "Radio wheel button hints: 1=Off, 2=Minimal, 3=Auto, 4=Always", SR_TYPE_UINT32,
+                   SR_WIDGET_STEPPER, nextSortKey(), 0, 3, 1, joaat("R305_WHEELHINT")});
   rows_.push_back({RowKind::LiveLabel, "Live Label Mode",
                    "Update open radio wheel label live: 1=Off, 2=Watch, 3=Active", SR_TYPE_UINT32, SR_WIDGET_STEPPER,
                    nextSortKey(), 0, 2, 1, joaat("R305_LIVELABEL")});
@@ -305,6 +306,18 @@ bool SettingsMenu::install(bool sleepQuiesce) {
       return fail(Status::Refused, "settings text does not fit its table");
     strOff += texts[i].size() + 1;
   }
+  // Stepper aux hashes are looked up by the game too: they must not collide with a text
+  // hash or with each other, or a lookup could resolve to the wrong string.
+  for (const RowInfo& r : rows_) {
+    if (r.widgetAux == 0) continue;
+    for (uint32_t h : hashes)
+      if (h == r.widgetAux) return fail(Status::Refused, "settings aux hash collides");
+  }
+  for (size_t i = 0; i < rows_.size(); ++i) {
+    if (rows_[i].widgetAux == 0) continue;
+    for (size_t j = 0; j < i; ++j)
+      if (rows_[j].widgetAux == rows_[i].widgetAux) return fail(Status::Refused, "settings aux hash collides");
+  }
   if (texts.size() > size_t(SR_SETTINGS_MAX_TEXT))
     return fail(Status::Refused, "settings text does not fit its table");
 
@@ -425,6 +438,49 @@ bool SettingsMenu::install(bool sleepQuiesce) {
     }
   }
 
+  // Refusal helper for the reuse path: re-disable the stub, then fail.
+  auto failReuse = [&](const char* msg) {
+    if (!disableAndVerify()) logf("settings menu: could not re-disable stub after reuse failure");
+    return fail(Status::Refused, msg);
+  };
+  // Schema guard, on both paths. A live block from an older build can hold cached widgets for
+  // the same row index with other member/widget/range types. Once the Audio tab has populated
+  // (audioCalls > 0) those widgets are bound to the old types, so a changed row layout is refused,
+  // not rewritten. This also covers a clean remove() followed by a fresh install: remove() keeps
+  // magic and audioCalls in the block. Runs before any write on the !reusing path. Unreadable
+  // existing state is refused on both paths (fail closed: the guard cannot be checked).
+  {
+    SettingsShared oldShared{};
+    const bool readOld = mem_.read(dataVa, &oldShared, sizeof oldShared);
+    if (!readOld) {
+      if (reusing) return failReuse("reused settings state is unreadable");
+      return fail(Status::Refused, "existing settings state is unreadable");
+    }
+    if (oldShared.magic == SR_SETTINGS_MAGIC && oldShared.audioCalls > 0) {
+      bool compatible = oldShared.rowCount == shared.rowCount;
+      for (uint32_t i = 0; compatible && i < shared.rowCount && i < SR_SETTINGS_MAX_ROWS; ++i) {
+        const SettingsRowDesc& o = oldShared.rows[i];
+        const SettingsRowDesc& n = shared.rows[i];
+        compatible = o.titleHash == n.titleHash && o.sortKey == n.sortKey && o.memberType == n.memberType &&
+                     o.uMin == n.uMin && o.uMax == n.uMax && o.uStep == n.uStep &&
+                     o.sMin == n.sMin && o.sMax == n.sMax && o.sStep == n.sStep &&
+                     o.widget.kind == n.widget.kind && o.widget.aux == n.widget.aux;
+      }
+      if (!compatible) {
+        if (reusing)
+          return failReuse("reused settings block has incompatible row schema after Audio tab populated");
+        return fail(Status::Refused,
+                    "existing settings block has incompatible row schema after Audio tab populated");
+      }
+      if (!reusing) {
+        // A compatible clean reinstall rewrites the whole block: carry the populated marker over,
+        // so a later clean remove() + incompatible reinstall still hits this guard.
+        shared.audioCalls = oldShared.audioCalls;
+        seenAudioCalls_ = oldShared.audioCalls;
+      }
+    }
+  }
+
   // Stub, text, state (disabled) first; game code is patched only after read-backs.
   // On reuse the verified stub is already in place and is not rewritten.
   if (!reusing) {
@@ -454,10 +510,6 @@ bool SettingsMenu::install(bool sleepQuiesce) {
     // threads, so on reuse write and verify only the non-live slices.
     // With enabled==0 verified and live origTabEnumFn/origTextLookupFn/trampoline untouched,
     // leaving reused hooks in pure pass-through is safer than restoring orphaned rows from a dead session.
-    auto failReuse = [&](const char* msg) {
-      if (!disableAndVerify()) logf("settings menu: could not re-disable stub after reuse failure");
-      return fail(Status::Refused, msg);
-    };
     auto verifySlice = [&](std::size_t offset, std::size_t size) {
       const uint8_t* src = reinterpret_cast<const uint8_t*>(&shared) + offset;
       uint8_t back[sizeof(SettingsShared)] = {};

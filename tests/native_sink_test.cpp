@@ -24,6 +24,8 @@
 #include "game/game_kernel.hpp"
 #include "game/game_memory.hpp"
 #include "game/mixer/mixer_bin.h"
+#include "health_snapshot.hpp"
+#include "platform/platform.hpp"
 #include "sink/native_sink.hpp"
 
 using namespace sr;
@@ -74,6 +76,7 @@ class FakeGame final : public GameMemory {
     return pid_ > 0;
   }
   bool write(uint64_t va, const void* src, size_t n) override {
+    if (failWriteOnce.erase(va)) return false;  // an injected transient failure
     const auto* s = static_cast<const uint8_t*>(src);
     writeLog_.push_back({va, n, ++writeStep_});
     for (size_t i = 0; i < n; ++i) mem_[va + i] = s[i];
@@ -117,6 +120,7 @@ class FakeGame final : public GameMemory {
   int writeStep_ = 0;
   bool audioRuns = true;
   std::set<uint64_t> refuseMap;
+  std::set<uint64_t> failWriteOnce;  // addresses whose next write fails once
   uint64_t bootGap = 0;  // the window the slot was pointed at
   static bool isGap(uint64_t v) {
     for (int i = 0; i < NativeSink::kGapChoices; ++i)
@@ -147,6 +151,11 @@ static void setupGame(FakeGame& g, FakeKernel& k) {
   g.put<uint64_t>(st1 + 0x368, a1);
   g.put<uint32_t>(a1 + 8, 0xFD094486u);
   g.put<uint16_t>(st1 + 8, 52);
+  // Immutable emitter vtable slots the takeover's geofence checks match (see takeoverSigs).
+  for (int i = 0; i < 4; ++i) {
+    g.put<uint64_t>(B + 0xa350fa0 + uint64_t(i) * 8, B + 0x1715b40 + uint64_t(i) * 8);
+    g.put<uint64_t>(B + 0xa350d40 + uint64_t(i) * 8, B + 0x4514e80 + uint64_t(i) * 8);
+  }
 }
 
 static const char kSigs[] =
@@ -179,6 +188,107 @@ int main() {
   CHECK(config.set("net_bind", "not-an-address"));
   config.clamp();
   CHECK(config.netBind == "127.0.0.1");
+
+  // wheel hint combinations: Play/Pause (RUP), Skip (LT/RT), Input (LT+RT), and the wheel-hint.txt override
+  {
+    using sr::PauseAction;
+    const std::string pPause = "~INPUT_SCRIPT_RUP~ Pause", pPlay = "~INPUT_SCRIPT_RUP~ Play";
+    // skippable + pause/play, multi and single input
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "", "") ==
+          pPause + "   ~INPUT_SCRIPT_LT~/~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input");
+    CHECK(NativeSink::buildHint(true, PauseAction::Play, true, "", "") ==
+          pPlay + "   ~INPUT_SCRIPT_LT~/~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input");
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, false, "", "") ==
+          pPause + "   ~INPUT_SCRIPT_LT~/~INPUT_SCRIPT_RT~ Skip");
+    CHECK(NativeSink::buildHint(true, PauseAction::Play, false, "", "") ==
+          pPlay + "   ~INPUT_SCRIPT_LT~/~INPUT_SCRIPT_RT~ Skip");
+    // skippable + none
+    CHECK(NativeSink::buildHint(true, PauseAction::None, true, "", "") == NativeSink::kHintInputs);
+    CHECK(NativeSink::buildHint(true, PauseAction::None, false, "", "") == NativeSink::kHintSkip);
+    // non-skippable + pause/play (e.g. DLNA playing): Pause offered, no Skip
+    CHECK(NativeSink::buildHint(false, PauseAction::Pause, true, "", "") ==
+          pPause + "   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input");
+    CHECK(NativeSink::buildHint(false, PauseAction::Play, true, "", "") ==
+          pPlay + "   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input");
+    CHECK(NativeSink::buildHint(false, PauseAction::Pause, false, "", "") == pPause);
+    CHECK(NativeSink::buildHint(false, PauseAction::Play, false, "", "") == pPlay);
+    // idle: non-skippable + none (only the input switch, or nothing with one input)
+    CHECK(NativeSink::buildHint(false, PauseAction::None, true, "", "") == NativeSink::kHintInputOnly);
+    CHECK(NativeSink::buildHint(false, PauseAction::None, false, "", "").empty());
+    // wheel-hint.txt override: a complete replacement when skippable (picked by input count)
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "CustomMulti", "CustomSingle") == "CustomMulti");
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, false, "CustomMulti", "CustomSingle") == "CustomSingle");
+    CHECK(NativeSink::buildHint(true, PauseAction::None, true, "CustomMulti", "") == "CustomMulti");
+    CHECK(NativeSink::buildHint(true, PauseAction::None, false, "", "CustomSingle") == "CustomSingle");
+    // ...but never when not skippable: no Skip resurrection on DLNA or idle Spotify
+    CHECK(NativeSink::buildHint(false, PauseAction::None, true, "CustomMulti", "CustomSingle") ==
+          NativeSink::kHintInputOnly);
+    CHECK(NativeSink::buildHint(false, PauseAction::None, false, "CustomMulti", "CustomSingle").empty());
+    CHECK(NativeSink::buildHint(false, PauseAction::Pause, true, "CustomMulti", "CustomSingle") ==
+          pPause + "   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input");
+    CHECK(NativeSink::buildHint(false, PauseAction::Play, false, "CustomMulti", "CustomSingle") == pPlay);
+  }
+
+  // HintMode through buildHint: Always is the five-argument form, Auto starts expanded (as Always),
+  // Minimal is compact (Input drops out next to a Skip or Pause), Off gives nothing at all.
+  {
+    using sr::HintMode;
+    using sr::PauseAction;
+    const std::string pPause = "~INPUT_SCRIPT_RUP~ Pause";
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "", "") ==
+          NativeSink::buildHint(true, PauseAction::Pause, true, "", "", HintMode::Always));
+    // skippable + pause + multi input
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "", "", HintMode::Always) ==
+          pPause + "   ~INPUT_SCRIPT_LT~/~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input");
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "", "", HintMode::Auto) ==
+          NativeSink::buildHint(true, PauseAction::Pause, true, "", "", HintMode::Always));
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "", "", HintMode::Minimal) ==
+          pPause + "   ~INPUT_SCRIPT_LT~/~INPUT_SCRIPT_RT~ Skip");
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "", "", HintMode::Off).empty());
+    // skippable, no pause, multi input
+    CHECK(NativeSink::buildHint(true, PauseAction::None, true, "", "", HintMode::Always) == NativeSink::kHintInputs);
+    CHECK(NativeSink::buildHint(true, PauseAction::None, true, "", "", HintMode::Auto) == NativeSink::kHintInputs);
+    CHECK(NativeSink::buildHint(true, PauseAction::None, true, "", "", HintMode::Minimal) == NativeSink::kHintSkip);
+    CHECK(NativeSink::buildHint(true, PauseAction::None, true, "", "", HintMode::Off).empty());
+    // not skippable (idle Spotify, DLNA), multi input: the input switch alone
+    CHECK(NativeSink::buildHint(false, PauseAction::None, true, "", "", HintMode::Always) == NativeSink::kHintInputOnly);
+    CHECK(NativeSink::buildHint(false, PauseAction::None, true, "", "", HintMode::Minimal) == NativeSink::kHintInputOnly);
+    CHECK(NativeSink::buildHint(false, PauseAction::None, true, "", "", HintMode::Off).empty());
+    // not skippable, pause, multi input: compact keeps the pause only
+    CHECK(NativeSink::buildHint(false, PauseAction::Pause, true, "", "", HintMode::Always) ==
+          pPause + "   ~INPUT_SCRIPT_LT~+~INPUT_SCRIPT_RT~ Input");
+    CHECK(NativeSink::buildHint(false, PauseAction::Pause, true, "", "", HintMode::Minimal) == pPause);
+    // a custom line replaces the hint in every mode but Off, and only while skippable
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "CustomMulti", "CustomSingle", HintMode::Minimal) ==
+          "CustomMulti");
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, false, "CustomMulti", "CustomSingle", HintMode::Auto) ==
+          "CustomSingle");
+    CHECK(NativeSink::buildHint(true, PauseAction::Pause, true, "CustomMulti", "CustomSingle", HintMode::Off).empty());
+    CHECK(NativeSink::buildHint(false, PauseAction::None, true, "CustomMulti", "CustomSingle", HintMode::Minimal) ==
+          NativeSink::kHintInputOnly);
+  }
+  {  // setHintMode / hintMode / hint, and the bool setHint: on = Always, off = Off; the default is Auto
+    using sr::HintMode;
+    FakeKernel kh;
+    FakeGame gh(kh);
+    setupGame(gh, kh);
+    NativeSink sh(gh, kh, sigs());
+    CHECK(sh.hintMode() == HintMode::Auto && sh.hint());
+    sh.setHintMode(HintMode::Minimal);
+    CHECK(sh.hintMode() == HintMode::Minimal && sh.hint());
+    sh.setHintMode(HintMode::Always);
+    CHECK(sh.hintMode() == HintMode::Always && sh.hint());
+    sh.setHintMode(HintMode::Off);
+    CHECK(sh.hintMode() == HintMode::Off && !sh.hint());
+    sh.setHint(true);
+    CHECK(sh.hintMode() == HintMode::Always && sh.hint());
+    sh.setHint(false);
+    CHECK(sh.hintMode() == HintMode::Off && !sh.hint());
+    sh.setHintMode(HintMode::Auto);
+    CHECK(sh.hintMode() == HintMode::Auto && sh.hint());
+    sh.setHintMode(static_cast<HintMode>(7));  // out of range: clamped to Always
+    CHECK(sh.hintMode() == HintMode::Always);
+  }
 
   // the placement rule reproduces the live-tested addresses
   CHECK(NativeSink::gapFor(BSS_END) == 0xE7C5D00);
@@ -344,7 +454,12 @@ int main() {
   const std::string takeoverSigs =
       "radio_mgr.wheel=0x964\nradio_mgr.callbacks=0xd78\nstation_current_track=0x1b482b0\n"
       "text_store.count=0xa0000\ntext_store.bitmap=0xa0008\ntext_store.pool=0xa0010\n"
-      "text_store.stride=0xa0018\npad0=0xadb0000\npad.held=0x30\ncallback_vtable=0xa2ee5a8\n";
+      "text_store.stride=0xa0018\npad0=0xadb0000\npad.held=0x30\ncallback_vtable=0xa2ee5a8\n"
+      "radio_mgr.list_dirty=0x978\nstation.reception=0x64c\n"
+      "emitter.veh_vtable=0xa350fa0\nemitter.veh_evict=0x1715b40\n"
+      "emitter.port_vtable=0xa350d40\nemitter.port_evict=0x4514e80\nemitter.evict_slot=0x20\n"
+      "check.0xa350fa0=0x1715b40\ncheck.0xa350fa8=0x1715b48\ncheck.0xa350fb0=0x1715b50\ncheck.0xa350fb8=0x1715b58\n"
+      "check.0xa350d40=0x4514e80\ncheck.0xa350d48=0x4514e88\ncheck.0xa350d50=0x4514e90\ncheck.0xa350d58=0x4514e98\n";
   const char* tunedSig = "radio_mgr.tuned=0xf68\n";
   const char* textVtableSig = "text_object_vtable=0xa3b7d20\n";
   for (const auto& values : {std::string{}, takeoverSigs + tunedSig, takeoverSigs + textVtableSig}) {
@@ -651,6 +766,64 @@ int main() {
     CHECK(g20.get<uint32_t>(BLK + 0x1000 + 0x20) == 61);
     s20.uninstall();
   }
+  // A station that disappears from the radio list for 3 consecutive 1 s checks: the mixer
+  // target is cleared to the non-matching sentinel 0xFFFF (a reassigned sound id is not hijacked
+  // during a radio reload), and the new id is followed once the station reappears.
+  {
+    FakeKernel k35;
+    FakeGame g35(k35);
+    setupGame(g35, k35);
+    const uint64_t st1 = 0x1000000000ull + 0x3000;
+    const uint64_t a1 = 0x1000000000ull + 0x5000;
+    NativeSink s35(g35, k35, sigs());
+    fakeTime(s35);
+    PcmPipeline p35(48000, {48000, 2});
+    CHECK(s35.prepare(p35));
+    s35.step(2000);
+    CHECK(s35.installed() && g35.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);
+    g35.put<uint32_t>(a1 + 8, 0x12345678);  // station gone from the list
+    s35.step(2001);
+    s35.step(2002);
+    CHECK(g35.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);  // 2 misses: still the old target
+    g35.put<uint32_t>(a1 + 8, 0xFD094486u);  // a valid id resets the miss counter
+    s35.step(2003);
+    CHECK(g35.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);
+    g35.put<uint32_t>(a1 + 8, 0x12345678);
+    s35.step(2004);
+    s35.step(2005);
+    CHECK(g35.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);
+    s35.step(2006);  // third consecutive miss: sentinel 0xFFFF
+    CHECK(g35.get<uint32_t>(BLK + 0x1000 + 0x20) == 0xFFFF);
+    g35.put<uint32_t>(a1 + 8, 0xFD094486u);
+    g35.put<uint16_t>(st1 + 8, 77);  // comes back with a different sound id
+    s35.step(2007);
+    CHECK(g35.get<uint32_t>(BLK + 0x1000 + 0x20) == 77);
+    s35.uninstall();
+  }
+  // A transient failure of the sentinel write on the 3rd miss does not restart the 3-miss grace
+  // period: the 4th 1 s check retries the sentinel 0xFFFF write immediately.
+  {
+    FakeKernel k36;
+    FakeGame g36(k36);
+    setupGame(g36, k36);
+    const uint64_t a1 = 0x1000000000ull + 0x5000;
+    NativeSink s36(g36, k36, sigs());
+    fakeTime(s36);
+    PcmPipeline p36(48000, {48000, 2});
+    CHECK(s36.prepare(p36));
+    s36.step(2050);
+    CHECK(s36.installed() && g36.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);
+    g36.put<uint32_t>(a1 + 8, 0x12345678);  // station gone from the list
+    s36.step(2051);
+    s36.step(2052);
+    CHECK(g36.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);  // 2 misses: still the old target
+    g36.failWriteOnce.insert(BLK + 0x1000 + 0x20);  // the 3rd-miss sentinel write fails
+    s36.step(2053);
+    CHECK(g36.get<uint32_t>(BLK + 0x1000 + 0x20) == 52);  // not cleared yet
+    s36.step(2054);  // the next 1 s check retries immediately and writes 0xFFFF
+    CHECK(g36.get<uint32_t>(BLK + 0x1000 + 0x20) == 0xFFFF);
+    s36.uninstall();
+  }
   // A block from before the tag (our mixer code + state, no tag): still ours, reused and tagged.
   {
     FakeKernel k17;
@@ -748,6 +921,55 @@ int main() {
     s19.step(1800);
     CHECK(!s19.installed() && g19.bootRuns == 0 && g19.get<uint64_t>(B + VT) == B + GEN);
     for (int i = 0; i < NativeSink::kBlockChoices; ++i) CHECK(k19.prot[B + NativeSink::blockFor(BSS_END, i)] == 3);
+  }
+
+  // Off air + FLUSH deadlock: the station stalls (rpos stops with a full ring), a skip FLUSHes
+  // the game ring (wpos = rpos, empty), and when the station plays again the game's mixer runs
+  // our player and counts ticks/underruns without advancing rpos. The next step must clear off
+  // air from the mixer's tick counter and resume writing frames, not stay stuck draining forever;
+  // a hits bump alone (second-owner silence, null engine/pool) must NOT wake the sink.
+  {
+    FakeKernel k37;
+    FakeGame g37(k37);
+    setupGame(g37, k37);
+    NativeSink s37(g37, k37, sigs());
+    fakeTime(s37);
+    PcmPipeline p37(48000, {48000, 2});
+    CHECK(s37.prepare(p37));
+    s37.step(2800);
+    CHECK(s37.installed());
+    std::vector<int16_t> pcm37(9600 * 2);
+    for (size_t i = 0; i < pcm37.size(); ++i) pcm37[i] = int16_t(i % 1000);
+    CHECK(p37.pushInput(reinterpret_cast<const uint8_t*>(pcm37.data()), pcm37.size() * 2) == pcm37.size() * 2);
+    s37.step(2800.01);  // fills the game ring; rpos stays 0
+    const uint32_t w37 = g37.get<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, wpos));
+    CHECK(w37 == 9600);
+    // normal play had already reached our mixer before the station went off air
+    g37.put<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, hits), 50);
+    g37.put<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, ticks), 50);
+    s37.step(2802);  // rpos stalled with >= kHighWater/2 queued for > 1.5 s: off air, ticks snapshotted
+    CHECK(s37.offAir());
+    // a skip while off air FLUSHes the empty ring: wpos = rpos = 0; still off air (no new tick)
+    p37.requestFlush();
+    s37.step(2802.1);
+    CHECK(s37.offAir());
+    CHECK(g37.get<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, wpos)) == 0);
+    // hits alone advancing must not clear off air: ticks only moves when our player is reached
+    g37.put<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, hits), 51);
+    s37.step(2802.15);
+    CHECK(s37.offAir());
+    CHECK(g37.get<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, wpos)) == 0);
+    // the mixer runs our player on return (hits/ticks/under advance) but rpos cannot move
+    g37.put<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, hits), 52);
+    g37.put<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, ticks), 51);
+    g37.put<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, under), 1);
+    std::vector<int16_t> pcm38(4800 * 2, 9);
+    CHECK(p37.pushInput(reinterpret_cast<const uint8_t*>(pcm38.data()), pcm38.size() * 2) == pcm38.size() * 2);
+    s37.step(2802.2);  // the new tick wakes the sink and frames flow to the ring again
+    CHECK(!s37.offAir());
+    CHECK(g37.get<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, rpos)) == 0);
+    CHECK(g37.get<uint32_t>(BLK + NativeSink::kOffState + offsetof(MixerState, wpos)) == 4800);
+    s37.uninstall();
   }
 
   // refusals: nothing is left installed or half-written
@@ -1062,11 +1284,96 @@ int main() {
     CHECK(s24.installed());
     CHECK(s24.sigsOrigin() == "unchecked");
   }
+  {  // setOnTick: fires about every 500 ms on the input thread (even without setOnInput),
+     // with the sink running, and stops cleanly on stop() (no tick after teardown)
+    FakeKernel k41;
+    FakeGame g41(k41);
+    setupGame(g41, k41);
+    NativeSink s41(g41, k41, sigs());
+    fakeTime(s41);
+    PcmPipeline p41(48000, {48000, 2});
+    CHECK(s41.prepare(p41));
+    std::mutex m41;
+    std::condition_variable cv41;
+    std::vector<std::chrono::steady_clock::time_point> hits;
+    s41.setOnTick([&] {
+      std::lock_guard<std::mutex> l(m41);
+      hits.push_back(std::chrono::steady_clock::now());
+      cv41.notify_all();
+    });
+    CHECK(s41.start(p41));
+    {
+      std::unique_lock<std::mutex> l(m41);
+      CHECK(cv41.wait_for(l, std::chrono::seconds(5), [&] { return hits.size() >= 2; }));
+      const auto gapMs = std::chrono::duration_cast<std::chrono::milliseconds>(hits[1] - hits[0]).count();
+      CHECK(gapMs >= 400 && gapMs <= 2000);
+    }
+    s41.stop();
+    size_t n = 0;
+    {
+      std::lock_guard<std::mutex> l(m41);
+      n = hits.size();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    {
+      std::lock_guard<std::mutex> l(m41);
+      CHECK(hits.size() == n);  // nothing after stop()
+    }
+  }
+  {  // TriggerGesture: closing the wheel drops an active gesture (the pollInput fix relies on
+     // the close poll reaching feed() even when the pad read failed)
+    TriggerGesture g;
+    CHECK(g.feed(990, true, 0) == TriggerGesture::Event::None);  // wheel already open
+    CHECK(g.feed(1000, true, TriggerGesture::kL2) == TriggerGesture::Event::None);
+    CHECK(g.active());
+    CHECK(g.feed(1010, false, 0) == TriggerGesture::Event::None);  // wheel closed while held
+    CHECK(!g.active());
+    CHECK(g.feed(1020, true, 0) == TriggerGesture::Event::None);  // release after reopening: no event
+  }
   {  // the built-in table parses and carries enough live checks
     SigValues v;
     CHECK(v.parse(builtinSigsText()));
     uint64_t x = 0;
     CHECK(v.size() >= 60 && v.checks() >= 8 && v.get("wave_player_vtable", x) && x);
+  }
+  {  // sink logging through the SPSC queue and health noteSink integration
+    FakeKernel k40;
+    FakeGame g40(k40);
+    setupGame(g40, k40);
+    NativeSink s40(g40, k40, sigs());
+    fakeTime(s40);
+    PcmPipeline p40(48000, {48000, 2});
+    CHECK(s40.prepare(p40));
+    CHECK(ensureDir(kDataDir));
+    const std::string hpath = std::string(kDataDir) + "/native_sink_health_test.txt";
+    std::remove(hpath.c_str());
+    CHECK(startHealthSnapshotWriter(hpath, std::chrono::milliseconds(20)));
+    resetSinkLogForTest();
+    bindSinkLogProducerThread();
+    const double t40 = 100;
+    s40.step(t40);
+    CHECK(s40.installed());
+    s40.step(t40 + 5.1);  // the 5 s telemetry tick publishes noteSink
+    unbindSinkLogProducerThread();
+    CHECK(sinkLogDroppedCount() == 0);
+    CHECK(flushSinkLogs(64) > 0);
+    bool healthOk = false;
+    char blockLine[64];
+    std::snprintf(blockLine, sizeof blockLine, "block=0x%llx ticks_5s=", static_cast<unsigned long long>(BLK));
+    for (int i = 0; i < 200 && !healthOk; ++i) {
+      std::string text;
+      if (readFile(hpath, text) &&
+          text.find("sink=native station=fd094486/52 mixer=installed\n") != std::string::npos &&
+          text.find(blockLine) != std::string::npos) {
+        healthOk = true;
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+    CHECK(healthOk);
+    stopHealthSnapshotWriter();
+    std::remove(hpath.c_str());
+    resetSinkLogForTest();
   }
 
   if (g_fail) return std::fprintf(stderr, "%d check(s) failed\n", g_fail), 1;

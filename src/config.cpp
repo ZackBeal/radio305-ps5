@@ -141,11 +141,15 @@ bool isValidConfigValue(const std::string& key, const std::string& value) {
     const std::string v = trim(value);
     return v == "0" || v == "1" || v == "watch";
   }
+  if (key == "wheel_hint") {
+    HintMode m = HintMode::Auto;
+    return parseHintMode(value, m);
+  }
   if (key == "log_level") {
     const std::string v = trim(value);
     return v == "err" || v == "warn" || v == "info" || v == "debug";
   }
-  if (key == "wheel_hint" || key == "wheel_icon" || key == "settings_menu" || key == "health_tracks" ||
+  if (key == "wheel_icon" || key == "settings_menu" || key == "health_tracks" ||
       key == "spotify" || key == "airplay" || key == "dlna" || key == "online_covers" || key == "song_line" ||
       key == "sigs_unchecked" || key == "music") {
     return isBoolStr(value);
@@ -177,7 +181,11 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "spotify") parseBool(spotify, key, v);
   else if (key == "sigs") sigs = v;
   else if (key == "sigs_unchecked") parseBool(sigsUnchecked, key, v);
-  else if (key == "wheel_hint") parseBool(wheelHint, key, v);
+  else if (key == "wheel_hint") {
+    HintMode m = wheelHint;
+    if (parseHintMode(v, m)) wheelHint = m;
+    else logf("config: ignoring invalid wheel_hint=%s (use off, minimal, auto, always, 0, or 1)", v.c_str());
+  }
   else if (key == "wheel_icon") parseBool(wheelIcon, key, v);
   else if (key == "online_covers") parseBool(onlineCovers, key, v);
   else if (key == "ca_bundle") caBundle = v;

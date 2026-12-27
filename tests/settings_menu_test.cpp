@@ -405,7 +405,7 @@ sr::SettingsValues initialValues() {
   sr::SettingsValues v;
   v.volume = 80; v.boostDb = 3; v.musicBoostDb = -2; v.airplayBoostDb = 5;
   v.spotifyInput = true; v.localInput = true; v.dlnaInput = false; v.airplayInput = false;
-  v.wheelIcon = true; v.wheelHint = true; v.liveLabel = 2; v.coverSource = 1;
+  v.wheelIcon = true; v.wheelHint = 2; v.liveLabel = 2; v.coverSource = 1;
   return v;
 }
 sr::SettingsMenuOptions makeOpts() {
@@ -430,7 +430,8 @@ const char* kDescs[12] = {"Radio volume (0 to 100)", "Gain for Spotify playback 
                           "Enable DLNA MediaRenderer casting on Radio 305 (default off)",
                           "Enable AirPlay 1 audio receiver input on the radio wheel",
                           "Online album art for local songs: 1=None, 2=Deezer, 3=MusicBrainz",
-                          "Show album art on the radio wheel icon", "Show the button hint under the song name",
+                          "Show album art on the radio wheel icon",
+                          "Radio wheel button hints: 1=Off, 2=Minimal, 3=Auto, 4=Always",
                           "Update open radio wheel label live: 1=Off, 2=Watch, 3=Active"};
 using TextFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 using QueryFn = const void* (*)(const void*, uint32_t);
@@ -465,7 +466,7 @@ void checkRow0Attrs() {
     CHECK(g_rows[size_t(i)].sMin == -24 && g_rows[size_t(i)].sMax == 18 && g_rows[size_t(i)].sStep == 1);
     CHECK(g_rows[size_t(i)].attrPtr[SR_ATTR_UMIN] == nullptr);
   }
-  const int boolRows[] = {4, 5, 6, 7, 9, 10};
+  const int boolRows[] = {4, 5, 6, 7, 9};
   for (int i : boolRows) {
     const auto* d = static_cast<const SettingsRowDesc*>(g_rows[size_t(i)].provider);
     CHECK(d->memberType == SR_TYPE_BOOL && g_rows[size_t(i)].widgetKind == SR_WIDGET_TOGGLE);
@@ -480,6 +481,14 @@ void checkRow0Attrs() {
   }
   CHECK(g_rows[8].widgetAux == sr::SettingsMenu::joaat("R305_COVERS"));
   CHECK(g_rows[11].widgetAux == sr::SettingsMenu::joaat("R305_LIVELABEL"));
+  // Wheel Button Hint: a 0..3 stepper (Off/Minimal/Auto/Always), not a toggle.
+  {
+    const auto* d = static_cast<const SettingsRowDesc*>(g_rows[10].provider);
+    CHECK(d->memberType == SR_TYPE_UINT32 && g_rows[10].widgetKind == SR_WIDGET_STEPPER);
+    CHECK(g_rows[10].uMin == 0 && g_rows[10].uMax == 3 && g_rows[10].uStep == 1);
+    CHECK(g_rows[10].attrPtr[SR_ATTR_SMIN] == nullptr);
+    CHECK(g_rows[10].widgetAux == sr::SettingsMenu::joaat("R305_WHEELHINT"));
+  }
 }
 void populate(uint64_t tabVa, uint32_t tabHash, void* enumSource, void* enumDesc) {
   setMgrHash(tabHash);
@@ -816,14 +825,14 @@ void testTeardownZeroGuard() {
     out.dlnaInput = true;
     out.airplayInput = true;
     out.wheelIcon = true;
-    out.wheelHint = true;
+    out.wheelHint = 3;
     out.liveLabel = 1;
     out.coverSource = 1;
     out.airplayBoostDb = 11;
   };
   auto outUntouched = [&]() {
     return out.volume == 7 && out.boostDb == -7 && out.musicBoostDb == 9 && !out.spotifyInput && !out.localInput &&
-           out.dlnaInput && out.airplayInput && out.wheelIcon && out.wheelHint && out.liveLabel == 1 &&
+           out.dlnaInput && out.airplayInput && out.wheelIcon && out.wheelHint == 3 && out.liveLabel == 1 &&
            out.coverSource == 1 && out.airplayBoostDb == 11;
   };
   // Before Audio populate (audioCalls == 0): zeroed values must not look like user edits.
@@ -981,6 +990,167 @@ void testClosureChainGuard() {
   CHECK(g_rows.empty() && g_lastAddRowCtx == nullptr);
   menu.remove(false);
 }
+// A live block from an older build left WheelHint as BOOL/TOGGLE. Audio never populated
+// (audioCalls == 0), so the reuse is allowed and rewrites the row as a UINT32 stepper.
+void testReuseOldBoolWheelHintNoAudio() {
+  setupArena(false);
+  LocalMemory local;
+  const uint64_t blockVa = va(kBlockOff);
+  sr::SettingsMenu first(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(first.install(false) && first.status() == sr::SettingsMenu::Status::Active);
+  SettingsShared* shared = sharedState();
+  CHECK(shared->audioCalls == 0);
+  shared->rows[10].memberType = SR_TYPE_BOOL;
+  shared->rows[10].widget.kind = SR_WIDGET_TOGGLE;
+  shared->wrappers[10][0x44] = SR_TYPE_BOOL;
+  // Deliberately no remove() on the first instance, as after a payload exit.
+  sr::SettingsMenu second(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(second.install(false) && second.status() == sr::SettingsMenu::Status::Active);
+  CHECK(sharedState()->enabled == 1);
+  CHECK(sharedState()->rows[10].memberType == SR_TYPE_UINT32);
+  CHECK(sharedState()->rows[10].widget.kind == SR_WIDGET_STEPPER);
+  CHECK(sharedState()->rows[10].uMin == 0 && sharedState()->rows[10].uMax == 3 &&
+        sharedState()->rows[10].uStep == 1);
+  CHECK(sharedState()->rows[10].widget.aux == sr::SettingsMenu::joaat("R305_WHEELHINT"));
+  CHECK(sharedState()->wrappers[10][0x44] == SR_TYPE_UINT32);
+  second.remove(false);
+}
+
+// The same old BOOL/TOGGLE row, but Audio already populated with it (audioCalls > 0): the
+// cached widget would mismatch the new wrapper, so the reuse is refused and left disabled.
+void testReuseOldBoolWheelHintAfterAudio() {
+  setupArena(false);
+  LocalMemory local;
+  const uint64_t blockVa = va(kBlockOff);
+  sr::SettingsMenu first(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(first.install(false) && first.status() == sr::SettingsMenu::Status::Active);
+  SettingsShared* shared = sharedState();
+  shared->rows[10].memberType = SR_TYPE_BOOL;
+  shared->rows[10].widget.kind = SR_WIDGET_TOGGLE;
+  shared->wrappers[10][0x44] = SR_TYPE_BOOL;
+  shared->audioCalls = 1;
+  sr::SettingsMenu second(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(!second.install(false) && second.status() == sr::SettingsMenu::Status::Refused);
+  CHECK(sharedState()->enabled == 0);
+  CHECK(std::strstr(second.lastError(), "incompatible row schema") != nullptr);
+  // Refused reuse must not have rewritten the old row.
+  CHECK(sharedState()->rows[10].memberType == SR_TYPE_BOOL);
+}
+
+// A clean remove() restores the stock hooks but leaves magic and audioCalls in the block. A fresh
+// install after that takes the !reusing path, and must still be schema-guarded: the Audio tab
+// already bound widgets to the old row types. The install is refused before any hook or row write.
+void testReinstallAfterCleanRemoveSchemaDrift() {
+  setupArena(false);
+  LocalMemory local;
+  const uint64_t blockVa = va(kBlockOff);
+  sr::SettingsMenu first(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(first.install(false) && first.status() == sr::SettingsMenu::Status::Active);
+  sharedState()->audioCalls = 1;
+  first.remove(false);
+  CHECK(first.status() == sr::SettingsMenu::Status::Removed);
+  CHECK(sharedState()->magic == SR_SETTINGS_MAGIC && sharedState()->audioCalls == 1);
+  CHECK(std::memcmp(g_arena + kTextLookupOff, g_origText, 8) == 0);
+  CHECK(std::memcmp(g_arena + kTabPopulateOff, g_origTab, 8) == 0);
+  // Schema drift: Wheel Button Hint back to the old BOOL/TOGGLE row.
+  SettingsShared* shared = sharedState();
+  shared->rows[10].memberType = SR_TYPE_BOOL;
+  shared->rows[10].widget.kind = SR_WIDGET_TOGGLE;
+  shared->wrappers[10][0x44] = SR_TYPE_BOOL;
+  uint8_t rowBefore[sizeof(SettingsRowDesc)] = {};
+  std::memcpy(rowBefore, &shared->rows[10], sizeof rowBefore);
+  sr::SettingsMenu second(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(!second.install(false) && second.status() == sr::SettingsMenu::Status::Refused);
+  CHECK(std::strstr(second.lastError(), "incompatible row schema") != nullptr);
+  CHECK(std::memcmp(g_arena + kTextLookupOff, g_origText, 8) == 0);  // hooks not patched
+  CHECK(std::memcmp(g_arena + kTabPopulateOff, g_origTab, 8) == 0);
+  CHECK(sharedState()->enabled == 0);
+  CHECK(std::memcmp(&sharedState()->rows[10], rowBefore, sizeof rowBefore) == 0);  // old row untouched
+  CHECK(sharedState()->rows[10].memberType == SR_TYPE_BOOL && sharedState()->rows[10].widget.kind == SR_WIDGET_TOGGLE);
+}
+
+// Reuse of a live, Audio-populated block where Wheel Button Hint keeps its type and widget kind
+// but drifts in its range (uMax 3 -> 2) or its widget aux. The reuse is refused and left disabled,
+// and the drifted row is not rewritten.
+void testReuseSameTypeBoundsOrAuxDrift() {
+  for (int variant = 0; variant < 2; ++variant) {
+    setupArena(false);
+    LocalMemory local;
+    const uint64_t blockVa = va(kBlockOff);
+    sr::SettingsMenu first(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+    CHECK(first.install(false) && first.status() == sr::SettingsMenu::Status::Active);
+    sharedState()->audioCalls = 1;
+    SettingsShared* shared = sharedState();
+    CHECK(shared->rows[10].memberType == SR_TYPE_UINT32 && shared->rows[10].widget.kind == SR_WIDGET_STEPPER);
+    CHECK(shared->rows[10].uMax == 3);
+    if (variant == 0)
+      shared->rows[10].uMax = 2;
+    else
+      shared->rows[10].widget.aux = 0x0BADA0C5u;
+    uint8_t rowBefore[sizeof(SettingsRowDesc)] = {};
+    std::memcpy(rowBefore, &shared->rows[10], sizeof rowBefore);
+    sr::SettingsMenu second(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+    CHECK(!second.install(false) && second.status() == sr::SettingsMenu::Status::Refused);
+    CHECK(std::strstr(second.lastError(), "incompatible row schema") != nullptr);
+    CHECK(sharedState()->enabled == 0);
+    CHECK(std::memcmp(&sharedState()->rows[10], rowBefore, sizeof rowBefore) == 0);
+  }
+}
+
+// A fresh install (!reusing, stock hooks) whose existing block cannot be read must fail closed:
+// the schema guard cannot be evaluated, so nothing is written and the stock hooks stay in place.
+void testFreshInstallUnreadableStateFailsClosed() {
+  setupArena(false);
+  LocalMemory local;
+  const uint64_t blockVa = va(kBlockOff);
+  local.failNextReadFrom(blockVa + SR_OFF_SETTINGS_DATA, 8);
+  sr::SettingsMenu menu(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(!menu.install(false));
+  CHECK(menu.status() == sr::SettingsMenu::Status::Refused);
+  CHECK(std::strstr(menu.lastError(), "unreadable") != nullptr);
+  CHECK(std::memcmp(g_arena + kTextLookupOff, g_origText, 8) == 0);
+  CHECK(std::memcmp(g_arena + kTabPopulateOff, g_origTab, 8) == 0);
+  CHECK(sharedState()->magic == 0 && sharedState()->enabled == 0);
+  CHECK(g_arena[kBlockOff + SR_OFF_SETTINGS_CODE] == 0);  // stub never written
+  local.clearFail();
+}
+
+// remove() keeps magic and audioCalls in the block. A compatible clean reinstall rewrites the block,
+// so it must carry audioCalls over; otherwise a later clean remove() + incompatible reinstall would
+// see audioCalls == 0 and skip the schema guard.
+void testConsecutiveCleanReinstallPreservesAudioCalls() {
+  setupArena(false);
+  LocalMemory local;
+  const uint64_t blockVa = va(kBlockOff);
+  sr::SettingsMenu first(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(first.install(false) && first.status() == sr::SettingsMenu::Status::Active);
+  sharedState()->audioCalls = 1;
+  first.remove(false);
+  CHECK(first.status() == sr::SettingsMenu::Status::Removed);
+
+  // Compatible clean reinstall: succeeds and keeps the populated marker.
+  sr::SettingsMenu second(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(second.install(false) && second.status() == sr::SettingsMenu::Status::Active);
+  CHECK(sharedState()->audioCalls == 1);
+  second.remove(false);
+  CHECK(second.status() == sr::SettingsMenu::Status::Removed);
+
+  // Drift row 10 back to BOOL/TOGGLE: the third clean reinstall must be refused by the guard.
+  SettingsShared* shared = sharedState();
+  shared->rows[10].memberType = SR_TYPE_BOOL;
+  shared->rows[10].widget.kind = SR_WIDGET_TOGGLE;
+  shared->wrappers[10][0x44] = SR_TYPE_BOOL;
+  uint8_t rowBefore[sizeof(SettingsRowDesc)] = {};
+  std::memcpy(rowBefore, &shared->rows[10], sizeof rowBefore);
+  sr::SettingsMenu third(local, blockVa, makeAddrs(), initialValues(), makeOpts());
+  CHECK(!third.install(false) && third.status() == sr::SettingsMenu::Status::Refused);
+  CHECK(std::strstr(third.lastError(), "incompatible row schema") != nullptr);
+  CHECK(std::memcmp(g_arena + kTextLookupOff, g_origText, 8) == 0);  // hooks stay stock
+  CHECK(std::memcmp(g_arena + kTabPopulateOff, g_origTab, 8) == 0);
+  CHECK(sharedState()->enabled == 0);
+  CHECK(std::memcmp(&sharedState()->rows[10], rowBefore, sizeof rowBefore) == 0);
+}
+
 int runMain() {
   void* mem = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) { std::printf("SKIP: no RWX arena on this host\n"); return 0; }
@@ -1236,12 +1406,18 @@ int runMain() {
   testRegisterPreservation();
   testClosureChainGuard();
   testReuseReattach();
+  testReuseOldBoolWheelHintNoAudio();
+  testReuseOldBoolWheelHintAfterAudio();
+  testReinstallAfterCleanRemoveSchemaDrift();
+  testReuseSameTypeBoundsOrAuxDrift();
   testChangedMaskIsolation();
   testAirPlayGainSlider();
   testNoCoversRowCount();
   testTeardownZeroGuard();
   testUnmatchedCapture();
   testPatchAndEnableRollbacks();
+  testFreshInstallUnreadableStateFailsClosed();
+  testConsecutiveCleanReinstallPreservesAudioCalls();
   munmap(mem, kArenaSize);
   std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
   return g_fail ? 1 : 0;

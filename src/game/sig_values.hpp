@@ -24,6 +24,7 @@ class SigValues {
   bool get(const std::string& name, uint64_t& out) const;
   size_t size() const { return v_.size(); }  // values, without the checks
   size_t checks() const { return checks_.size(); }
+  const std::vector<std::pair<uint64_t, uint64_t>>& checkEntries() const { return checks_; }
 
   struct Verdict {
     enum class Kind { Match, Mismatch, Unreadable, NoChecks } kind = Kind::NoChecks;

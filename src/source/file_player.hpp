@@ -22,6 +22,10 @@ class FilePlayer final : public Controllable {
   using TrackFn = std::function<void(const NowPlaying&)>;
 
   FilePlayer(const MusicLibrary& lib, TrackFn onTrack);
+  // Per-folder track callback: the folder index comes with each song, so the switch can drop a
+  // song announced by a folder that is no longer current. Used instead of the TrackFn while set.
+  // Set before run().
+  void setOnTrackFolder(std::function<void(int, const NowPlaying&)> cb);
   // Blocks until `running` goes false.
   void run(PcmPipeline& pipe, const std::atomic<bool>& running);
 
@@ -42,6 +46,7 @@ class FilePlayer final : public Controllable {
 
   const MusicLibrary& lib_;
   TrackFn onTrack_;
+  std::function<void(int, const NowPlaying&)> onTrackFolder_;
   std::vector<Place> places_;
   std::atomic<int> want_{-1};
   std::atomic<int> skip_{0};

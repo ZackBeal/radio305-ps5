@@ -179,11 +179,13 @@ int main(int argc, char** argv) {
     // check.<va>=<module-relative value>. The payload reads them in the running game before it
     // trusts the table, so a table never drives writes into another game version.
     // (Slot 0 of the wave player vtable is skipped: mods hook it, ours included.)
+    // Four immutable slots (+0x00..+0x18) are exported per known vtable.
+    const char* const kVtableSuffix = "_vtable";
     int checks = 0;
     for (const auto& [name, r] : res) {
-      const std::string suffix = "_vtable";
-      if (!r.ok() || name.size() < suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix))
-        continue;
+      const bool isVtable = name.size() >= std::strlen(kVtableSuffix) &&
+                            name.compare(name.size() - std::strlen(kVtableSuffix), std::strlen(kVtableSuffix), kVtableSuffix) == 0;
+      if (!r.ok() || !isVtable) continue;
       int taken = 0;
       for (int slot = name == "wave_player_vtable" ? 1 : 0; slot < 16 && taken < 4; ++slot) {
         const uint64_t va = r.va + uint64_t(slot) * 8;

@@ -10,6 +10,7 @@
 #include <map>
 
 #include "game/game_memory.hpp"
+#include "game/trigger_gesture.hpp"
 #include "game/wheel_refresh.hpp"
 
 using namespace sr;
@@ -113,6 +114,35 @@ int main() {
     CHECK(g.writes == 0);
     run(w, t, 0.3, true, 0x4000);  // another button held steadily, L2/R2 up: fine after 150 ms
     CHECK(g.writes == 2);
+  }
+  {  // Triangle (play/pause) held holds the refresh back; once up and quiet it goes through
+    static_assert(TriggerGesture::kTriangle == 0x10, "Triangle bit");
+    setup(g, 2);
+    WheelRefresh w(g, addrs(), WheelRefresh::Mode::On);
+    run(w, t, 0.1);
+    w.request();
+    run(w, t, 1, true, TriggerGesture::kTriangle);  // Triangle held
+    CHECK(g.writes == 0);
+    run(w, t, 0.1, true, 0);  // Triangle up, not quiet long enough yet
+    CHECK(g.writes == 0);
+    run(w, t, 0.3, true, 0);  // quiet window passed: refresh proceeds
+    CHECK(g.writes == 2);
+    // the game serves it
+    g.put<Q>(SLOT, Q{WheelRefresh::kListener, 0x10, CAP, 0, 3, 3, RING});
+    run(w, t, 0.04);
+    CHECK(w.served() == 1);
+    // an unrelated steady button still does not hold it back
+    const int wr = g.writes;
+    w.request();
+    run(w, t, 0.4, true, 0x4000);
+    CHECK(g.writes == wr + 2);
+    // the old L3 bit (0x200) held steadily is ignored too: it does not hold it back after the quiet window
+    const int wr2 = g.writes;
+    g.put<Q>(SLOT, Q{WheelRefresh::kListener, 0x10, CAP, 0, 4, 4, RING});
+    run(w, t, 0.04);
+    w.request();
+    run(w, t, 0.8, true, 0x200);
+    CHECK(g.writes == wr2 + 2);
   }
   {  // the wheel's last event selects another station: no refresh, request dropped
     setup(g, 5);

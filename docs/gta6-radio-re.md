@@ -256,6 +256,7 @@ unaffected).
 - CPad::Update (0x84123B0): `this+0x5B0` = pad handle, then `scePadReadState` (stub 0x8F67390).
 - `+0x30` = held buttons, `+0x34` = previous held **sig**.
 - **Live (radio-probe, 2026-12-08):** pad 0 is the active controller (pads 1-3 stay 0). Held bits: R2 0x2, L2 0x1, L3 0x200, D-pad right 0x2000, D-pad left 0x8000 (the run read 0x9000: probably D-pad up 0x1000 pressed with it).
+- **Eboot-proven bit mapping:** in CPad::Update (0x84123B0), the mapping at 0x8412644-0x8412659 masks 0xFFFC, rotates right 16 by 8, then combines L3/R3. PS5 Triangle (0x1000) -> pad+0x30 bit 0x10 (also L1=0x4, R1=0x8, Circle=0x20, Cross=0x40, Square=0x80). INPUT_SCRIPT_RUP (control 0x2BD, VA 0x9E2BE0C) sits in the same INPUT_SCRIPT_* table as INPUT_SCRIPT_LT/RT/LS.
 
 ## Live checks (radio-probe, 2026-12-08, VI-Patch running)
 
@@ -577,3 +578,48 @@ one snapshot and reports unreadable data rather than guessing.
 - **Stereo:** the station's effect reference (asset +0x2C) folds it to mono.
 - **Game timer:** the ms counter at 0xAD9857C is only reached through a base register; no sig. Not needed any more: nothing uses it (the sink paces itself on the mixer's ring position and the audio tick).
 - **Mixer buffer pool global** (0xDD42B98): needs a sig.
+
+## Thrillbilly geofence, station-list sorting and eviction (static RE, 2026-12-26)
+
+- **Ambient zone (audAmbientZone vtable 0x9F89CD8):** OnEnter 0x3BB4FA0, OnExit 0x3BB4F50, Update 0x12BEB50.
+  - **Hide/unhide (0x3BB5010):** asset+1 mask `0x30` tristate — `0x00` = visible, `0x10` = hidden, `0x20` = unspecified.
+    At 0x3BB5080 `test esi, esi` / `jne` returns early, so `0x20` skips the write; otherwise writes
+    `radio_mgr+0x978 = 1` (list-changed flag).
+  - **Lock/unlock (0x3BB50A0):** asset+1 mask `0x0C` tristate — `0x00` = unlocked, `0x04` = locked, `0x08` = unspecified.
+    At 0x3BB5113 `test esi, esi` / `jne` returns early, so `0x08` skips the write; the script lock path
+    0x6ACCAD7 uses the same check; otherwise writes `radio_mgr+0x978 = 1`.
+  - **Reception (float station+0x64C):** the only two writers are 0x3BB4EB0 (at 0x3BB4F42) and
+    0x12BEB50 -> 0x12BFA15..0x12BFB5F (at 0x12BFB57). The station constructor 0x44CE309 initializes
+    `+0x64C = 1.0f` via 0x9AB7E60. Signature: `station.reception`.
+    - **All readers of station+0x64C in the binary:**
+      - `0x1715BF2` (`audVehicleRadioEmitter::vtable+0x20` = `0x1715B40`): evicts when `== 0.0f`.
+      - `0x4514EC7` (portable/secondary emitter `::vtable+0x20` = `0x4514E80`): evicts when `== 0.0f`.
+      - `0xE447C8` (`audRadioEmitter::Update` 0xE422C0, after 0xE43DE1): passes `station+0x64C` as
+        audio signal-quality parameter `0xA6F24C99` (likely radio static/interference).
+      - Note: `0x336E638` reads 4 consecutive floats (`+0x640..+0x64C`) on a different struct (not a
+        station).
+- **Station-list re-sort (0x669FBFB..0x669FD5D):** counts visible/unlocked stations from scratch; if the count
+  differs from `radio_mgr+0x964` or `radio_mgr+0x978 == 1`, calls `qsort` with comparator 0x44CDF20
+  (visible stations ordered by asset+0xC, locked +0x186A0, hidden +0x1E8480), updates `radio_mgr+0x964`
+  and clears `radio_mgr+0x978`. Signature: `radio_mgr.list_dirty`.
+- **Station eviction (audRadioEmitter::Update 0xE422C0):** at 0xE43DE1 calls `[vtable+0x20](rdi=emitter, rsi=station)`;
+  on a true result retunes to the next valid station via 0xE43E12 -> 0xE441ED; reads `station+0x64C`
+  at 0xE447C8 for signal param `0xA6F24C99`.
+- **Emitter vtables** (relocation scan across all 621,613 RELATIVE relocs):
+  - `0xA350FA0` (+0x20 = 0x1715B40, vehicle emitter, only reference) — signature `emitter.veh_vtable` / `emitter.veh_evict`;
+  - `0xA350D40` (+0x20 = 0x4514E80, portable emitter, only reference) — signature `emitter.port_vtable` / `emitter.port_evict`.
+  Both are pure predicates reading `(asset+1 & 0x0C) == 0x04`, `(asset+1 & 0x30) == 0x10` and
+  `station+0x64C == 0.0f`. The other four emitter vtables use 0x38B240 (ignores `+0x64C`).
+  Slot offset `+0x20` is `emitter.evict_slot`; the 8 immutable slot checks for the two vtables
+  (+0x00/+0x08/+0x10/+0x18 each) are required for Thrillbilly so the eviction hook never installs
+  against an unexpected vtable.
+- **Gameplay/mission/interior restrictions (Astra M5 / Opus Minor 4 qualification):**
+  - Pinning the `asset+1` lock tristate to `0x08` (unspecified) causes **both** the audAmbientZone
+    lock (`0x3BB5113`) **and** the script `LOCK_RADIO_STATION` path (`0x6ACCAD7`) to take their
+    early-return path, so script-imposed locks targeting Thrillbilly are bypassed while Radio 305
+    is active.
+  - The interior/vehicle region gate at `0x1715B74..0x1715BF0` still runs unchanged because
+    `EvictHook` tail-calls `0x1715B40`, though mission-specific radio cutoffs and interior
+    restrictions require focused live verification.
+  - Audio ducking runs downstream of our wave-player mixer hook in GTA VI's mixer and is
+    unaffected.

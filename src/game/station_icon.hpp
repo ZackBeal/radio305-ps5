@@ -37,6 +37,7 @@ namespace sr {
 class StationIcon {
  public:
   static constexpr uint64_t kOffStaging = 0x18000, kOffState = 0x38400;  // in our block
+  static constexpr size_t kStateBytes = 0x40;  // room reserved for the state record at kOffState
   static constexpr size_t kBytes = 0x10000, kTile = 0x1000, kTiles = 16;
   static constexpr uint32_t kCheckTile = 5;  // near the middle: covers differ there, not just in the corners
   struct Addrs {
@@ -64,6 +65,7 @@ class StationIcon {
     char magic[4];
     uint32_t hash, haveOrig, ours;  // ours = our picture may be in the texture
   };
+  static_assert(sizeof(Saved) <= kStateBytes, "Saved must fit the state reserved at kOffState");
   struct Res {
     uint64_t slot = 0, tex = 0, px = 0;
     bool operator==(const Res& o) const { return slot == o.slot && tex == o.tex && px == o.px; }

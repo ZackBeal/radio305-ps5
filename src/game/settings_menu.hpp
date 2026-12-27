@@ -51,7 +51,7 @@ struct SettingsValues {
   bool dlnaInput = false;        // dlna=1|0
   bool airplayInput = false;     // airplay=1|0
   bool wheelIcon = true;         // wheel_icon=1|0
-  bool wheelHint = true;         // wheel_hint=1|0
+  int32_t wheelHint = 2;  // 0=Off, 1=Minimal, 2=Auto, 3=Always.
   int32_t liveLabel = 2;         // 0=Off, 1=Watch, 2=Active
   int32_t coverSource = 0;       // 0=None, 1=Deezer, 2=MusicBrainz
 };

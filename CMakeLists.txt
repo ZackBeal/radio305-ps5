@@ -102,6 +102,7 @@ add_executable(radio305-core
   src/game/block_mapper.cpp
   src/game/sig_values.cpp
   src/game/no_track.cpp
+  src/game/evict_hook.cpp
   src/game/text_store.cpp
   src/game/track_info.cpp
   src/game/song_line.cpp
@@ -109,6 +110,7 @@ add_executable(radio305-core
   src/game/wheel_refresh.cpp
   src/game/station_icon.cpp
   src/game/settings_menu.cpp
+  src/game/radio_hint.cpp
 )
 target_include_directories(radio305-core PRIVATE src)
 target_compile_definitions(radio305-core PRIVATE SR_VERSION="${SR_VERSION}")
@@ -118,6 +120,7 @@ target_link_libraries(radio305-core PRIVATE Threads::Threads alac_ref)
 if(SR_PS5)
   # Read-only check of the GTA VI signature table against the running game (docs/history/native-radio-plan.md)
   add_executable(radio-probe tools/radio-probe/probe.cpp src/game/ps5_game_memory.cpp src/game/no_track.cpp
+    src/game/evict_hook.cpp
     src/game/track_info.cpp src/game/text_store.cpp src/art/bc7.cpp src/platform/platform.cpp)
   target_include_directories(radio-probe PRIVATE src)
   target_compile_definitions(radio-probe PRIVATE SR_PS5=1)
@@ -162,16 +165,17 @@ target_link_libraries(pipeline_test PRIVATE Threads::Threads)
 add_test(NAME pipeline COMMAND pipeline_test)
 
 add_executable(net_source_test tests/net_source_test.cpp src/source/net_source.cpp src/audio/pcm_pipeline.cpp
-  src/art/cover_art.cpp src/platform/platform.cpp)
+  src/art/cover_art.cpp src/platform/platform.cpp src/platform/atomic_file.cpp src/platform/redact.cpp
+  src/health_snapshot.cpp)
 target_include_directories(net_source_test PRIVATE src)
 target_link_libraries(net_source_test PRIVATE Threads::Threads)
 add_test(NAME net_source COMMAND net_source_test)
 set_tests_properties(net_source PROPERTIES TIMEOUT 30)
 
 add_executable(native_sink_test tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
-  src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
+  src/game/station_takeover.cpp src/game/no_track.cpp src/game/evict_hook.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
   src/game/track_info.cpp src/game/song_line.cpp
-  src/game/station_icon.cpp src/game/settings_menu.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
+  src/game/station_icon.cpp src/game/settings_menu.cpp src/game/radio_hint.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
   src/audio/pcm_pipeline.cpp src/platform/platform.cpp src/platform/atomic_file.cpp src/platform/redact.cpp
   src/health_snapshot.cpp)
 target_include_directories(native_sink_test PRIVATE src)
@@ -214,7 +218,7 @@ add_executable(sr_launch_hang_test tests/sr_launch_hang_test.c)
 target_include_directories(sr_launch_hang_test PRIVATE tools/sr-launch)
 add_test(NAME sr_launch_hang COMMAND sr_launch_hang_test)
 
-add_executable(no_track_test tests/no_track_test.cpp src/game/no_track.cpp)
+add_executable(no_track_test tests/no_track_test.cpp src/game/no_track.cpp src/game/evict_hook.cpp)
 target_include_directories(no_track_test PRIVATE src)
 add_test(NAME no_track COMMAND no_track_test)
 
@@ -223,12 +227,16 @@ target_include_directories(settings_menu_test PRIVATE src)
 add_test(NAME settings_menu COMMAND settings_menu_test)
 
 add_executable(station_takeover_test tests/station_takeover_test.cpp src/game/station_takeover.cpp src/game/no_track.cpp
-  src/game/text_store.cpp src/game/track_info.cpp src/game/song_line.cpp src/platform/platform.cpp)
+  src/game/evict_hook.cpp src/game/text_store.cpp src/game/track_info.cpp src/game/song_line.cpp src/platform/platform.cpp)
 target_include_directories(station_takeover_test PRIVATE src)
 add_test(NAME station_takeover COMMAND station_takeover_test)
 
+add_executable(evict_hook_test tests/evict_hook_test.cpp src/game/evict_hook.cpp src/platform/platform.cpp)
+target_include_directories(evict_hook_test PRIVATE src)
+add_test(NAME evict_hook COMMAND evict_hook_test)
+
 add_executable(song_line_test tests/song_line_test.cpp src/game/song_line.cpp src/game/track_info.cpp
-  src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/platform/platform.cpp)
+  src/game/station_takeover.cpp src/game/no_track.cpp src/game/evict_hook.cpp src/game/text_store.cpp src/platform/platform.cpp)
 target_include_directories(song_line_test PRIVATE src)
 add_test(NAME song_line COMMAND song_line_test)
 
@@ -265,8 +273,12 @@ add_executable(trigger_gesture_test tests/trigger_gesture_test.cpp)
 target_include_directories(trigger_gesture_test PRIVATE src)
 add_test(NAME trigger_gesture COMMAND trigger_gesture_test)
 
+add_executable(radio_hint_test tests/radio_hint_test.cpp src/game/radio_hint.cpp)
+target_include_directories(radio_hint_test PRIVATE src)
+add_test(NAME radio_hint COMMAND radio_hint_test)
+
 add_executable(config_test tests/config_test.cpp src/config.cpp src/platform/platform.cpp
-  src/platform/atomic_file.cpp)
+  src/platform/atomic_file.cpp src/game/radio_hint.cpp)
 target_include_directories(config_test PRIVATE src)
 add_test(NAME config COMMAND config_test)
 

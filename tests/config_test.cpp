@@ -100,11 +100,12 @@ const char* validValueFor(const char* key) {
   if (k == "boost_db" || k == "music_boost_db" || k == "airplay_boost_db") return "0.0";
   if (k == "cover_source") return "deezer";
   if (k == "live_label") return "watch";
+  if (k == "wheel_hint") return "auto";
   if (k == "log_level") return "info";
   if (k == "dns") return "auto";
   if (k == "soloist_ws") return "127.0.0.1:9090";
   if (k == "radio_station") return "thrillbilly";
-  if (k == "music" || k == "spotify" || k == "sigs_unchecked" || k == "wheel_hint" || k == "wheel_icon" ||
+  if (k == "music" || k == "spotify" || k == "sigs_unchecked" || k == "wheel_icon" ||
       k == "online_covers" || k == "song_line" || k == "settings_menu" || k == "dlna" || k == "airplay")
     return "1";
   return "test-value";
@@ -238,6 +239,48 @@ int main() {
       bad.clamp();
       assert(gLogLevelAtomic.load() == int(LogLevel::Info));
     }
+  }
+
+  // wheel_hint: HintMode parsed from the named modes, legacy booleans and
+  // trimmed/case-insensitive spellings; invalid values keep the current value.
+  {
+    Config hc;
+    assert(hc.wheelHint == HintMode::Auto);
+    assert(hc.set("wheel_hint", "off"));
+    assert(hc.wheelHint == HintMode::Off);
+    assert(hc.set("wheel_hint", "minimal"));
+    assert(hc.wheelHint == HintMode::Minimal);
+    assert(hc.set("wheel_hint", "auto"));
+    assert(hc.wheelHint == HintMode::Auto);
+    assert(hc.set("wheel_hint", "always"));
+    assert(hc.wheelHint == HintMode::Always);
+    assert(hc.set("wheel_hint", "  ALWAYS  "));
+    assert(hc.wheelHint == HintMode::Always);
+    assert(hc.set("wheel_hint", "Minimal"));
+    assert(hc.wheelHint == HintMode::Minimal);
+    // Legacy booleans.
+    assert(hc.set("wheel_hint", "0"));
+    assert(hc.wheelHint == HintMode::Off);
+    assert(hc.set("wheel_hint", "false"));
+    assert(hc.wheelHint == HintMode::Off);
+    assert(hc.set("wheel_hint", "no"));
+    assert(hc.wheelHint == HintMode::Off);
+    assert(hc.set("wheel_hint", "1"));
+    assert(hc.wheelHint == HintMode::Always);
+    assert(hc.set("wheel_hint", "true"));
+    assert(hc.wheelHint == HintMode::Always);
+    assert(hc.set("wheel_hint", "yes"));
+    assert(hc.wheelHint == HintMode::Always);
+    assert(hc.set("wheel_hint", "on"));
+    assert(hc.wheelHint == HintMode::Always);
+    // Invalid values leave the current value unchanged.
+    assert(hc.set("wheel_hint", "minimal"));
+    hc.set("wheel_hint", "bogus");
+    assert(hc.wheelHint == HintMode::Minimal);
+    hc.set("wheel_hint", "2");
+    assert(hc.wheelHint == HintMode::Minimal);
+    hc.set("wheel_hint", "");
+    assert(hc.wheelHint == HintMode::Minimal);
   }
 
   // L5-6: strict float parse for the boost-dB keys. Junk, trailing junk, NaN,
@@ -472,6 +515,31 @@ int main() {
     assert(c.airplayName == "Radio 305");
     assert(c.airplayBind == "192.168.1.10");
     assert(::chdir(origCwd.c_str()) == 0);
+  }
+
+  // wheel_hint accepts the named modes and legacy booleans; invalid values
+  // are refused without breaking sibling updates.
+  {
+    const std::string caseDir = root + "/wheelhintcase";
+    makeDir(caseDir);
+    const std::string path = caseDir + "/config.txt";
+    writeAll(path, "volume=50\n");
+    for (const char* v : {"off", "minimal", "auto", "always", "0", "1"}) {
+      err.clear();
+      assert(updateConfigFile(path, {{"wheel_hint", v}}, &err));
+      assert(err.empty());
+      assert(readAll(path).find(std::string("wheel_hint=") + v + "\n") != std::string::npos);
+    }
+    const std::string before = readAll(path);
+    for (const char* v : {"bogus", "2"}) {
+      err.clear();
+      assert(!updateConfigFile(path, {{"volume", "60"}, {"wheel_hint", v}}, &err));
+      assert(!err.empty());
+      assert(readAll(path) == before);
+    }
+    assert(updateConfigFile(path, {{"volume", "60"}, {"wheel_hint", "minimal"}}, &err));
+    assert(readAll(path).find("volume=60\n") != std::string::npos);
+    assert(readAll(path).find("wheel_hint=minimal\n") != std::string::npos);
   }
 
   // log_level round-trips through updateConfigFile; junk is refused.

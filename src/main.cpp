@@ -134,7 +134,21 @@ void runQuitWatcher(sr::ShutdownDeadline& shutdownDeadline, sr::RunIdentity run)
   std::remove(path.c_str());  // a stale one from an earlier run
   while (g_running) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
-    if (access(path.c_str(), F_OK) != 0) continue;
+    const bool quit = access(path.c_str(), F_OK) == 0;
+    if (!quit) {
+      // Housekeeping runs only with no quit file pending. Every quit path below sets
+      // g_running to false, so this loop ends there: quit always stays first.
+      // The bounded sink-log drain also lives here so that on the quit path no log
+      // mutex or filesystem I/O can delay arming the shutdown deadline; pending
+      // sink entries are drained by the final flushSinkLogs(64) after joins.
+      sr::flushSinkLogs(16);
+      const std::string dataDir = sr::kDataDir;
+      const uint64_t nowMs = sr::monotonicNowMs();
+      sr::tickDebugTtl(nowMs);
+      sr::pollDebugTtlFile(dataDir + "/debug.txt", nowMs);
+      sr::flushPendingIncidentDump(dataDir);
+      continue;
+    }
     if (!shutdownDeadline.arm()) {
       // Prestarted at startup, so this should be unreachable; fail safe
       // rather than publish an intent no deadline backs: still stop (the
@@ -192,6 +206,9 @@ int main(int argc, char** argv) {
     sr::logf("cannot publish the per-run pid file (randomness or filesystem): not starting");
     return 1;
   }
+  // Every log line carries the first 8 chars of this run's token (a tag, not a secret: the
+  // full token stays in the pid and intent files only).
+  sr::setLogRunToken(std::string_view(runIdentity.token).substr(0, 8));
   // Removes this run's pid/intent on every normal exit (including the
   // startup errors below, as the old PidFile RAII did), then stops the
   // deadline. The deadline is armed, and an intent published, only by the
@@ -209,7 +226,7 @@ int main(int argc, char** argv) {
     char ip[16];
     if (sr_console_dns(ip)) {
       cfg.dns = ip;
-      sr::logf("dns: %s (from the console's network settings)", ip);
+      sr::logf("dns: configured (from the console's network settings)");  // the address stays out of the log
     } else {
       cfg.dns.clear();
       sr::logf("dns: none in the console's network settings: set dns= in config.txt for album art");
@@ -280,7 +297,7 @@ int main(int argc, char** argv) {
     native->setTakeover(true);
     native->setSongLine(cfg.songLine);
     native->setStationHash(cfg.radioStation);
-    native->setHint(cfg.wheelHint);
+    native->setHintMode(cfg.wheelHint);
     native->setIcon(cfg.wheelIcon);
     native->setLiveLabel(cfg.liveLabel == 0 ? sr::WheelRefresh::Mode::Off
                          : cfg.liveLabel == 1 ? sr::WheelRefresh::Mode::Watch
@@ -296,6 +313,11 @@ int main(int argc, char** argv) {
       if (!t) return;
       if (e == sr::TriggerGesture::Event::Next) t->next();
       else if (e == sr::TriggerGesture::Event::Previous) t->previous();
+      else if (e == sr::TriggerGesture::Event::TogglePause) t->togglePaused();
+    });
+    // Off the audio thread (~500 ms): finish any station change that was waiting on game data.
+    native->setOnTick([&stations] {
+      if (auto* s = stations.load()) s->reconcilePending();
     });
     sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x", cfg.volume, cfg.boostDb, cfg.radioStation);
   } else if (cfg.sink == "tcp") {
@@ -591,9 +613,13 @@ int main(int argc, char** argv) {
       show.setBoostDb = [native](float db) { native->setBoostDb(db); };
       show.folderPicture = [native](const std::vector<uint8_t>& c) { native->setFolderPicture(c); };
       show.setSkippable = [native](bool on) { native->setSkippable(on); };
+      show.setControlsFn = [native](bool skippable, sr::PauseAction pause) {
+        native->setControls(skippable, pause);
+      };
       sr::logf("radio: %d input(s) on our station; L2+R2 switches", playable);
-      files = std::make_unique<sr::FilePlayer>(*lib, [&](const sr::NowPlaying& np) {
-        if (auto* s = stations.load()) s->onFileTrack(np);
+      files = std::make_unique<sr::FilePlayer>(*lib, sr::FilePlayer::TrackFn{});
+      files->setOnTrackFolder([&stations](int folder, const sr::NowPlaying& np) {
+        if (auto* s = stations.load()) s->onFileTrack(np, folder);
       });
       sw = std::make_unique<sr::StationSwitch>(*lib, *files, pipe, meta, std::move(show),
                                                sr::StationSwitch::Gains{cfg.boostDb, cfg.musicBoostDb, cfg.airplayBoostDb},
@@ -610,6 +636,7 @@ int main(int argc, char** argv) {
       // Soloist on this console: audio arrives on the net port, everything else via its API
       link = std::make_unique<sr::SoloistLink>(cfg.soloistWs, cfg.dns, cfg.caBundle, spotifyMeta);
       spotify = link.get();
+      link->setAudioWatch(&net, &net.muted);  // silent-but-alive hang detection
       sr::logf("soloist: using its API at %s for track info and controls", cfg.soloistWs.c_str());
     }
     // The gains the settings menu shows, mirrored here: the sink thread reads them in its
@@ -682,7 +709,7 @@ int main(int argc, char** argv) {
         initial.dlnaInput = sw ? sw->inputEnabled(sr::FolderKind::Dlna) : cfg.dlna;
         initial.airplayInput = sw ? sw->inputEnabled(sr::FolderKind::AirPlay) : cfg.airplay;
         initial.wheelIcon = native->wheelIcon();
-        initial.wheelHint = native->hint();
+        initial.wheelHint = int32_t(cfg.wheelHint);
         initial.liveLabel = native->liveLabel();
         initial.coverSource = covers ? int32_t(covers->source()) : 0;
         std::function<sr::SettingsValues()> readLive = [&settingsMu, &settingsBoostDb, &settingsMusicBoostDb,
@@ -698,7 +725,7 @@ int main(int argc, char** argv) {
           v.dlnaInput = sw ? sw->inputEnabled(sr::FolderKind::Dlna) : cfg.dlna;
           v.airplayInput = sw ? sw->inputEnabled(sr::FolderKind::AirPlay) : cfg.airplay;
           v.wheelIcon = native->wheelIcon();
-          v.wheelHint = native->hint();
+          v.wheelHint = int32_t(native->hintMode());
           v.liveLabel = native->liveLabel();
           v.coverSource = covers ? int32_t(covers->source()) : 0;
           return v;
@@ -782,8 +809,9 @@ int main(int argc, char** argv) {
             updates.emplace_back("wheel_icon", v.wheelIcon ? "1" : "0");
           }
           if ((mask & sr::SettingsMenu::kChangedWheelHint) && v.wheelHint != live.wheelHint) {
-            native->setHint(v.wheelHint);
-            updates.emplace_back("wheel_hint", v.wheelHint ? "1" : "0");
+            const sr::HintMode m = sr::clampHintMode(v.wheelHint);
+            native->setHintMode(m);
+            updates.emplace_back("wheel_hint", sr::hintModeName(m));
           }
           if ((mask & sr::SettingsMenu::kChangedLiveLabel) && v.liveLabel != live.liveLabel) {
             native->setLiveLabel(v.liveLabel);
@@ -839,6 +867,9 @@ int main(int argc, char** argv) {
   if (quitWatcher.joinable()) quitWatcher.join();
   if (drain.joinable()) drain.join();
   sink->stop();
+  // Both the sink thread and the quit-watcher are joined now: a full drain is
+  // safe (never concurrent with the quit-watcher's bounded flush).
+  sr::flushSinkLogs(64);
   // Snapshot writer stop: signal only (no join), so a hung filesystem cannot
   // hold up shutdown; its thread exits on its own.
   sr::stopHealthSnapshotWriter();

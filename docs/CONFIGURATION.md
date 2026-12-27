@@ -68,7 +68,7 @@ Both run natively in `radio305-core.elf`: no slx, no Soloist. Both are off by de
 
 | Key | Default | Meaning |
 |---|---|---|
-| `wheel_hint` | `1` | Show the button line (`[L2] [R2] Skip   Both: Input`) under the song. `0` = off. |
+| `wheel_hint` | `auto` | The button line under the song: `[△] Pause   [L2]/[R2] Skip   [L2]+[R2] Input`. Modes: `off` (hidden), `minimal` (Pause and Skip only; shows Input when neither applies), `auto` (full line at first; collapses to minimal after you use it or after 3 wheel opens; re-expands on an input switch), `always` (full line always). Legacy `0` = `off`, `1` = `always`. |
 | `wheel_icon` | `1` | Album art (or the input's picture) on the station's wheel icon. `0`: the station keeps its own icon. |
 | `live_label` | `1` | The open wheel shows a new song at once. `watch`: log only, don't refresh. `0`: off. |
 | `song_line` | `0` | Experimental, **leave at 0**: `1` puts the song in the game's own song line, but the game only reads it once, so it keeps showing the first song (see `docs/design/song-line.md`; a v2 is being designed). |
@@ -98,7 +98,7 @@ With `settings_menu=1` (the default), Pause > Settings > Audio has a **Radio 305
 | AirPlay Input | on/off (default off) | | `airplay` |
 | Online Covers | stepper: 1 None, 2 Deezer, 3 MusicBrainz | | None: `online_covers=0`. Deezer: `online_covers=1` and `cover_source=deezer`. MusicBrainz: `online_covers=1` and `cover_source=musicbrainz` |
 | Wheel Album Art | on/off | | `wheel_icon` |
-| Wheel Button Hint | on/off | | `wheel_hint` |
+| Wheel Button Hint | stepper: 1 Off, 2 Minimal, 3 Auto, 4 Always | | `wheel_hint=off`, `minimal`, `auto`, `always` |
 | Live Label Mode | stepper: 1 Off, 2 Watch, 3 Active | | `live_label=0`, `live_label=watch`, `live_label=1` |
 
 The section has at most 12 rows. Online Covers is the one that can be missing: it needs a DNS server (see `dns`).

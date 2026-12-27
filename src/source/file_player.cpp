@@ -39,6 +39,8 @@ FilePlayer::FilePlayer(const MusicLibrary& lib, TrackFn onTrack) : lib_(lib), on
   }
 }
 
+void FilePlayer::setOnTrackFolder(std::function<void(int, const NowPlaying&)> cb) { onTrackFolder_ = std::move(cb); }
+
 void FilePlayer::activate(int folder) {
   if (folder >= 0 && (size_t(folder) >= places_.size() || places_[size_t(folder)].order.empty())) folder = -1;
   want_ = folder;
@@ -59,19 +61,27 @@ void FilePlayer::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
     dec.reset();
     pending.clear();
   };
+  // The song's announcement: with its folder index when the owner asked for it.
+  auto announce = [&](const NowPlaying& np) {
+    if (onTrackFolder_)
+      onTrackFolder_(cur, np);
+    else if (onTrack_)
+      onTrack_(np);
+  };
 
   while (running) {
     const int want = want_;
     if (want != cur) {
       close();
       cur = want;
+      skip_.store(0);  // a Next/Prev asked in the old folder must not leak into this one
       if (cur >= 0) {
         const auto& p = places_[size_t(cur)];
         logf("music: folder %d \"%s\": song %zu/%zu", cur, lib_.folders()[size_t(cur)].shown.c_str(), p.pos + 1,
              p.order.size());
       }
     }
-    if (cur < 0 || paused_) {
+    if (cur < 0) {
       std::this_thread::sleep_for(50ms);
       continue;
     }
@@ -81,6 +91,8 @@ void FilePlayer::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
       pending.clear();
       pl.frame = 0;
       pl.pos = (pl.pos + pl.order.size() + size_t(s > 0 ? 1 : pl.order.size() - 1)) % pl.order.size();
+      // Flushing on every skip, a paused one included, is intentional: audio from before the skip
+      // must never play when the listener resumes.
       pipe.requestFlush();
     }
     if (!dec) {
@@ -107,7 +119,7 @@ void FilePlayer::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
       np.album = lib_.folders()[size_t(cur)].shown;
       np.trackId = path;
       reannounce_ = false;
-      if (onTrack_) onTrack_(np);
+      announce(np);
       logf("music: playing %s (%u Hz, %u ch)%s", path.c_str(), dec->rate(), dec->channels(),
            frame ? " (resumed)" : "");
     } else if (reannounce_.exchange(false)) {
@@ -117,7 +129,13 @@ void FilePlayer::run(PcmPipeline& pipe, const std::atomic<bool>& running) {
       if (np.title.empty()) titleFromFileName(path, np.title, np.artist);
       np.album = lib_.folders()[size_t(cur)].shown;
       np.trackId = path;
-      if (onTrack_) onTrack_(np);
+      announce(np);
+    }
+    // Paused: the song above is still announced (Next/Prev and re-entry show it), but no audio
+    // is decoded or pushed.
+    if (paused_) {
+      std::this_thread::sleep_for(50ms);
+      continue;
     }
 
     if (pending.empty()) {

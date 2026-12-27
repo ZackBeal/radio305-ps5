@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -90,9 +91,49 @@ bool sendAll(int fd, const void* p, size_t n) {
   const auto* c = static_cast<const uint8_t*>(p);
   while (n) {
     const ssize_t w = send(fd, c, n, MSG_NOSIGNAL);
+    if (w < 0 && errno == EINTR) continue;  // retry without extending any caller deadline
     if (w <= 0) return false;
     c += w;
     n -= size_t(w);
+  }
+  return true;
+}
+
+bool sendAllBounded(int fd, const void* p, size_t n, uint32_t timeoutMs,
+                    const std::atomic<bool>* running) {
+  const auto* c = static_cast<const uint8_t*>(p);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  while (n) {
+    if (running && !running->load(std::memory_order_relaxed)) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      errno = ETIMEDOUT;
+      return false;
+    }
+    const ssize_t w = send(fd, c, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (w > 0) {
+      c += w;
+      n -= size_t(w);
+      continue;
+    }
+    if (w < 0 && errno == EINTR) continue;
+    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const auto leftMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      int waitMs = leftMs > 100 ? 100 : int(leftMs);  // short slices keep `running` responsive
+      if (waitMs < 1) waitMs = 1;
+      pollfd pf{fd, POLLOUT, 0};
+      const int pr = poll(&pf, 1, waitMs);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (pr == 0) continue;
+      if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+      continue;
+    }
+    if (w == 0) return false;
+    return false;
   }
   return true;
 }

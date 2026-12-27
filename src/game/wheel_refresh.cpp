@@ -6,11 +6,13 @@
 #include <cstring>
 
 #include "../platform/platform.hpp"
+#include "trigger_gesture.hpp"
 
 namespace sr {
 
 namespace {
 constexpr uint32_t kBucket = 0x210;  // 16 control bytes + 16 slots of 0x20
+constexpr uint32_t kPadBusyMask = TriggerGesture::kL2 | TriggerGesture::kR2 | TriggerGesture::kTriangle;
 constexpr uint32_t kMaxBuckets = 64, kMaxCap = 64, kMaxWheel = 64;
 constexpr double kQuiet = 0.15, kGap = 0.6, kServeTimeout = 2.0;
 bool same(const WheelRefresh::Queue& a, const WheelRefresh::Queue& b) { return !std::memcmp(&a, &b, sizeof a); }
@@ -103,7 +105,7 @@ void WheelRefresh::step(double now, bool open, uint64_t station, uint32_t held) 
     return;
   }
   if (!same(q, last_) || q.count) quietSince_ = now;
-  if (held != lastHeld_ || (held & 3)) padSince_ = now;  // L2 / R2 (0x1 / 0x2) must be up
+  if (held != lastHeld_ || (held & kPadBusyMask)) padSince_ = now;  // L2 / R2 / Triangle must be up
   lastHeld_ = held;
 
   if (stage_ == Stage::Sent) {

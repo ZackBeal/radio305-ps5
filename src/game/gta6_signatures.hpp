@@ -323,6 +323,32 @@ inline std::vector<Signature> signatures() {
        "2B 43 6C 89 43 7C 48 8B 43 40 48 85 C0 74 0E 48 8B 40 08 48 8B 38 48 85 FF 75 19 EB 2C 48 8B 4B 48 B8 01 00 00 00 "
        "48 85 C9 74 23 48 8B 79 10 48 85 FF 74 1A 8B 35 ?? ?? ?? ?? 48 8B 07 FF 50 08 48 85 C0 74 04",
        K::Rip, 166, 170, 0, true},
+
+      // Radio manager list-dirty flag (+0x978): 01.002.001 0x669FD29.
+      {"radio_mgr.list_dirty", "41 80 BF ?? ?? ?? ?? 01 75 2A 49 63 B7 40 08 00 00", K::Imm32, 3, 0, 0, true},
+      // Station reception / radio manager field (+0x64C): 01.002.001 0x1715BF2.
+      {"station.reception",
+       "C4 C1 7A 10 86 ?? ?? ?? ?? C5 F0 57 C9 C5 F8 2E C1 75 ?? 7A ?? EB ?? 81 78 08 26 8C 54 48", K::Imm32, 5, 0, 0,
+       true},
+      // Vehicle emitter vtable (+0x00..+0x18): 01.002.001 0xA350FA0 at 0x49BB793.
+      {"emitter.veh_vtable",
+       "48 89 DF E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? B9 FF FF FF FF C5 F8 57 C0 C5 FC 11 83 E8", K::Rip, 11, 15, 0, true},
+      // Vehicle emitter destructor/evict: 01.002.001 0x1715B40.
+      {"emitter.veh_evict",
+       "55 48 89 E5 41 57 41 56 53 50 48 85 F6 74 ?? 48 8B 86 68 03 00 00 49 89 F6 B3 01 8B 48 01", K::Match, 0, 0, 0,
+       true},
+      // Port emitter vtable (+0x00..+0x18): 01.002.001 0xA350D40 at 0x4514DA0.
+      {"emitter.port_vtable",
+       "55 48 89 E5 53 50 48 8D 05 ?? ?? ?? ?? 48 89 FB 48 89 07 48 8B BF E8 03 00 00 48 85 FF 74 12", K::Rip, 9, 13, 0,
+       true},
+      // Port emitter destructor/evict: 01.002.001 0x4514E80.
+      {"emitter.port_evict",
+       "55 48 89 E5 41 56 53 48 85 F6 74 ?? 48 8B 86 68 03 00 00 B3 01 8B 48 01 89 CA 83 E2 0C 83 FA 04", K::Match, 0, 0,
+       0, true},
+      // Emitter evict slot (+0x20): 01.002.001 0xE43DD8.
+      {"emitter.evict_slot",
+       "48 8B 03 48 89 DF 4C 89 F6 FF 50 ?? 84 C0 0F 84 ?? ?? ?? ?? BB 01 00 00 00 C5 F8 57 C0", K::Imm8, 11, 0, 0,
+       true},
   };
   return s;
 }

@@ -55,12 +55,17 @@ constexpr uint64_t stream2 = 0x71000, streamOther = 0x72000, arrayBase = 0x80000
 constexpr uint64_t streamVt = 0x90000, clockFn = 0x90100;
 constexpr uint32_t stationHash = 0xFD094486;
 constexpr uint64_t orig(uint64_t obj) { return obj * 8; }
+constexpr uint64_t vehVt = 0xA0000, portVt = 0xA0100, vehOrig = 0xA0200, portOrig = 0xA0300;
+constexpr uint32_t evictSlot = 0x20;
 
 sr::TakeoverAddrs takeoverAddrs() {
   sr::TakeoverAddrs a;
   a.mgrGlobal = mgrG, a.count = 0x840, a.list = 0x40, a.wheel = 0x964, a.callbacks = 0xD78, a.asset = 0x368;
+  a.listDirty = 0x978, a.reception = 0x64C;
   a.currentTrack = fn, a.textVtable = textVt;
   a.text = {0x4000, 0x4008, 0x4010, 0x4018};
+  a.evict = {vehVt, vehOrig, portVt, portOrig, evictSlot, a.asset, a.reception,
+             {0xAB00, 0xAB01, 0xAB02, 0xAB03}, {0xCD00, 0xCD01, 0xCD02, 0xCD03}};
   return a;
 }
 
@@ -112,6 +117,14 @@ void setup(Game& g) {
   g.put(mgr + a.list + 8, otherStation);
   g.put<uint64_t>(ourStation + a.asset, 0x62000);
   g.put<uint32_t>(0x62008, stationHash);
+  // Fake emitter vtables for the reception (evict) hook: fingerprints at +0x00..+0x18 and
+  // the original predicate slots at +0x20.
+  for (unsigned i = 0; i < 4; ++i) {
+    g.put<uint64_t>(vehVt + 8 * i, 0xAB00 + i);
+    g.put<uint64_t>(portVt + 8 * i, 0xCD00 + i);
+  }
+  g.put<uint64_t>(vehVt + evictSlot, vehOrig);
+  g.put<uint64_t>(portVt + evictSlot, portOrig);
   g.put(streamVt + songAddrs().track.clockSlot, clockFn);
   play(g, ourStation, stream1, 5042);
   play(g, otherStation, streamOther, 5042);

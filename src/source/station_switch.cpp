@@ -135,20 +135,34 @@ void StationSwitch::SpotifyMeta::onNowPlaying(const NowPlaying& np) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.spotifyNp_ = np;
   s_.haveSpotifyNp_ = true;
-  if (np.title.empty()) s_.spotifyCover_.clear();  // nothing loaded: its cover goes with it
+  if (np.title.empty()) {
+    s_.spotifyCover_.clear();  // nothing loaded: its cover goes with it
+    s_.spotifyPending_.active = false;
+  }
   if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onPlaybackState(bool playing) {
   std::lock_guard<std::mutex> lk(s_.mx_);
+  const int64_t now = s_.nowLocked();
+  // Soloist's echo settles a pending Triangle intent (or it has run out).
+  PendingSpotifyPause& pend = s_.spotifyPending_;
+  if (pend.active && (pend.wantPaused == !playing || now - pend.atMs >= kSpotifyPendingMs)) pend.active = false;
+  const bool wasPlaying = s_.spotifyPlaying_;
   s_.spotifyPlaying_ = playing;
   if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) {
     for (auto* m : s_.outs_) m->onPlaybackState(playing);
     s_.showSpotify(false);
+    // A confirmed pause flushes what is left of Spotify's audio. Not a late "paused" echo of a
+    // pause-then-play double tap (a play is still asked for). The flush is requested under mx_, as
+    // the folder switches do, so a concurrent switch cannot slip in between.
+    const bool playIntent = s_.spotifyPending_.active && !s_.spotifyPending_.wantPaused;
+    if (!playing && wasPlaying && !playIntent) s_.pipe_.requestFlush();
   }
 }
 void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
   std::lock_guard<std::mutex> lk(s_.mx_);
   s_.link_ = link;
+  if (link != SourceLink::Ready) s_.spotifyPending_.active = false;
   if (s_.cur_ >= 0 && s_.lib_.folders()[size_t(s_.cur_)].isSpotify()) s_.showSpotify(false);
 }
 void StationSwitch::SpotifyMeta::onCoverArt(const std::vector<uint8_t>& rgba) {
@@ -175,7 +189,11 @@ void StationSwitch::SpotifyMeta::onCoverArt(const std::vector<uint8_t>& rgba) {
 void StationSwitch::onDlnaState(const DlnaInfo& info) {
   std::lock_guard<std::mutex> lk(mx_);
   dlnaInfo_ = info;
-  if (!info.playing && !info.paused) dlnaCover_.clear();  // idle again: its picture goes with it
+  if (!info.playing && !info.paused) {  // idle again: its picture goes with it, and a finished cast
+    dlnaCover_.clear();                 // is not left paused for the next one
+    dlnaLocalPaused_ = false;
+    if (!userPaused_ && dlna_) dlna_->setPaused(false);
+  }
   if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isDlna()) {
     for (auto* m : outs_) m->onPlaybackState(info.playing && !info.paused);
     showDlna(false);
@@ -195,12 +213,17 @@ void StationSwitch::onDlnaCover(const std::vector<uint8_t>& rgba) {
 void StationSwitch::setAirPlay(Controllable* control, std::function<void(bool)> setActive, std::string displayName) {
   std::lock_guard<std::mutex> ctl(ctlMx_);  // waits out an in-flight call on the old receiver
   std::lock_guard<std::mutex> lk(mx_);
+  const bool changed = control != airPlay_;
   airPlay_ = control;
   airPlaySetActive_ = std::move(setActive);
   airPlayDeviceName_ = displayName.empty() ? "AirPlay" : std::move(displayName);
-  if (!control) {  // unbound: nothing left to resume, nothing queued for it
+  if (changed) {  // another receiver, or none: it inherits no resume, hold, state or cover of the last one
     resumeAirPlay_ = false;
     airPlayQueue_.clear();
+    airPlayLocalPaused_ = false;
+    airPlayInfo_ = AirPlayInfo{};
+    airPlayCover_.clear();
+    if (cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isAirPlay()) showAirPlay(true);
   }
   // Called under mx_ like the display callbacks: the receiver's setActive only records the
   // flag (an atomic on its side), so it cannot re-enter here.
@@ -214,10 +237,13 @@ void StationSwitch::setAirPlay(Controllable* control, std::function<void(bool)> 
 void StationSwitch::onAirPlayState(const AirPlayInfo& info) {
   std::lock_guard<std::mutex> lk(mx_);
   airPlayInfo_ = info;
-  if (!info.connected) resumeAirPlay_ = false;  // a sender that left has nothing to resume
+  // A sender that left has nothing to resume. The listener's hold (airPlayLocalPaused_) outlives
+  // it, like the receiver's own pause: it comes back with the next session, and Triangle or unbinding
+  // releases it.
+  if (!info.connected) resumeAirPlay_ = false;
   if (!info.playing && !info.paused) airPlayCover_.clear();  // idle again: its picture goes with it
   if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isAirPlay()) {
-    for (auto* m : outs_) m->onPlaybackState(info.playing && !info.paused);
+    for (auto* m : outs_) m->onPlaybackState(info.connected && info.playing && !info.paused);
     showAirPlay(false);
   }
 }
@@ -225,7 +251,8 @@ void StationSwitch::onAirPlayState(const AirPlayInfo& info) {
 void StationSwitch::onAirPlayCover(const StationSwitch::CoverImage& rgba) {
   std::lock_guard<std::mutex> lk(mx_);
   airPlayCover_ = rgba;
-  if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isAirPlay() && (airPlayInfo_.playing || airPlayInfo_.paused) && !rgba.empty()) {
+  if (cur_ >= 0 && lib_.folders()[size_t(cur_)].isAirPlay() && airPlayInfo_.connected &&
+      (airPlayInfo_.playing || airPlayInfo_.paused) && !rgba.empty()) {
     for (auto* m : outs_) m->onCoverArt(rgba);
     shownPic_ = 2;
   }
@@ -238,6 +265,7 @@ void StationSwitch::showSpotify(bool force) {
   std::string name = f.shown;
   NowPlaying np;
   bool song = false;
+  bool playing = false;  // what the wheel shows: Soloist's state, or a pending Triangle intent
   switch (link_) {
     case SourceLink::Connecting:
       np.title = "Starting...";
@@ -248,10 +276,15 @@ void StationSwitch::showSpotify(bool force) {
     case SourceLink::SignedOut:
       np.title = "Not signed in", np.artist = "Pair it again from the Spotify app";
       break;
+    case SourceLink::Stalled:
+      // Issue #1: Soloist kept answering but its audio stopped; sr-launch restarts it.
+      np.title = "Spotify stalled", np.artist = "Restarting Soloist";
+      break;
     case SourceLink::Ready:
       if (haveSpotifyNp_ && !spotifyNp_.title.empty()) {
         np = spotifyNp_, song = true;
-        if (!spotifyPlaying_) name += " (paused)";
+        playing = spotifyEffectivePlayingLocked(nowLocked());
+        if (!playing) name += " (paused)";
       } else {
         np.title = "Nothing playing", np.artist = connectHint_;
       }
@@ -259,7 +292,7 @@ void StationSwitch::showSpotify(bool force) {
   }
   if (display_.setName && (force || name != shownName_)) display_.setName(name);
   shownName_ = name;
-  if (display_.setSkippable) display_.setSkippable(song);
+  display_.setControls(song, !song ? PauseAction::None : playing ? PauseAction::Pause : PauseAction::Play);
   const std::string text = np.title + "\n" + np.artist;
   if (force || text != shownText_)
     for (auto* m : outs_) m->onNowPlaying(np);
@@ -281,8 +314,9 @@ void StationSwitch::showDlna(bool force) {
   std::string name = f.shown;
   NowPlaying np;
   const bool active = dlnaInfo_.playing || dlnaInfo_.paused;
+  const bool effLocal = userPaused_ || dlnaLocalPaused_;  // held by the listener (wheel or Triangle)
   if (active) {
-    if (dlnaInfo_.paused || userPaused_) name += " (paused)";
+    if (dlnaInfo_.paused || effLocal) name += " (paused)";
     np.title = dlnaInfo_.title.empty() ? "DLNA stream" : dlnaInfo_.title;
     np.artist = dlnaInfo_.artist;
   } else {
@@ -291,7 +325,11 @@ void StationSwitch::showDlna(bool force) {
   }
   if (display_.setName && (force || name != shownName_)) display_.setName(name);
   shownName_ = name;
-  if (display_.setSkippable) display_.setSkippable(false);
+  // Pause hint: Play while the listener holds it, Pause while the cast plays; none while the
+  // caster paused it (its transport is the caster's to resume).
+  const PauseAction pa = (dlnaInfo_.playing || dlnaLocalPaused_) ? (effLocal ? PauseAction::Play : PauseAction::Pause)
+                                                                 : PauseAction::None;
+  display_.setControls(false, pa);
   const std::string text = np.title + "\n" + np.artist;
   if (force || text != shownText_)
     for (auto* m : outs_) m->onNowPlaying(np);
@@ -312,9 +350,9 @@ void StationSwitch::showAirPlay(bool force) {
   const MusicFolder& f = lib_.folders()[size_t(cur_)];
   std::string name = f.shown;
   NowPlaying np;
-  const bool active = airPlayInfo_.playing || airPlayInfo_.paused;
+  // Active only while the sender is connected: a disconnected receiver always reads "Waiting for AirPlay".
+  const bool active = airPlayInfo_.connected && (airPlayInfo_.playing || airPlayInfo_.paused);
   if (active) {
-    if (airPlayInfo_.paused || userPaused_) name += " (paused)";
     np.title = airPlayInfo_.title.empty() ? "Streaming" : airPlayInfo_.title;
     np.artist = airPlayInfo_.artist;
     np.album = airPlayInfo_.album;
@@ -325,10 +363,20 @@ void StationSwitch::showAirPlay(bool force) {
     np.title = "Connected";
     np.artist = "Play audio on your device";
   }
+  // Held by the wheel, by Triangle, or by the sender's own pause: shown while connected (the hint says Play).
+  if (airPlayInfo_.connected && (userPaused_ || airPlayLocalPaused_ || airPlayInfo_.paused)) name += " (paused)";
   if (display_.setName && (force || name != shownName_)) display_.setName(name);
   shownName_ = name;
-  // Skip only while the sender is playing and takes remote commands (DACP ready).
-  if (display_.setSkippable) display_.setSkippable(airPlayInfo_.playing && airPlayInfo_.canSkip);
+  // Skip while the sender plays and takes remote commands (DACP). Triangle: Play while a hold stands (the
+  // listener's, or the sender's own pause; releasing needs no DACP), else Pause/Play from the
+  // sender's state when DACP is up, else none. None while disconnected or unbound.
+  const bool holdShown = airPlayLocalPaused_ || airPlayInfo_.paused;
+  const PauseAction pa = !airPlay_ || !airPlayInfo_.connected ? PauseAction::None
+                         : holdShown                          ? PauseAction::Play
+                         : !airPlayInfo_.canSkip              ? PauseAction::None
+                         : airPlayInfo_.playing               ? PauseAction::Pause
+                                                              : PauseAction::Play;
+  display_.setControls(airPlayInfo_.connected && airPlayInfo_.playing && airPlayInfo_.canSkip, pa);
   const std::string text = np.title + "\n" + np.artist;
   if (force || text != shownText_)
     for (auto* m : outs_) m->onNowPlaying(np);
@@ -344,9 +392,34 @@ void StationSwitch::showAirPlay(bool force) {
   }
 }
 
-void StationSwitch::onFileTrack(const NowPlaying& np) {
+// ---- Local (Files) side: the name, the Triangle hint, and the cached song of the folder tuned ----
+void StationSwitch::showLocal(bool repaintCover) {
+  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;  // silent idle: nothing to show
+  const MusicFolder& f = lib_.folders()[size_t(cur_)];
+  const bool paused = userPaused_ || localPaused_;
+  const std::string name = f.shown + (paused ? " (paused)" : "");
+  if (name != shownName_) {  // an unchanged name is not sent again (a song change never resends it)
+    shownName_ = name;
+    if (display_.setName) display_.setName(name);
+  }
+  // The cached song goes out again on entry (repaintCover); onFileTrack forwards a new one itself.
+  if (repaintCover && haveLocalNp_ && localNpFolder_ == cur_)
+    for (auto* m : outs_) m->onNowPlaying(localNp_);
+  // Skip on any folder with songs, even before its first song is announced. Triangle only with a song on
+  // the wheel, or while held: Pause while it plays, Play while it is held.
+  const bool holdable = haveLocalNp_ || paused;
+  display_.setControls(!f.tracks.empty(),
+                       !holdable ? PauseAction::None : paused ? PauseAction::Play : PauseAction::Pause);
+}
+
+void StationSwitch::onFileTrack(const NowPlaying& np, int folder) {
   std::lock_guard<std::mutex> lk(mx_);
   if (cur_ < 0 || size_t(cur_) >= lib_.folders().size() || lib_.folders()[size_t(cur_)].kind != FolderKind::Files) return;
+  if (folder >= 0 && folder != cur_) return;  // announced by a folder we have left: not this input's song
+  localNp_ = np;
+  haveLocalNp_ = !np.title.empty();
+  localNpFolder_ = cur_;
+  showLocal(false);
   for (auto* m : outs_) m->onNowPlaying(np);
   if (artThread_.joinable() && !np.trackId.empty()) {  // the song's own cover (trackId = its path)
     {
@@ -355,6 +428,91 @@ void StationSwitch::onFileTrack(const NowPlaying& np) {
     }
     artCv_.notify_one();
   }
+}
+
+// ---- Triangle play/pause: the tuned input's own pause; the wheel's pause (setPaused) is untouched ----
+int64_t StationSwitch::nowLocked() const {
+  if (clockMs_) return clockMs_();
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void StationSwitch::setClockForTest(std::function<int64_t()> clockMs) {
+  std::lock_guard<std::mutex> lk(mx_);
+  clockMs_ = std::move(clockMs);
+}
+
+void StationSwitch::reconcilePending() {
+  std::lock_guard<std::mutex> lk(mx_);
+  if (!spotifyPending_.active || nowLocked() - spotifyPending_.atMs < kSpotifyPendingMs) return;
+  spotifyPending_.active = false;  // unconfirmed and run out: Soloist's own state stands again
+  if (cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isSpotify()) showSpotify(false);
+}
+
+bool StationSwitch::spotifyEffectivePlayingLocked(int64_t now) {
+  if (spotifyPending_.active && now - spotifyPending_.atMs < kSpotifyPendingMs) return !spotifyPending_.wantPaused;
+  spotifyPending_.active = false;  // no echo in time: Soloist's own state stands again
+  return spotifyPlaying_;
+}
+
+void StationSwitch::togglePaused() {
+  std::lock_guard<std::mutex> ctl(ctlMx_);
+  std::vector<bool> pauses;
+  bool flush = false;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    flush = togglePausedLocked();
+    pauses.swap(airPlayQueue_);
+  }
+  // The sender is called with mx_ released (its callbacks re-enter onAirPlayState), then the
+  // flush: a pause must not leave the last buffered audio playing.
+  drainAirPlay(pauses);
+  if (flush) pipe_.requestFlush();
+}
+
+bool StationSwitch::togglePausedLocked() {
+  if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return false;  // silent idle: nothing to pause
+  const MusicFolder& f = lib_.folders()[size_t(cur_)];
+  if (f.isSpotify()) {
+    if (link_ != SourceLink::Ready || !spotify_ || !haveSpotifyNp_ || spotifyNp_.title.empty()) return false;
+    const int64_t now = nowLocked();
+    const bool wantPaused = spotifyEffectivePlayingLocked(now);  // playing now: ask for a pause
+    spotifyPending_.active = true;
+    spotifyPending_.wantPaused = wantPaused;
+    spotifyPending_.atMs = now;
+    spotify_->setPaused(wantPaused);
+    showSpotify(false);
+    return false;  // no flush here: the confirmed pause echo flushes (onPlaybackState)
+  }
+  if (f.isAirPlay()) {
+    // Nothing answers while the sender is gone. Releasing a hold needs no DACP; starting a pause (or
+    // a play the sender's own pause asks for) does. Triangle writes only airPlayLocalPaused_; the sender
+    // follows the wheel's pause as well.
+    if (!airPlay_ || !airPlayInfo_.connected) return false;
+    const bool holding = airPlayLocalPaused_ || airPlayInfo_.paused;
+    if (!holding && !airPlayInfo_.canSkip) return false;
+    const bool effPaused = holding || userPaused_ || !airPlayInfo_.playing;
+    airPlayLocalPaused_ = !effPaused;
+    showAirPlay(false);
+    airPlayQueue_.push_back(userPaused_ || airPlayLocalPaused_);
+    return airPlayLocalPaused_;  // flushed by togglePaused after the drain
+  }
+  if (f.isDlna()) {
+    if (!dlna_ || (dlnaInfo_.paused && !dlnaLocalPaused_) || (!dlnaInfo_.playing && !dlnaLocalPaused_)) return false;
+    const bool effLocal = userPaused_ || dlnaLocalPaused_;
+    dlnaLocalPaused_ = !effLocal;
+    dlna_->setPaused(userPaused_ || dlnaLocalPaused_);
+    showDlna(false);
+    return dlnaLocalPaused_;  // flushed by togglePaused after the release
+  }
+  // Files (Local): its own hold (localPaused_), kept across the wheel's folder changes. The wheel's
+  // pause is read, never written. No flush: a resume keeps the buffered audio.
+  if (!haveLocalNp_ && !(userPaused_ || localPaused_)) return false;
+  const bool effLocal = userPaused_ || localPaused_;
+  localPaused_ = !effLocal;
+  files_.setPaused(userPaused_ || localPaused_);
+  showLocal(false);
+  return false;
 }
 
 // ---- AirPlay controls: called with mx_ held (the queue) and without it (the calls) ----
@@ -417,8 +575,8 @@ int StationSwitch::nextEligibleLocked() const {
 void StationSwitch::enterIdleLocked(bool airPlayOff) {
   // Stop whichever input is being left, then silence everything: this is the clean
   // state when no input is enabled (or none has anything to play).
-  if (cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isSpotify() && spotifyPlaying_ &&
-      spotify_) {
+  if (cur_ >= 0 && size_t(cur_) < lib_.folders().size() && lib_.folders()[size_t(cur_)].isSpotify() &&
+      spotifyEffectivePlayingLocked(nowLocked()) && spotify_) {
     spotify_->setPaused(true);
     resumeSpotify_ = true;  // picking Spotify again resumes it, as selectFolder does
   }
@@ -434,7 +592,7 @@ void StationSwitch::enterIdleLocked(bool airPlayOff) {
   if (display_.setBoostDb) display_.setBoostDb(gains_.musicDb);
   if (display_.setName) display_.setName("Radio 305");
   shownName_ = "Radio 305";
-  if (display_.setSkippable) display_.setSkippable(false);
+  display_.setControls(false, PauseAction::None);
   NowPlaying np;
   np.title = "All inputs off";
   for (auto* m : outs_) m->onNowPlaying(np);
@@ -453,7 +611,8 @@ void StationSwitch::switchLocked(int k, bool airPlayOff) {
   const std::string from =
       cur_ >= 0 && size_t(cur_) < lib_.folders().size() ? lib_.folders()[size_t(cur_)].shown : "";
   logf("radio: folder %d \"%s\" -> %d \"%s\"", cur_, from.c_str(), k, lib_.folders()[size_t(k)].shown.c_str());
-  if (wasSpotify && spotifyPlaying_ && spotify_) {  // pause Spotify while another input plays
+  // Pause Spotify while another input plays (a pause the listener just asked for counts as paused)
+  if (wasSpotify && spotifyEffectivePlayingLocked(nowLocked()) && spotify_) {
     spotify_->setPaused(true);
     resumeSpotify_ = true;
   }
@@ -472,6 +631,8 @@ void StationSwitch::enter(int k, bool announce) {
   const MusicFolder& f = lib_.folders()[size_t(k)];
   cur_ = k;
   allDisabled_ = false;
+  // A pending Triangle intent survives leaving and re-entering Spotify until Soloist confirms it or it runs out.
+  if (spotifyPending_.active && nowLocked() - spotifyPending_.atMs >= kSpotifyPendingMs) spotifyPending_.active = false;
   if (display_.setBoostDb) display_.setBoostDb(gainFor(f, gains_));
   if (f.isSpotify()) {
     files_.activate(-1);
@@ -489,7 +650,7 @@ void StationSwitch::enter(int k, bool announce) {
     if (netMuted_) *netMuted_ = true;
     if (airPlaySetActive_) airPlaySetActive_(false);
     if (dlnaSetActive_) dlnaSetActive_(true);
-    if (dlna_) dlna_->setPaused(userPaused_);
+    if (dlna_) dlna_->setPaused(userPaused_ || dlnaLocalPaused_);
     shownPic_ = 0;
     if (announce) showDlna(true);  // what the renderer is playing, or "Waiting for cast"
   } else if (f.isAirPlay()) {
@@ -501,7 +662,7 @@ void StationSwitch::enter(int k, bool announce) {
     // across a sender that reconnected. Otherwise a pause left on the sender is cleared: we
     // paused it on the way out, or a local pause outlived an earlier session. DACP is a no-op
     // while disconnected, so a leftover pause is cleared locally then.
-    if (userPaused_) {
+    if (userPaused_ || airPlayLocalPaused_) {
       if (airPlay_) airPlayQueue_.push_back(true);
     } else if (airPlay_ && (airPlayInfo_.paused || (resumeAirPlay_ && airPlayInfo_.connected))) {
       airPlayQueue_.push_back(false);
@@ -512,15 +673,19 @@ void StationSwitch::enter(int k, bool announce) {
   } else {
     if (dlnaSetActive_) dlnaSetActive_(false);
     if (airPlaySetActive_) airPlaySetActive_(false);
-    if (display_.setName) display_.setName(f.shown);
-    if (display_.setSkippable) display_.setSkippable(true);
+    // Re-entering the same Files folder shows its song again; another folder's song is dropped.
+    if (localNpFolder_ != cur_) {
+      haveLocalNp_ = false;
+      localNp_ = NowPlaying{};
+    }
     shownPic_ = 0;
     if (netMuted_) *netMuted_ = true;
     // the song's art thread decides the picture (its own, the folder's, online, none): no flash of
     // the fallback first; without one, the folder's picture right away
     if (display_.folderPicture && (!artThread_.joinable() || !announce)) display_.folderPicture(f.cover);
-    files_.setPaused(userPaused_);
+    files_.setPaused(userPaused_ || localPaused_);
     files_.activate(k);
+    showLocal(true);  // the name with its pause, the Triangle hint, and the cached song
     if (announce) files_.reannounce();
   }
 }
@@ -706,17 +871,20 @@ void StationSwitch::setPaused(bool p) {
 
 void StationSwitch::setPausedLocked(bool p) {
   userPaused_ = p;  // remembered even in silent idle, and applied when an input is entered
+  spotifyPending_.active = false;
   if (cur_ < 0 || size_t(cur_) >= lib_.folders().size()) return;
+  // An input the listener paused with Triangle stays paused when the wheel resumes.
   if (lib_.folders()[size_t(cur_)].isSpotify()) {
     if (spotify_) spotify_->setPaused(p);
   } else if (lib_.folders()[size_t(cur_)].isDlna()) {
-    if (dlna_) dlna_->setPaused(p);
+    if (dlna_) dlna_->setPaused(p || dlnaLocalPaused_);
     showDlna(false);
   } else if (lib_.folders()[size_t(cur_)].isAirPlay()) {
     showAirPlay(false);  // the wheel's pause names it; the sender is paused after mx_ is released
-    airPlayQueue_.push_back(p);
+    airPlayQueue_.push_back(p || airPlayLocalPaused_);
   } else {
-    files_.setPaused(p);
+    files_.setPaused(p || localPaused_);
+    showLocal(false);
   }
 }
 

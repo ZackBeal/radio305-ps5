@@ -43,8 +43,9 @@
 //   airplay_boost_db=6        the same for AirPlay (fixed unity digital volume)
 //
 // The wheel
-//   wheel_hint=1              the "[L2] [R2] Skip   Both: Input" line under the song
-//                             (/data/radio305/wheel-hint.txt overrides its text live)
+//   wheel_hint=auto           the control hint line under the song: off | minimal | auto | always
+//                             (legacy 0=off, 1=always); /data/radio305/wheel-hint.txt overrides
+//                             its text live while the input is skippable
 //   wheel_icon=1              album art (or the input's picture) on the station's wheel icon
 //   live_label=1              the open wheel shows a new song at once; watch = log only; 0 = off
 //   song_line=0               1 = use the game's song line when the station has a title text
@@ -67,6 +68,8 @@
 #include <utility>
 #include <vector>
 
+#include "game/radio_hint.hpp"
+
 namespace sr {
 
 struct Config {
@@ -85,7 +88,7 @@ struct Config {
   bool spotify = true;  // Spotify input enabled, default on
   std::string sigs = "/data/radio305/gta6-sigs.txt";  // sigscan export of the game's addresses
   bool sigsUnchecked = false;
-  bool wheelHint = true;
+  HintMode wheelHint = HintMode::Auto;
   bool wheelIcon = true;                // wheel_icon=0: the station keeps its own icon
   bool onlineCovers = false;            // online_covers=1: look up covers for local songs without one
   std::string caBundle = "/data/soloist/ca-bundle.pem";  // ca_bundle=: CAs for HTTPS (Soloist's)

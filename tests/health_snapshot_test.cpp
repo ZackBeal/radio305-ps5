@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -148,10 +149,14 @@ int main() {
     CHECK(p2 < p3 && p3 < p4 && p4 < p5 && p5 < p6);
     CHECK(c.find("track=no\n", p6) == p6);
     CHECK(c.find("track=yes") == std::string::npos);
+    CHECK(c.find("soloist-vitals ", p6) != std::string::npos);
     CHECK(c.size() < 1024);
     // noteOnline: source "musicbrainz" formats as mb; paused is reflected.
     w.noteOnline("musicbrainz", true);
     CHECK(waitForContent(path, "input=spotify covers=mb online=paused", 2000));
+    // noteSoloist("stalled", ...) renders the stalled state, not connecting.
+    w.noteSoloist("stalled", 3);
+    CHECK(waitForContent(path, "soloist=stalled stalls=3", 2000));
   }
 
   // 2. SchemaWithTracks: redactTitle applied (CRLF and control bytes stripped).
@@ -296,8 +301,8 @@ int main() {
     const std::vector<std::string> lines = linesOf(c);
     CHECK(c.size() < 1024);
     CHECK(!c.empty() && c.back() == '\n');
-    CHECK(lines.size() == 6);
-    if (lines.size() == 6) {
+    CHECK(lines.size() == 7);
+    if (lines.size() == 7) {
       CHECK(lines[0].rfind(std::string("radio305 ") + SR_VERSION + " up ", 0) == 0);
       CHECK(lines[1] == "sink=native station=fd094486/52 mixer=installed");
       CHECK(lines[2].rfind("block=0xe880000 ticks_5s=", 0) == 0);
@@ -306,7 +311,164 @@ int main() {
       CHECK(lines[4] == "input=local covers=none online=ok" ||
             lines[4] == "input=spotify covers=none online=ok");
       CHECK(lines[5] == "track=no");
+      CHECK(lines[6].rfind("soloist-vitals ", 0) == 0);
+      CHECK(lines[6].find(" pcm_age_ms=") != std::string::npos);
+      CHECK(lines[6].find(" rss_kb=") != std::string::npos);
+      CHECK(lines[6].find(" open_fds=") != std::string::npos);
     }
+  }
+
+  // 9. SoloistVitalsFormatting: ages, counters, unseen -> -1, reset.
+  {
+    SoloistVitals& v = soloistVitals();
+    v.reset();
+    const std::string unseen = formatSoloistVitalsLine(5000, -1, -1);
+    CHECK(unseen.rfind("soloist-vitals ", 0) == 0);
+    CHECK(unseen.find("pcm_age_ms=-1") != std::string::npos);
+    CHECK(unseen.find("audio_age_ms=-1") != std::string::npos);
+    CHECK(unseen.find("ws_age_ms=-1") != std::string::npos);
+    CHECK(unseen.find("cmd_age_ms=-1") != std::string::npos);
+    CHECK(unseen.find("flush_to_pcm_ms=0") != std::string::npos);
+    CHECK(unseen.find("flush_age_ms=") == std::string::npos);
+    CHECK(unseen.find("ws_reconnects=0") != std::string::npos);
+    CHECK(unseen.find("pcm_drops_total=0") != std::string::npos);
+    CHECK(unseen.find("rss_kb=-1") != std::string::npos);
+    CHECK(unseen.find("open_fds=-1") != std::string::npos);
+    CHECK(!unseen.empty() && unseen.back() == '\n');
+    CHECK(unseen.find('\n') == unseen.size() - 1);
+
+    v.lastPcmMs.store(4000, std::memory_order_relaxed);
+    v.lastActiveAudioMs.store(2500, std::memory_order_relaxed);
+    v.lastWsRxMs.store(5000, std::memory_order_relaxed);
+    v.wsPollLagMaxMs.store(37, std::memory_order_relaxed);
+    v.wsReconnects.store(3, std::memory_order_relaxed);
+    v.wsStallsTotal.store(2, std::memory_order_relaxed);
+    v.connectFails.store(4, std::memory_order_relaxed);
+    v.backoffMs.store(500, std::memory_order_relaxed);
+    v.pcmQDepth.store(6, std::memory_order_relaxed);
+    v.pcmQMax.store(16, std::memory_order_relaxed);
+    v.pcmDropsTotal.store(9, std::memory_order_relaxed);
+    v.cmdSent.store(11, std::memory_order_relaxed);
+    v.cmdFail.store(5, std::memory_order_relaxed);
+    v.lastCmdMs.store(4500, std::memory_order_relaxed);
+    v.flushEpoch.store(7, std::memory_order_relaxed);
+    v.lastFlushToPcmMs.store(4900, std::memory_order_relaxed);
+    v.lastHangSeq.store(8, std::memory_order_relaxed);
+    const std::string seen = formatSoloistVitalsLine(5000, 12345, 9);
+    CHECK(seen.find("pcm_age_ms=1000") != std::string::npos);
+    CHECK(seen.find("audio_age_ms=2500") != std::string::npos);
+    CHECK(seen.find("ws_age_ms=0") != std::string::npos);
+    CHECK(seen.find("cmd_age_ms=500") != std::string::npos);
+    CHECK(seen.find("flush_to_pcm_ms=4900") != std::string::npos);  // a duration, not nowMs - ts
+    CHECK(seen.find("ws_poll_lag_max_ms=37") != std::string::npos);
+    CHECK(seen.find("ws_reconnects=3") != std::string::npos);
+    CHECK(seen.find("ws_stalls_total=2") != std::string::npos);
+    CHECK(seen.find("connect_fails=4") != std::string::npos);
+    CHECK(seen.find("backoff_ms=500") != std::string::npos);
+    CHECK(seen.find("pcm_q_depth=6") != std::string::npos);
+    CHECK(seen.find("pcm_q_max=16") != std::string::npos);
+    CHECK(seen.find("pcm_drops_total=9") != std::string::npos);
+    CHECK(seen.find("cmd_sent=11") != std::string::npos);
+    CHECK(seen.find("cmd_fail=5") != std::string::npos);
+    CHECK(seen.find("flush_epoch=7") != std::string::npos);
+    CHECK(seen.find("last_hang_seq=8") != std::string::npos);
+    CHECK(seen.find("rss_kb=12345") != std::string::npos);
+    CHECK(seen.find("open_fds=9") != std::string::npos);
+
+    // A timestamp ahead of now clamps to 0 instead of underflowing.
+    v.lastPcmMs.store(6000, std::memory_order_relaxed);
+    CHECK(formatSoloistVitalsLine(5000, 0, 0).find("pcm_age_ms=0") != std::string::npos);
+
+    v.reset();
+    const std::string after = formatSoloistVitalsLine(5000, 0, 0);
+    CHECK(after.find("pcm_age_ms=-1") != std::string::npos);
+    CHECK(after.find("ws_reconnects=0") != std::string::npos);
+    CHECK(after.find("flush_epoch=0") != std::string::npos);
+    CHECK(after.find("last_hang_seq=0") != std::string::npos);
+  }
+
+  // 10. Seqlock stress: a writer updates every SinkNote field with correlated
+  // values while the snapshot thread renders; every rendered snapshot must be
+  // internally coherent (zero torn reads).
+  {
+    const std::string path = dir + "/health_seqlock_stress.txt";
+    HealthSnapshotWriter w;
+    CHECK(w.start(path, 2ms));
+    std::atomic<bool> go{true};
+    std::atomic<uint64_t> updates{0};
+    std::thread writer([&] {
+      uint32_t k = 1;
+      while (go.load(std::memory_order_relaxed)) {
+        SinkNote n;
+        n.stationHash = k;
+        n.soundId = int(k);
+        n.mixer = (k & 1u) ? MixerHealth::Installed : MixerHealth::Standby;
+        n.block = uint64_t(k) * 0x1000u;
+        n.ticks5s = k * 7u;
+        n.playersPerTick = double(k);
+        n.underruns5s = k * 3u;
+        w.noteSink(n);
+        updates.fetch_add(1, std::memory_order_relaxed);
+        if (++k > 1000) k = 1;
+        if ((k & 63u) == 0) std::this_thread::yield();
+      }
+    });
+    size_t checked = 0;
+    size_t seenChanges = 0;
+    uint32_t lastHash = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const std::string c = readAll(path);
+      if (c.empty()) {
+        std::this_thread::yield();
+        continue;
+      }
+      const std::vector<std::string> lines = linesOf(c);
+      if (lines.size() < 3) {
+        std::this_thread::yield();
+        continue;
+      }
+      uint32_t hash = 0;
+      int soundId = 0;
+      char mixer[16] = {};
+      unsigned long long block = 0;
+      unsigned ticks = 0;
+      double ppt = 0.0;
+      unsigned under = 0;
+      const int a = std::sscanf(lines[1].c_str(), "sink=native station=%x/%d mixer=%15s", &hash, &soundId,
+                                mixer);
+      const int b = std::sscanf(lines[2].c_str(),
+                                "block=0x%llx ticks_5s=%u players_per_tick=%lf underruns_5s=%u", &block,
+                                &ticks, &ppt, &under);
+      if (a != 3 || b != 4) {
+        CHECK(a == 3 && b == 4);
+        break;
+      }
+      if (hash == 0 && soundId == -1 && std::strcmp(mixer, "off") == 0 && block == 0 && ticks == 0 &&
+          ppt == 0.0 && under == 0) {
+        continue;  // the default pre-writer snapshot
+      }
+      const uint32_t k = hash;
+      CHECK(k >= 1u && k <= 1000u);
+      CHECK(soundId == int(k));
+      CHECK(std::strcmp(mixer, (k & 1u) ? "installed" : "standby") == 0);
+      CHECK(block == uint64_t(k) * 0x1000u);
+      CHECK(ticks == k * 7u);
+      CHECK(under == k * 3u);
+      CHECK(ppt > double(k) - 0.006 && ppt < double(k) + 0.006);
+      ++checked;
+      if (hash != lastHash) {
+        ++seenChanges;
+        lastHash = hash;
+      }
+      if ((checked & 7u) == 0) std::this_thread::yield();
+    }
+    go.store(false);
+    writer.join();
+    CHECK(checked > 0);
+    CHECK(seenChanges > 1);
+    CHECK(updates.load() > 1000);
+    w.stop();
   }
 
   std::fprintf(stderr, "health_snapshot (%d failure(s))\n", g_fail);

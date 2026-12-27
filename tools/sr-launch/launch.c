@@ -33,16 +33,21 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifndef SR_LAUNCH_TEST
 #include <sys/sysctl.h>
+#endif
 #include <sys/time.h>
 #include <sys/types.h>
+#ifndef SR_LAUNCH_TEST
 #include <sys/user.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -58,12 +63,31 @@
 #define SEND_TIMEOUT_SEC 10 /* a reader that accepts then stalls must not block the launcher */
 #define LOG_CAP (256 * 1024) /* launch.log cap: rotated to launch.log.1 (one old copy) */
 #define SLX_ID_PATH "/data/soloist/slx.id" /* bound slx identity, published for SoloistLink */
+#ifndef HANG_PATH
 #define HANG_PATH "/data/soloist/hang" /* stall report written by radio305-core's SoloistLink */
+#endif
+#ifndef HANG_LAST
 #define HANG_LAST "/data/soloist/hang.last" /* the last report acted on, kept as evidence */
+#endif
+#ifndef HANG_CLAIM_PATH
+#define HANG_CLAIM_PATH "/data/soloist/hang.claiming" /* atomic claim of the current report */
+#endif
+#ifndef SHADOW_FULL_PATH
+#define SHADOW_FULL_PATH "/data/soloist/shadow-full" /* planned recycle marker written by slx */
+#endif
 #define HANG_BUF 512 /* a valid report is ~150 bytes; a larger file is refused */
-#define HANG_WINDOW_S 600 /* escalation budget window */
-#define HANG_MAX_IN_WINDOW 5 /* slx kills allowed inside one window */
-#define HANG_COOLDOWN_S 60 /* no slx kills for this long once the budget is spent */
+#define HANG_WINDOW_S 600 /* rolling hang-kill budget window (monotonic seconds) */
+#define HANG_MAX_IN_WINDOW 5 /* slx kills allowed inside any rolling window */
+#define MAX_CONSEC_HANGS 8 /* consecutive hangs before hang supervision degrades */
+#define STABLE_S 600 /* healthy running time that resets streaks and budgets */
+#define SHADOW_FULL_BUF 256 /* a valid recycle marker is ~120 bytes */
+#define RECYCLE_WINDOW_S 3600 /* rolling recycle-budget window (monotonic seconds) */
+#define MAX_RECYCLES_WINDOW 4 /* planned recycles allowed per RECYCLE_WINDOW_S */
+#define HEARTBEAT_GRACE_S 30 /* startup grace before heartbeat staleness applies */
+#define HEARTBEAT_STALE_S 30 /* heartbeat mtime must change within this many seconds */
+#define WATCH_INTERVAL_S 5 /* watch loop sleep, seconds */
+#define REST_RESUME_JUMP_S 15 /* one-tick monotonic delta above this is a resume */
+#define REST_RESUME_GRACE_S 60 /* set aside hang reports for this long after a resume */
 #ifndef SR_VERSION
 #define SR_VERSION "unknown"
 #endif
@@ -74,6 +98,7 @@ extern const unsigned char sr_blob_config_start[], sr_blob_config_end[];
 extern const unsigned char sr_blob_slxconf_start[], sr_blob_slxconf_end[];
 extern const unsigned char sr_blob_ca_start[], sr_blob_ca_end[];
 
+#ifndef SR_LAUNCH_TEST
 typedef struct {
   char unused[45];
   char message[3075];
@@ -86,6 +111,25 @@ static void notify(const char* msg) {
   snprintf(req.message, sizeof req.message, "%s", msg);
   sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
+#else
+static int g_notify_count;
+static char g_notify_last[160];
+static void notify(const char* msg) {
+  ++g_notify_count;
+  snprintf(g_notify_last, sizeof g_notify_last, "%s", msg);
+}
+#endif
+
+/* Monotonic clock (CLOCK_MONOTONIC seconds) for every policy interval:
+ * backoff, stability, startup grace, heartbeat staleness, hang/recycle budgets
+ * and cooldowns. Wall-clock jumps never affect these decisions. */
+#ifndef SR_MONO_NOW
+static int64_t mono_now(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (int64_t)ts.tv_sec;
+}
+#endif
 
 static FILE* g_log;
 static void L(const char* fmt, ...) {
@@ -96,7 +140,9 @@ static void L(const char* fmt, ...) {
   va_end(ap);
   const time_t t = time(0);
   char ts[32];
-  strftime(ts, sizeof ts, "%H:%M:%S", localtime(&t));
+  struct tm* tmv = localtime(&t);
+  if (tmv) strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", tmv);
+  else snprintf(ts, sizeof ts, "1970-01-01 00:00:00");
   printf("[sr-launch] %s\n", b);
   if (g_log) fprintf(g_log, "%s %s\n", ts, b), fflush(g_log);
 }
@@ -144,14 +190,34 @@ static sr_proc_status_t proc_query(pid_t pid, sr_proc_identity_t* id) {
   }
   return status;
 }
+/* Control files must never block the watchdog: O_NONBLOCK stops a FIFO from
+ * hanging the open/read, O_NOFOLLOW refuses a symlink, and fstat rejects
+ * anything that is not a plain regular file. */
+static int open_control_file(const char* path) {
+  const int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -1;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    errno = EINVAL;
+    return -1;
+  }
+  return fd;
+}
+
 static pid_t read_pid(const char* path) {
-  FILE* f = fopen(path, "r");
-  if (!f) return -1;
+  const int fd = open_control_file(path);
+  if (fd < 0) return -1;
+  char buf[64];
+  const ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return -1;
+  buf[n] = '\0';
   int p = -1;
-  if (fscanf(f, "%d", &p) != 1) p = -1;
-  fclose(f);
+  if (sscanf(buf, "%d", &p) != 1) p = -1;
   return p;
 }
+#ifndef SR_LAUNCH_TEST
 /* Status of the PID a file names. No file (ENOENT) is SR_PROC_GONE with
  * has_file=0; a stat error other than ENOENT is UNKNOWN with has_file=1 so
  * callers fail closed instead of mistaking it for "no file". */
@@ -369,7 +435,9 @@ static void write_if_missing(const char* path, const unsigned char* data, size_t
   if (ok) L("wrote %s (%zu bytes)", path, n);
   else L("cannot write %s: %s", path, strerror(errno));
 }
+#endif
 
+#ifndef SR_LAUNCH_TEST
 /* After the data-dir migration: the moved config.txt may still point at the old
  * music folder by its old path. Rewrite that one exact line in place. */
 static int rewrite_radio_dir(void) {
@@ -407,6 +475,7 @@ static int rewrite_radio_dir(void) {
   if (fclose(f) != 0) return 0;
   return ok;
 }
+#endif
 
 typedef struct {
   const char* name;
@@ -416,11 +485,12 @@ typedef struct {
   const unsigned char* blob;
   size_t blob_len;
   int failures;
-  time_t next_try, started;
+  int64_t next_try, started;
   int running;         /* seen alive since our last (re)start */
   int want;            /* keep it running; cleared when it stops itself (removes its PID file) */
   int heartbeat_seen;  /* a heartbeat file has appeared since our last (re)start */
-  time_t heartbeat_mtime; /* its mtime the last time we saw it (ages a missing file) */
+  time_t hb_last_mtime; /* its st_mtime the last time we saw it */
+  int64_t hb_last_change_mono; /* mono_now when hb_last_mtime last changed */
   const char* intent;  /* stop-intent file (radio only; NULL for slx, which is unchanged) */
   const char* log;     /* previous run's log, rotated to <log>.1 before a crash restart (slx only) */
   /* Identity bound only when this launcher positively observed the startup
@@ -431,7 +501,16 @@ typedef struct {
   int unknown_logged; /* "status unknown, waiting" already logged for this episode */
   int stale_logged;   /* "heartbeat stale, cannot signal" already logged for this episode */
   const char* idfile; /* slx only: bound identity published here (slx.id); NULL otherwise */
+  /* Why the next restart is happening (one-shot): HANG and RECYCLE restarts
+   * bypass the crash cap; CRASH and HEARTBEAT count against it. */
+  uint8_t next_restart_reason;
 } comp;
+
+#define RESTART_REASON_NONE 0
+#define RESTART_REASON_CRASH 1
+#define RESTART_REASON_HANG 2
+#define RESTART_REASON_HEARTBEAT 3
+#define RESTART_REASON_RECYCLE 4
 
 static void clear_bound(comp* c) {
   sr_proc_identity_clear(&c->ident);
@@ -439,18 +518,40 @@ static void clear_bound(comp* c) {
   c->stale_logged = 0;
 }
 
-/* Read a whole small file (an identity file is ~45 bytes). 1 ok, 0 otherwise. */
+/* Account one restart at the crash-restart site. Returns 1 when the crash budget
+ * is spent (the caller stops the component). Only a hang or planned-recycle
+ * restart is exempt from the crash budget; every other path counts. The
+ * one-shot reason flag is cleared here, honoured or not. */
+static int restart_account(comp* c, int* hang_out) {
+  const uint8_t reason = c->next_restart_reason;
+  c->next_restart_reason = RESTART_REASON_NONE;
+  if (hang_out) *hang_out = reason == RESTART_REASON_HANG;
+  if (reason == RESTART_REASON_HANG || reason == RESTART_REASON_RECYCLE) return 0;
+  if (c->failures >= MAX_RESTARTS) return 1;
+  c->failures++;
+  return 0;
+}
+
+#ifndef SR_LAUNCH_TEST
+/* Read a whole small file (an identity file is ~45 bytes). 1 ok, 0 otherwise.
+ * Uses the bounded non-blocking regular-file open so a FIFO or symlink can
+ * never hang the watchdog. */
 static int read_small(const char* path, char* buf, size_t n, size_t* len) {
-  FILE* f = fopen(path, "rb");
+  const int fd = open_control_file(path);
+  if (fd < 0) return 0;
   size_t got = 0;
-  if (!f) return 0;
   while (got < n) {
-    const size_t r = fread(buf + got, 1, n - got, f);
+    const ssize_t r = read(fd, buf + got, n - got);
     if (r == 0) break;
-    got += r;
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return 0;
+    }
+    got += (size_t)r;
   }
-  if (got == n || ferror(f)) { fclose(f); return 0; } /* oversized/malformed: never deliberate */
-  fclose(f);
+  close(fd);
+  if (got == n) return 0; /* oversized/malformed: never deliberate */
   *len = got;
   return 1;
 }
@@ -468,6 +569,7 @@ static int deliberate_stop(const comp* c, pid_t retained_pid) {
   if (!read_small(c->intent, intent_text, sizeof intent_text, &intent_len)) return 0;
   return sr_stop_intent_is_deliberate(pid_text, pid_len, intent_text, intent_len);
 }
+#endif
 
 /* Publish the bound identity for SoloistLink (slx.id: pid, comm, start_sec,
  * start_usec, one key per line). Called only right after a positively observed
@@ -485,33 +587,68 @@ static void publish_identity(const comp* c) {
     L("cannot publish %s: %s", c->idfile, strerror(errno));
 }
 
+/* Bind the identity of a pre-existing (adopted) component from its PID file's
+ * live process: accept only a fresh query whose comm is payload.elf and that
+ * still matches `baseline`, the identity observed the moment the PID file was
+ * sighted (a same-PID replacement in that gap would otherwise be mis-bound).
+ * Returns 1 and publishes any idfile on success; otherwise leaves it unbound
+ * (fail closed, never signalled from the PID file alone). */
+static int bind_adopted(comp* c, pid_t p, const sr_proc_identity_t* baseline) {
+  if (p <= 0) return 0;
+  sr_proc_identity_t id;
+  const sr_proc_status_t st = proc_query(p, &id);
+  if (!sr_proc_identity_present(st, &id) || !sr_proc_is_payload_comm(id.comm)) return 0;
+  if (baseline && !sr_proc_identity_equal(baseline, &id)) {
+    L("bind adopted %s: identity mismatch pid=%d, not binding", c->name, (int)p);
+    return 0;
+  }
+  c->ident = id;
+  c->ident_valid = 1;
+  c->stale_logged = 0;
+  publish_identity(c);
+  return 1;
+}
+
 /* ---- slx stall report (/data/soloist/hang) ---- */
-static unsigned g_hang_stale_seq;
+static unsigned g_hang_stale_slot;
 struct hang_backoff {
-  int count;           /* kills in the current window */
-  time_t window_start; /* when that window began (0 = not started) */
-  time_t next_allowed; /* no kill before this time (0 = no pause) */
+  int64_t kills[HANG_MAX_IN_WINDOW]; /* rolling window of charged kill times (monotonic) */
+  int kill_count;                    /* valid entries in kills, oldest first */
+  int64_t next_allowed;              /* no slx kills before this monotonic second */
+  int64_t last_event_mono;           /* last validated hang event (stable-reset guard) */
+  int streak;                        /* consecutive hangs since STABLE_S healthy running */
+  int degraded;                      /* terminal degraded state: no more hang kills */
+  int degraded_logged;               /* WARN/notify already emitted for this degraded episode */
 };
 static struct hang_backoff g_hang_bo;
+/* Rest Mode resume grace: hang reports claimed before this monotonic second
+ * are set aside without killing slx or charging the hang budget. */
+static int64_t g_resume_grace_until;
 
-/* Set the report aside as evidence and act on nothing (one warning). Removed
- * if it cannot be renamed, so it is never read again. */
-static void hang_set_aside(const char* why) {
+/* Escalating cooldowns after consecutive hang kills, indexed by streak - 1. */
+static const int kHangCooldownS[] = {15, 30, 60, 120, 300};
+#define HANG_COOLDOWN_COUNT ((int)(sizeof kHangCooldownS / sizeof kHangCooldownS[0]))
+
+/* Set the report at `src` aside as evidence and act on nothing (one warning).
+ * Removed if it cannot be renamed, so it is never read again. At most two
+ * rotating stale slots exist; `src` is never left behind. */
+static void hang_set_aside_from(const char* src, const char* why) {
   char dst[160];
-  snprintf(dst, sizeof dst, "%s.stale.%d.%u", HANG_PATH, (int)getpid(), ++g_hang_stale_seq);
-  if (rename(HANG_PATH, dst) == 0) {
+  const unsigned slot = g_hang_stale_slot++ & 1u;
+  snprintf(dst, sizeof dst, "%s.stale.%u", HANG_PATH, slot);
+  if (rename(src, dst) == 0) {
     L("hang: %s: set aside as %s, not acting", why, dst);
     return;
   }
   const int e = errno;
-  unlink(HANG_PATH);
+  unlink(src);
   L("hang: %s: removed (cannot set it aside: %s), not acting", why, strerror(e));
 }
 
 /* 1 = a plain file of 1..HANG_BUF-1 bytes was read (buf NUL-terminated),
  * 0 = no file, -1 = present but unusable (symlink, not a regular file, too big). */
-static int read_hang(char* buf) {
-  const int fd = open(HANG_PATH, O_RDONLY | O_NOFOLLOW);
+static int read_hang_path(const char* path, char* buf) {
+  const int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return errno == ENOENT ? 0 : -1;
   struct stat st;
   ssize_t n = -1;
@@ -525,84 +662,259 @@ static int read_hang(char* buf) {
   return 1;
 }
 
-/* Escalation budget: at most HANG_MAX_IN_WINDOW kills per HANG_WINDOW_S; once
- * spent, a HANG_COOLDOWN_S pause. Returns 1 when a kill may be attempted now. */
-static int hang_allowed(time_t now) {
-  if (now < g_hang_bo.next_allowed) return 0;
-  if (g_hang_bo.window_start == 0 || now - g_hang_bo.window_start >= HANG_WINDOW_S) {
-    g_hang_bo.window_start = now;
-    g_hang_bo.count = 0;
+/* Same bounded plain-file read for /data/soloist/shadow-full. */
+static int read_shadow_full(char* buf, size_t cap) {
+  const int fd = open(SHADOW_FULL_PATH, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return errno == ENOENT ? 0 : -1;
+  struct stat st;
+  ssize_t n = -1;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size < cap) {
+    n = read(fd, buf, (size_t)st.st_size);
+    if (n != (ssize_t)st.st_size) n = -1;
   }
+  close(fd);
+  if (n < 0) return -1;
+  buf[n] = '\0';
   return 1;
 }
 
-static void hang_record(time_t now) {
-  if (++g_hang_bo.count < HANG_MAX_IN_WINDOW) return;
-  g_hang_bo.next_allowed = now + HANG_COOLDOWN_S;
-  g_hang_bo.count = 0;
-  g_hang_bo.window_start = 0;
-  L("hang: %d kills in %d s: no more slx kills for %d s", HANG_MAX_IN_WINDOW, HANG_WINDOW_S,
-    HANG_COOLDOWN_S);
+/* True monotonic rolling window: drop kills older than HANG_WINDOW_S. */
+static void hang_prune(int64_t now) {
+  int out = 0;
+  for (int i = 0; i < g_hang_bo.kill_count; ++i) {
+    if (now - g_hang_bo.kills[i] < HANG_WINDOW_S) g_hang_bo.kills[out++] = g_hang_bo.kills[i];
+  }
+  g_hang_bo.kill_count = out;
 }
 
-/* Run once per tick while the bound slx is alive. Kill it only when the report
- * names radio305-core's bound writer AND this launcher's bound slx, the slx is
- * still that same process by a fresh query, and the budget allows. Otherwise
- * the report is set aside (mismatch) or kept (unknown status: look again next
- * tick). A killed slx is respawned by the normal restart path. */
-static void check_slx_hang(const comp* core, comp* slx, time_t now) {
+/* 1 when a hang kill may be attempted now: not degraded, past any escalating
+ * cooldown, and under HANG_MAX_IN_WINDOW kills in the rolling HANG_WINDOW_S. */
+static int hang_allowed(int64_t now) {
+  if (g_hang_bo.degraded) return 0;
+  if (g_hang_bo.next_allowed > now) return 0;
+  hang_prune(now);
+  return g_hang_bo.kill_count < HANG_MAX_IN_WINDOW;
+}
+
+/* Charge one hang kill: append to the rolling window, extend the consecutive
+ * streak, arm the escalating cooldown and enter the terminal degraded state
+ * once MAX_CONSEC_HANGS is reached without STABLE_S of healthy running. */
+static void hang_record(int64_t now, const char* hang_id) {
+  hang_prune(now);
+  if (g_hang_bo.kill_count >= HANG_MAX_IN_WINDOW) {
+    memmove(&g_hang_bo.kills[0], &g_hang_bo.kills[1],
+            sizeof g_hang_bo.kills[0] * (HANG_MAX_IN_WINDOW - 1));
+    g_hang_bo.kill_count = HANG_MAX_IN_WINDOW - 1;
+  }
+  g_hang_bo.kills[g_hang_bo.kill_count++] = now;
+  g_hang_bo.last_event_mono = now;
+  if (g_hang_bo.streak < MAX_CONSEC_HANGS) g_hang_bo.streak++;
+  int idx = g_hang_bo.streak - 1;
+  if (idx < 0) idx = 0;
+  if (idx >= HANG_COOLDOWN_COUNT) idx = HANG_COOLDOWN_COUNT - 1;
+  g_hang_bo.next_allowed = now + kHangCooldownS[idx];
+  const char* hid = hang_id && hang_id[0] ? hang_id : "-";
+  if (g_hang_bo.streak >= MAX_CONSEC_HANGS && !g_hang_bo.degraded) {
+    g_hang_bo.degraded = 1;
+    g_hang_bo.degraded_logged = 1;
+    L("hang: WARN: %d consecutive hangs without %d s stable (hang_id=%s): "
+      "automatic Soloist restarts paused (degraded)",
+      g_hang_bo.streak, STABLE_S, hid);
+    notify("Radio 305: Soloist keeps stalling, so automatic restarts were paused");
+  }
+}
+
+/* Reset the hang rolling window, streak, cooldown and degraded state after a
+ * stable healthy run. */
+static void hang_reset_stable(void) {
+  if (g_hang_bo.streak || g_hang_bo.degraded || g_hang_bo.kill_count || g_hang_bo.next_allowed)
+    L("hang: slx stable for %d s: hang streak and budget reset", STABLE_S);
+  memset(&g_hang_bo, 0, sizeof g_hang_bo);
+}
+
+/* ---- planned shadow-table recycle (/data/soloist/shadow-full) ---- */
+struct recycle_budget {
+  int64_t times[MAX_RECYCLES_WINDOW]; /* rolling window of recycle times (monotonic) */
+  int count;
+};
+static struct recycle_budget g_recycle_bo;
+
+static void recycle_prune(int64_t now) {
+  int out = 0;
+  for (int i = 0; i < g_recycle_bo.count; ++i) {
+    if (now - g_recycle_bo.times[i] < RECYCLE_WINDOW_S) g_recycle_bo.times[out++] = g_recycle_bo.times[i];
+  }
+  g_recycle_bo.count = out;
+}
+
+static int recycle_allowed(int64_t now) {
+  recycle_prune(now);
+  return g_recycle_bo.count < MAX_RECYCLES_WINDOW;
+}
+
+static void recycle_record(int64_t now) {
+  recycle_prune(now);
+  if (g_recycle_bo.count >= MAX_RECYCLES_WINDOW) {
+    memmove(&g_recycle_bo.times[0], &g_recycle_bo.times[1],
+            sizeof g_recycle_bo.times[0] * (MAX_RECYCLES_WINDOW - 1));
+    g_recycle_bo.count = MAX_RECYCLES_WINDOW - 1;
+  }
+  g_recycle_bo.times[g_recycle_bo.count++] = now;
+}
+
+/* Classify an slx exit that left its PID file intact as a planned shadow-table
+ * recycle: the marker must parse and name the bound slx by pid, and by full
+ * start identity whenever the marker carries the start pair. The marker is
+ * consumed once on a match. Returns 1 when the recycle budget allows the
+ * restart (exempt from crash accounting); 0 falls back to crash accounting,
+ * including when the recycle budget is spent. */
+static int check_shadow_recycle(comp* c, int64_t now) {
+  if (!c || !c->ident_valid || !sr_proc_is_payload_comm(c->ident.comm)) return 0;
+  char text[SHADOW_FULL_BUF];
+  const int rd = read_shadow_full(text, sizeof text);
+  if (rd <= 0) return 0;
+  struct recycle_fields rf;
+  if (!parse_recycle_fields(text, &rf)) {
+    L("%s: shadow-full malformed or unreadable: not a planned recycle", c->name);
+    return 0;
+  }
+  if (rf.slx_pid != c->ident.pid ||
+      (rf.has_start && (rf.slx_start_sec != c->ident.start_sec ||
+                        rf.slx_start_usec != c->ident.start_usec))) {
+    L("%s: shadow-full identity mismatch (pid %d start %lld/%lld, bound pid %d start %lld/%lld): "
+      "not a planned recycle",
+      c->name, rf.slx_pid, rf.slx_start_sec, rf.slx_start_usec, c->ident.pid,
+      c->ident.start_sec, c->ident.start_usec);
+    return 0;
+  }
+  if (unlink(SHADOW_FULL_PATH) != 0 && errno != ENOENT)
+    L("%s: cannot consume shadow-full: %s", c->name, strerror(errno));
+  if (!recycle_allowed(now)) {
+    L("%s: shadow recycle budget (%d per %d s) spent: counting this exit as a crash", c->name,
+      MAX_RECYCLES_WINDOW, RECYCLE_WINDOW_S);
+    return 0;
+  }
+  recycle_record(now);
+  L("%s: planned shadow recycle (table %s, %u/%u slots): %d/%d in %d s", c->name, rf.table,
+    rf.live, rf.slots, g_recycle_bo.count, MAX_RECYCLES_WINDOW, RECYCLE_WINDOW_S);
+  return 1;
+}
+
+/* Run once per tick while the bound slx is alive. First atomically claim the
+ * report (rename hang -> hang.claiming) so a report withdrawn by SoloistLink on
+ * recovery is never acted on. Kill slx only when the claimed report names
+ * radio305-core's bound writer AND this launcher's bound slx, the slx is still
+ * that same process by a fresh query, the budget allows and hang supervision is
+ * not degraded. Otherwise the claim is set aside (mismatch or paused) or put
+ * back (unknown status: look again next tick). A killed slx is respawned by
+ * the normal restart path. */
+static void check_slx_hang(const comp* core, comp* slx, int64_t now) {
+  /* Atomic claim before reading: a concurrent rename by SoloistLink means the
+   * report was withdrawn, so there is nothing to act on. */
+  if (rename(HANG_PATH, HANG_CLAIM_PATH) != 0) {
+    if (errno == ENOENT) return; /* absent or withdrawn: no signalling */
+    L("hang: cannot claim report: %s: not acting", strerror(errno));
+    return;
+  }
+  if (now < g_resume_grace_until) {
+    hang_set_aside_from(HANG_CLAIM_PATH, "post-resume grace");
+    return;
+  }
   char text[HANG_BUF];
-  const int rd = read_hang(text);
+  const int rd = read_hang_path(HANG_CLAIM_PATH, text);
   if (rd == 0) return;
   if (rd < 0) {
-    hang_set_aside("unreadable (not a plain small file)");
+    hang_set_aside_from(HANG_CLAIM_PATH, "unreadable (not a plain small file)");
     return;
   }
   struct hang_fields hf;
   if (!parse_hang_fields(text, &hf)) {
-    hang_set_aside("malformed");
+    hang_set_aside_from(HANG_CLAIM_PATH, "malformed");
     return;
   }
+  const char* hang_id = hf.hang_id[0] ? hf.hang_id : "-";
+  const char* reason = hf.reason[0] ? hf.reason : "-";
   /* 1: the writer is the radio core this launcher bound at its startup. */
   sr_proc_identity_t writer;
   const sr_proc_status_t wst = proc_query((pid_t)hf.writer_pid, &writer);
   if (!core->ident_valid || hf.writer_pid != core->ident.pid || !sr_proc_identity_present(wst, &writer) ||
       !sr_proc_identity_equal(&core->ident, &writer)) {
-    hang_set_aside("writer is not the radio core bound by this launcher");
+    hang_set_aside_from(HANG_CLAIM_PATH, "writer is not the radio core bound by this launcher");
     return;
   }
   /* 2: the slx the report names is the one this launcher bound. */
   sr_proc_identity_t named;
   hang_slx_identity(&hf, &named);
   if (!slx->ident_valid || !sr_proc_identity_equal(&slx->ident, &named)) {
-    hang_set_aside("names an slx this launcher did not bind");
+    hang_set_aside_from(HANG_CLAIM_PATH, "names an slx this launcher did not bind");
     return;
   }
   /* 3: that slx is still the bound process, by a fresh query. */
   sr_proc_identity_t cur;
   const sr_proc_status_t sst = proc_query(slx->ident.pid, &cur);
-  if (sst == SR_PROC_UNKNOWN) return; /* cannot tell: keep the report, look again next tick */
+  if (sst == SR_PROC_UNKNOWN) {
+    /* Cannot tell whether the bound slx is still there: fail closed and set the report
+     * aside rather than restoring it (which could resurrect a recovered hang or overwrite
+     * a newer report). Bounded republication covers a genuine persistent hang. */
+    hang_set_aside_from(HANG_CLAIM_PATH, "slx identity unknown");
+    return;
+  }
   if (sst == SR_PROC_GONE) {
     /* Already exited on its own: keep the report as evidence; the restart path takes over. */
-    if (rename(HANG_PATH, HANG_LAST) != 0) unlink(HANG_PATH);
-    L("hang: slx (pid %d) already exited: not signalling it, restart path takes over", slx->ident.pid);
+    if (rename(HANG_CLAIM_PATH, HANG_LAST) != 0) unlink(HANG_CLAIM_PATH);
+    g_hang_bo.last_event_mono = now;
+    L("hang: slx (pid %d) already exited (hang_id=%s reason=%s): not signalling it, restart path takes over",
+      slx->ident.pid, hang_id, reason);
     return;
   }
   if (!sr_proc_may_signal(&slx->ident, sst, &cur)) {
-    hang_set_aside("slx pid now belongs to another process");
+    hang_set_aside_from(HANG_CLAIM_PATH, "slx pid now belongs to another process");
+    return;
+  }
+  if (g_hang_bo.degraded) {
+    g_hang_bo.last_event_mono = now;
+    hang_set_aside_from(HANG_CLAIM_PATH, "hang supervision degraded");
+    if (!g_hang_bo.degraded_logged) {
+      g_hang_bo.degraded_logged = 1;
+      L("hang: WARN: %d consecutive hangs without %d s stable (hang_id=%s reason=%s): "
+        "automatic Soloist restarts paused (degraded)",
+        g_hang_bo.streak, STABLE_S, hang_id, reason);
+      notify("Radio 305: Soloist keeps stalling, so automatic restarts were paused");
+    } else {
+      L("hang: degraded, not killing slx pid %d (hang_id=%s reason=%s)", (int)slx->ident.pid, hang_id,
+        reason);
+    }
     return;
   }
   if (!hang_allowed(now)) {
-    hang_set_aside("slx kills paused after repeated hangs");
+    g_hang_bo.last_event_mono = now;
+    hang_set_aside_from(HANG_CLAIM_PATH, "slx kills paused after repeated hangs");
     return;
   }
-  hang_record(now);
-  if (rename(HANG_PATH, HANG_LAST) != 0) unlink(HANG_PATH);
+  /* Validation complete: archive the claimed report as evidence, then kill
+   * immediately (no blocking call between the fresh query and kill). */
+  if (rename(HANG_CLAIM_PATH, HANG_LAST) != 0) unlink(HANG_CLAIM_PATH);
   const pid_t victim = slx->ident.pid;
-  if (kill(victim, SIGKILL) < 0)
-    L("hang: SIGKILL of slx (pid %d) failed: %s", (int)victim, strerror(errno));
-  else
-    L("hang: radio305-core reports slx (pid %d) wedged: SIGKILL, restarting it", (int)victim);
+  int killed = 0;
+  int kill_errno = 0;
+  if (kill(victim, SIGKILL) < 0) {
+    kill_errno = errno;
+    L("hang: SIGKILL of slx (pid %d) failed (hang_id=%s reason=%s): %s", (int)victim, hang_id, reason,
+      strerror(kill_errno));
+  } else {
+    killed = 1;
+  }
+  /* Charge the rolling budget/streak only when a kill happened or the target
+   * was already gone (ESRCH); other kill errors leave the budget untouched. */
+  if (killed || kill_errno == ESRCH) {
+    hang_record(now, hang_id);
+    if (killed)
+      L("hang: radio305-core reports slx (pid %d) wedged (hang_id=%s reason=%s): SIGKILL, "
+        "restarting it (streak %d)",
+        (int)victim, hang_id, reason, g_hang_bo.streak);
+  } else {
+    g_hang_bo.last_event_mono = now;
+  }
   /* Wait up to 2 s for the kill to take. A process still alive is never respawned over. */
   int exited = 0;
   for (int i = 0; i < 40 && !exited; ++i) {
@@ -615,19 +927,84 @@ static void check_slx_hang(const comp* core, comp* slx, time_t now) {
       exited = 1; /* PID reused: the bound process is gone */
   }
   if (!exited) {
-    L("hang: slx (pid %d) still alive 2 s after SIGKILL: not restarting over it", (int)victim);
+    L("hang: slx (pid %d) still alive 2 s after SIGKILL (hang_id=%s reason=%s): not restarting over it",
+      (int)victim, hang_id, reason);
     return;
   }
   /* Same cleanup as the heartbeat kill: only our own PID file, then the restart path. */
   if (read_pid(slx->pidfile) == victim) unlink(slx->pidfile);
   if (slx->heartbeat) unlink(slx->heartbeat);
   slx->heartbeat_seen = 0;
-  slx->heartbeat_mtime = 0;
+  slx->hb_last_mtime = 0;
+  slx->hb_last_change_mono = 0;
   clear_bound(slx);
   slx->running = 0;
+  /* Only our own successful SIGKILL makes the restart that follows a hang restart; a failed kill
+   * (the process was already gone) leaves the normal crash accounting in place. */
+  if (killed) slx->next_restart_reason = RESTART_REASON_HANG;
   slx->next_try = g_hang_bo.next_allowed > now ? g_hang_bo.next_allowed : now;
 }
 
+/* ---- monotonic heartbeat and stability policy (shared with host tests) ---- */
+
+/* Observe the heartbeat file and age a staleness clock in monotonic time.
+ * Any mtime change (forward or backward wall-clock jump included) re-baselines
+ * hb_last_change_mono. A component that never publishes a heartbeat file is
+ * never stale. Returns 1 once past the startup grace when the last mtime change
+ * is older than HEARTBEAT_STALE_S monotonic seconds. */
+static int heartbeat_stale(comp* c, int64_t now) {
+  if (!c->heartbeat) return 0;
+  struct stat hst;
+  if (stat(c->heartbeat, &hst) == 0) {
+    if (!c->heartbeat_seen) {
+      c->heartbeat_seen = 1;
+      c->hb_last_mtime = hst.st_mtime;
+      c->hb_last_change_mono = now;
+      c->stale_logged = 0;
+    } else if (hst.st_mtime != c->hb_last_mtime) {
+      c->hb_last_mtime = hst.st_mtime;
+      c->hb_last_change_mono = now;
+      c->stale_logged = 0;
+    }
+  }
+  if (c->started > 0 && now - c->started < HEARTBEAT_GRACE_S) return 0;
+  if (!c->heartbeat_seen || c->hb_last_change_mono <= 0) return 0;
+  const int stale = now - c->hb_last_change_mono > HEARTBEAT_STALE_S;
+  if (!stale) c->stale_logged = 0;
+  return stale;
+}
+
+/* Watch tick clock: a single tick whose monotonic delta exceeds
+ * REST_RESUME_JUMP_S means the console resumed from Rest Mode. Re-baseline
+ * every component's startup grace and heartbeat observation clock so healthy
+ * children are not misread as wedged. Returns the jump in seconds (0 = normal). */
+static int64_t watch_clock_tick(comp* comps, int ncomps, int64_t now, int64_t* last_now) {
+  const int64_t prev = *last_now;
+  *last_now = now;
+  if (prev <= 0) return 0;
+  const int64_t delta = now - prev;
+  if (delta <= REST_RESUME_JUMP_S) return 0;
+  g_resume_grace_until = now + REST_RESUME_GRACE_S;
+  for (int i = 0; i < ncomps; ++i) {
+    if (comps[i].started > 0) comps[i].started = now;
+    if (comps[i].heartbeat_seen) comps[i].hb_last_change_mono = now;
+    comps[i].stale_logged = 0;
+  }
+  return delta;
+}
+
+/* Reset crash and hang streaks after STABLE_S of healthy running. A recent
+ * validated hang event also holds the hang reset even if the process never
+ * restarted. */
+static void stable_running_reset(comp* c, int is_slx, int64_t now) {
+  if (c->started <= 0 || now - c->started < STABLE_S) return;
+  if (c->failures) c->failures = 0;
+  if (!is_slx) return;
+  if (g_hang_bo.last_event_mono > 0 && now - g_hang_bo.last_event_mono < STABLE_S) return;
+  hang_reset_stable();
+}
+
+#ifndef SR_LAUNCH_TEST
 static int start_comp(comp* c, int preserve_log) {
   /* Duplicate guard, rechecked under the start lock: never unlink files or
    * send a second copy while the named PID may still be our component.
@@ -648,7 +1025,8 @@ static int start_comp(comp* c, int preserve_log) {
     unlink(c->intent);
   }
   c->heartbeat_seen = 0;
-  c->heartbeat_mtime = 0;
+  c->hb_last_mtime = 0;
+  c->hb_last_change_mono = 0;
   c->unknown_logged = 0;
   clear_bound(c); /* the old identity is positively gone; a new one is bound below */
   /* Crash restart: preserve the previous run's log before the replacement
@@ -693,7 +1071,7 @@ static int start_comp(comp* c, int preserve_log) {
       c->ident = cur;
       c->ident_valid = 1;
       publish_identity(c);
-      c->started = time(0);
+      c->started = mono_now();
       c->running = 1;
       return 0;
     }
@@ -821,11 +1199,11 @@ int main(void) {
 
   comp comps[2] = {
       {"radio305-core", DIR "/payloads/radio305-core.elf", "/data/radio305/pid", "/data/radio305/heartbeat",
-       sr_blob_radio_start, (size_t)(sr_blob_radio_end - sr_blob_radio_start), 0, 0, 0, 0, 1, 0, 0,
-       "/data/radio305/stop-intent", NULL, {0, "", 0, 0, 0}, 0, 0, 0, NULL},
+       sr_blob_radio_start, (size_t)(sr_blob_radio_end - sr_blob_radio_start), 0, 0, 0, 0, 1, 0, 0, 0,
+       "/data/radio305/stop-intent", NULL, {0, "", 0, 0, 0}, 0, 0, 0, NULL, 0},
       {"slx (Soloist)", DIR "/payloads/slx.elf", "/data/soloist/slx.pid", "/data/soloist/heartbeat",
-       sr_blob_slx_start, (size_t)(sr_blob_slx_end - sr_blob_slx_start), 0, 0, 0, 0, 1, 0, 0, NULL,
-       "/data/soloist/slx.log", {0, "", 0, 0, 0}, 0, 0, 0, SLX_ID_PATH},
+       sr_blob_slx_start, (size_t)(sr_blob_slx_end - sr_blob_slx_start), 0, 0, 0, 0, 1, 0, 0, 0, NULL,
+       "/data/soloist/slx.log", {0, "", 0, 0, 0}, 0, 0, 0, SLX_ID_PATH, 0},
   };
   if (access("/data/soloist/soloist", F_OK) != 0) {
     L("missing /data/soloist/soloist (your own Spotify client binary): not starting slx");
@@ -869,7 +1247,14 @@ int main(void) {
        * kept only if it still matches this exact process. */
       L("%s already running (pid %d)", comps[i].name, p);
       if (comps[i].ident_valid && !sr_proc_identity_equal(&comps[i].ident, &cur)) clear_bound(&comps[i]);
-      comps[i].started = time(0);
+      if (!comps[i].ident_valid) {
+        if (bind_adopted(&comps[i], p, &cur))
+          L("bound adopted %s pid=%d", comps[i].name, (int)p);
+        else
+          L("%s adopted pid %d: identity not bindable (not payload.elf or query failed): not signalling it",
+            comps[i].name, (int)p);
+      }
+      comps[i].started = mono_now();
       comps[i].running = 1;
       /* Adopted slx: publish its identity to slx.id so SoloistLink can correlate hang reports.
        * The launcher still refuses to signal an adopted slx (no bound identity), but a stale
@@ -884,11 +1269,11 @@ int main(void) {
       /* Unknown (or present but unidentified): fail closed, start no copy.
        * The watchdog loop rechecks every cycle and waits the same way. */
       L("%s pid %d status unknown: not starting another copy", comps[i].name, (int)p);
-      comps[i].started = time(0);
+      comps[i].started = mono_now();
       comps[i].unknown_logged = 1;
     } else if (start_comp(&comps[i], 1)) { /* first start: keep a leftover crash log too */
       comps[i].failures = 1;
-      comps[i].next_try = time(0) + 10;
+      comps[i].next_try = mono_now() + 10;
     }
     if (i == 0) sleep(1); /* the radio first: Soloist's audio connects to it */
   }
@@ -901,19 +1286,20 @@ int main(void) {
   flock(lock, LOCK_UN);
   /* 3. watch */
   static const int backoff[] = {5, 15, 30, 60, 120, 300};
-  time_t last_log_check = 0;
+  int64_t last_log_check = 0;
+  int64_t last_now = 0;
   for (;;) {
-    sleep(5);
+    sleep(WATCH_INTERVAL_S);
     if (lock_startup(lock) != 0) break;
     if (access(DIR "/quit", F_OK) == 0) {
       unlink(DIR "/quit");
       L("quit file seen: watchdog stops (payloads keep running)");
       break;
     }
-    const time_t now = time(0);
+    const int64_t now = mono_now();
     /* Bound the log over a long-lived watch: rotate and reopen the path so a
      * non-watch send appends to the live inode, not to the renamed one. */
-    if (last_log_check == 0 || now - last_log_check >= 60 || now < last_log_check) {
+    if (last_log_check == 0 || now - last_log_check >= 60) {
       last_log_check = now;
       struct stat lls;
       if (stat(DIR "/launch.log", &lls) == 0 && lls.st_size > LOG_CAP) {
@@ -932,23 +1318,16 @@ int main(void) {
         if (!g_log) L("cannot reopen %s: %s", DIR "/launch.log", strerror(errno));
       }
     }
-    /* Rest Mode resume: the wall clock jumps forward while we sleep, so every heartbeat
-     * looks hours stale and the watchdog would SIGKILL healthy children. A delta far past
-     * our own 5 s poll (10 s of tolerance) is a clock jump, not a stall: re-baseline the
-     * children's clocks and check again next cycle instead of signalling anyone. */
-    static time_t last_now;
-    if (last_now > 0 && now - last_now > 15 /* 5 s poll + 10 s tolerance */) {
-      L("launcher: wall-clock jump detected (+%lds), re-baselining watchdog", (long)(now - last_now));
-      for (int i = 0; i < 2; ++i) {
-        comps[i].started = now;
-        comps[i].heartbeat_mtime = now;
-        comps[i].stale_logged = 0;
-      }
-      last_now = now;
+    /* Rest Mode resume: one watch tick whose monotonic delta jumps far past
+     * WATCH_INTERVAL_S is a suspend/resume, not a stall. Re-baseline every
+     * child's startup grace and heartbeat observation clock and skip this tick
+     * instead of signalling healthy children. */
+    const int64_t jump = watch_clock_tick(comps, 2, now, &last_now);
+    if (jump > 0) {
+      L("launcher: watch clock jumped +%llds: re-baselining watchdog", (long long)jump);
       flock(lock, LOCK_UN);
       continue;
     }
-    last_now = now;
     for (int i = 0; i < 2; ++i) {
       comp* c = &comps[i];
       int has_pid = 0;
@@ -966,11 +1345,17 @@ int main(void) {
       if (identified && !is_game) {
         if (!c->want) {
           /* A later send may start Soloist for the first time or restart a stopped input.
-           * Adopted here: no bound identity is taken from this PID file. */
+           * Adopted here: bind its identity from a fresh query so the hang check can
+           * recognise it; a non-payload comm leaves it unbound (fail closed). */
           c->want = 1;
           c->failures = 0;
           c->next_try = 0;
           c->started = now;
+          if (bind_adopted(c, p, &cur))
+            L("bound adopted %s pid=%d", c->name, (int)p);
+          else
+            L("%s adopted pid %d but its identity could not be bound: hang reports naming it are refused",
+              c->name, (int)p);
         }
         if (c->ident_valid && !sr_proc_identity_equal(&c->ident, &cur)) {
           /* The PID file now names a different process than the startup we
@@ -981,37 +1366,21 @@ int main(void) {
           clear_bound(c);
         }
         c->running = 1;
-        if (c->failures && now - c->started > 600) c->failures = 0; /* stable for 10 min */
         /* Alive but wedged: its progress heartbeat has stopped advancing. Only
          * once a heartbeat exists (an older build without one is left alone:
-         * no file since our (re)start means "disabled") and past a 30 s grace. */
-        if (c->heartbeat && now - c->started >= 30) {
-          struct stat hst;
-          int stale = 0;
-          if (stat(c->heartbeat, &hst) == 0) {
-            /* Clock-skew: future mtime is only fresh for the FIRST grace window we see it,
-             * then we age from that observation. Overwriting heartbeat_mtime=now every cycle
-             * would mask a real wedge forever if the file's mtime stays in the future. */
-            if (hst.st_mtime > now + 5) {
-              if (!c->heartbeat_seen) {
-                c->heartbeat_mtime = now; /* start the clock now, only once */
-                c->stale_logged = 0;
-              }
-              c->heartbeat_seen = 1;
-              stale = c->heartbeat_mtime > 0 && now - c->heartbeat_mtime > 30;
-            } else {
-              if (hst.st_mtime != c->heartbeat_mtime) c->stale_logged = 0; /* a new heartbeat episode */
-              c->heartbeat_seen = 1;
-              c->heartbeat_mtime = hst.st_mtime;
-              stale = now - hst.st_mtime > 30;
+         * no file since our (re)start means "disabled") and past the startup
+         * grace. Staleness is measured entirely in monotonic time from the
+         * last observed mtime change, so wall-clock jumps cannot forge it. */
+        {
+          int stale = heartbeat_stale(c, now);
+          if (stale && c == &comps[1] && g_hang_bo.degraded) {
+            if (!c->stale_logged) {
+              L("%s heartbeat stale but hang supervision is degraded: not killing", c->name);
+              c->stale_logged = 1;
             }
-          } else if (c->heartbeat_seen) {
-            /* A clean-shutdown race can leave the file gone briefly while the
-             * process is tearing down. Age the gap from last-seen mtime so a
-             * normal "unlink then remove pidfile" sequence doesn't SIGKILL. */
-            stale = c->heartbeat_mtime > 0 && now - c->heartbeat_mtime > 30;
+            stale = 0;
           }
-          if (!stale) c->stale_logged = 0;
+          if (!stale) stable_running_reset(c, c == &comps[1], now);
           if (stale) {
             /* Signal only the identity bound at the startup we positively
              * observed, rechecked against a fresh query (and a PID file
@@ -1043,11 +1412,11 @@ int main(void) {
             const int kill_rc = kill(c->ident.pid, SIGKILL);
             const int kill_errno = kill_rc < 0 ? errno : 0;
             if (kill_rc < 0)
-              L("%s SIGKILL failed (heartbeat stale for %lds): %s", c->name,
-                (long)(now - c->heartbeat_mtime), strerror(kill_errno));
+              L("%s SIGKILL failed (heartbeat stale for %llds): %s", c->name,
+                (long long)(now - c->hb_last_change_mono), strerror(kill_errno));
             else
-              L("%s wedged (heartbeat stale for %lds): hard kill and restart", c->name,
-                (long)(now - c->heartbeat_mtime));
+              L("%s wedged (heartbeat stale for %llds): hard kill and restart", c->name,
+                (long long)(now - c->hb_last_change_mono));
             int confirmed_exited = 0;
             for (int waited = 0; waited < 5 && !confirmed_exited; ++waited) {
               sleep(1);
@@ -1080,11 +1449,13 @@ int main(void) {
             if (read_pid(c->pidfile) == c->ident.pid) unlink(c->pidfile);
             if (c->heartbeat) unlink(c->heartbeat);
             c->heartbeat_seen = 0;
-            c->heartbeat_mtime = 0;
+            c->hb_last_mtime = 0;
+            c->hb_last_change_mono = 0;
             clear_bound(c);
             c->running = 0;
             /* Let the restart path count this as one failure (its failures++ at the single site)
              * and apply backoff; we only ask it to try as soon as possible, not instantly. */
+            c->next_restart_reason = RESTART_REASON_HEARTBEAT;
             c->next_try = now;
             continue;
           }
@@ -1124,7 +1495,8 @@ int main(void) {
         if (c->heartbeat) unlink(c->heartbeat);
         unlink(c->intent);
         c->heartbeat_seen = 0;
-        c->heartbeat_mtime = 0;
+        c->hb_last_mtime = 0;
+        c->hb_last_change_mono = 0;
         c->want = 0;
         c->running = 0;
         clear_bound(c);
@@ -1134,7 +1506,19 @@ int main(void) {
       if (has_pid && !confirmed_gone) continue; /* unreachable by construction; fail closed */
       if (now < c->next_try) continue;
       c->running = 0;
-      if (c->failures >= MAX_RESTARTS) {
+      const int k = c->failures < 5 ? c->failures : 5;
+      /* Planned recycle: slx exits leaving slx.pid intact with a shadow-full
+       * marker naming its bound identity. It bypasses crash accounting within
+       * its own rolling budget; runaway recycles fall back to crash accounting. */
+      if (c == &comps[1] && has_pid && confirmed_gone && c->ident_valid &&
+          (int)p == c->ident.pid && c->next_restart_reason == RESTART_REASON_NONE &&
+          check_shadow_recycle(c, now))
+        c->next_restart_reason = RESTART_REASON_RECYCLE;
+      const int recycle_restart = c->next_restart_reason == RESTART_REASON_RECYCLE;
+      const int heartbeat_restart = c->next_restart_reason == RESTART_REASON_HEARTBEAT;
+      const int hang_requested = c->next_restart_reason == RESTART_REASON_HANG;
+      int hang_restart = 0;
+      if (restart_account(c, &hang_restart)) {
         c->want = 0;
         c->running = 0;
         clear_bound(c);
@@ -1144,9 +1528,14 @@ int main(void) {
                : "Radio 305: the radio keeps crashing, so it was stopped (see /data/radio305/radio305.log)");
         continue;
       }
-      L("%s is down%s: restarting (attempt %d)", c->name, has_pid ? " (crashed)" : "", c->failures + 1);
-      const int k = c->failures < 5 ? c->failures : 5;
-      c->failures++;
+      if (hang_restart || hang_requested)
+        L("%s is down: restart reason: hang (not counted against crash budget)", c->name);
+      else if (recycle_restart)
+        L("%s is down: restart reason: planned shadow recycle (not counted against crash budget)", c->name);
+      else if (heartbeat_restart)
+        L("%s is down: restart reason: heartbeat (attempt %d)", c->name, c->failures);
+      else
+        L("%s is down%s: restarting (attempt %d)", c->name, has_pid ? " (crashed)" : "", c->failures);
       /* Backoff applies to crashes too, even when the restart itself succeeds.
        * A crash restart preserves the previous log before the replacement starts. */
       start_comp(c, 1);
@@ -1160,3 +1549,4 @@ int main(void) {
   close(lock);
   return 0;
 }
+#endif

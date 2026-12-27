@@ -19,7 +19,8 @@ struct NowPlaying {
 
 // Whether the Spotify side can play at all (SoloistLink): still connecting to Soloist, Soloist
 // unreachable for a while, Soloist signed out of Spotify, or ready (then playing / paused /
-// nothing loaded is up to Spotify).
-enum class SourceLink { Connecting, Offline, SignedOut, Ready };
+// nothing loaded is up to Spotify). Stalled: Soloist answers on its WebSocket and claims to play,
+// but its audio pipeline stopped sending PCM (a hang report went to sr-launch, which restarts it).
+enum class SourceLink { Connecting, Offline, SignedOut, Ready, Stalled };
 
 }  // namespace sr
