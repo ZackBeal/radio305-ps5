@@ -429,6 +429,19 @@ struct Consumer {
   }
 };
 
+// Holds the consumer for the guard's lifetime; holdPull is reset on every exit
+// path (including early returns), and release() lets a test drain mid-scope.
+struct PullHold {
+  explicit PullHold(Consumer& c) : c_(c) { c_.holdPull.store(true); }
+  ~PullHold() { c_.holdPull.store(false); }
+  void release() { c_.holdPull.store(false); }
+  PullHold(const PullHold&) = delete;
+  PullHold& operator=(const PullHold&) = delete;
+
+ private:
+  Consumer& c_;
+};
+
 int main() {
   ::signal(SIGPIPE, SIG_IGN);
 
@@ -744,19 +757,27 @@ int main() {
 
   // Test 4: pause holds the stream, resume flows, stop idles; fast stop().
   {
-    const uint64_t frames0 = consumer.frames.load();
     const std::string meta =
         didl("Long Track", "Long Artist", "Long Album", "",
              "http-get:*:audio/L16;rate=48000;channels=2:*");
     CHECK(has(setUri(port, base + "/long.l16", meta), "HTTP/1.1 200 OK"));
+    // Hold the consumer while Play fills the ring. The fetcher blocks on a full
+    // ring (750 ms = 36000 frames) long before long.l16 (4 s) can reach EOF, so
+    // Pause always lands while the source is still Playing.
+    PullHold hold(consumer);
     CHECK(has(soap(port, "Play", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
-    CHECK(waitFor([&]() { return consumer.frames.load() > frames0 + 5000; }));
+    CHECK(waitFor([&]() {
+      return src.status().state == DlnaState::Playing && pipe.bufferedFrames() >= 5000;
+    }));
 
     CHECK(has(soap(port, "Pause", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
     CHECK(waitFor([&]() { return src.status().state == DlnaState::Paused; }));
-    // Poll (up to 2 s) for the already-buffered audio to drain instead of
-    // assuming it disappears within a fixed window on a loaded CI.
+    // Release the consumer: the buffered audio drains (poll up to 2 s, not a
+    // fixed window), and then the paused source must produce nothing.
+    hold.release();
     CHECK(waitFor([&]() { return pipe.bufferedFrames() == 0; }, 2000));
+    // The consumer counts frames after its pull returns: let that settle.
+    std::this_thread::sleep_for(20ms);
     const uint64_t held1 = consumer.frames.load();
     std::this_thread::sleep_for(250ms);
     CHECK(consumer.frames.load() == held1);
@@ -764,9 +785,11 @@ int main() {
     CHECK(has(soap(port, "Play", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
     CHECK(waitFor([&]() { return consumer.frames.load() > held1 + 2000; }));
 
+    // If long.l16 reaches EOF before Stop, the server marks transport STOPPED and Stop is a 200 no-op; the worker has already gone Idle and the ring drains.
     CHECK(has(soap(port, "Stop", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
     CHECK(waitFor([&]() { return src.status().state == DlnaState::Idle; }));
     CHECK(waitFor([&]() { return pipe.bufferedFrames() == 0; }, 2000));
+    std::this_thread::sleep_for(20ms);
     const uint64_t stopped1 = consumer.frames.load();
     std::this_thread::sleep_for(200ms);
     CHECK(consumer.frames.load() == stopped1);
@@ -799,10 +822,13 @@ int main() {
         didl("Replay Track", "Replay Artist", "", base + "/cover.png",
              "http-get:*:audio/L16;rate=48000;channels=2:*");
     CHECK(has(setUri(port, base + "/long.l16", meta), "HTTP/1.1 200 OK"));
+    // Hold the consumer through Play -> Pause so EOF cannot race the Pause.
+    PullHold hold(consumer);
     CHECK(has(soap(port, "Play", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
     CHECK(waitFor([&]() { return src.cover().size() == sr::kIconBytes; }, 3000));
     CHECK(has(soap(port, "Pause", "<InstanceID>0</InstanceID>"), "HTTP/1.1 200 OK"));
     CHECK(waitFor([&]() { return src.status().state == DlnaState::Paused; }));
+    hold.release();
 
     std::mutex replayMu;
     std::vector<DlnaStatus> replayStatuses;

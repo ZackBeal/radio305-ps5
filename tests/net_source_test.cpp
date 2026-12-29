@@ -6,6 +6,7 @@
 #include <cassert>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -33,6 +34,51 @@
 using namespace sr;
 
 namespace {
+
+void removeTree(const std::string& path) {
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) return;
+  if (S_ISDIR(st.st_mode)) {
+    DIR* d = ::opendir(path.c_str());
+    if (d) {
+      while (const dirent* e = ::readdir(d)) {
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        removeTree(path + "/" + name);
+      }
+      ::closedir(d);
+    }
+    ::rmdir(path.c_str());
+  } else {
+    ::unlink(path.c_str());
+  }
+}
+
+struct TempDirGuard {
+  std::string root;
+  std::string prevCwd;
+  ~TempDirGuard() {
+    if (!prevCwd.empty()) (void)::chdir(prevCwd.c_str());
+    if (!root.empty()) removeTree(root);
+  }
+};
+
+// Try $TMPDIR, then /tmp/opencode (local dev), then /tmp (CI runners
+// usually have no /tmp/opencode). Returns empty when all fail.
+std::string makeTempDir(const char* prefix) {
+  std::vector<std::string> candidates;
+  if (const char* env = std::getenv("TMPDIR"); env && *env) candidates.emplace_back(env);
+  candidates.emplace_back("/tmp/opencode");
+  candidates.emplace_back("/tmp");
+  for (std::string base : candidates) {
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    char tmpl[512];
+    const int n = std::snprintf(tmpl, sizeof tmpl, "%s/%s_XXXXXX", base.c_str(), prefix);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof tmpl) continue;
+    if (::mkdtemp(tmpl)) return tmpl;
+  }
+  return {};
+}
 
 std::string readTextFile(const std::string& path) {
   std::string out;
@@ -220,9 +266,16 @@ struct Fixture {
 
 int main() {
   // Isolate this test's log and observe Debug-level per-flush lines too.
-  char tmp[] = "/tmp/opencode/net_source_test_XXXXXX";
-  assert(::mkdtemp(tmp) != nullptr);
-  assert(::chdir(tmp) == 0);
+  const std::string tmp = makeTempDir("net_source_test");
+  assert(!tmp.empty());
+  if (tmp.empty()) return 1;
+  std::string prevCwd;
+  {
+    char cwd[4096];
+    if (::getcwd(cwd, sizeof cwd)) prevCwd = cwd;
+  }
+  TempDirGuard tmpGuard{tmp, prevCwd};
+  assert(::chdir(tmp.c_str()) == 0);
   sr::gLogLevelAtomic.store(int(sr::LogLevel::Debug));
   const std::string logPath = "./.radio305/radio305.log";
   Fixture fx;
