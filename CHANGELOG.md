@@ -14,9 +14,33 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 ### Tested
 - Host test suites run at both 0x400000 and the relocated base 0x6234000; live FW 4.03 verification is pending before the v1.1.1 release.
 
+### Documentation
+- Rewrote `README.md` (landed after the v1.1.0 tag).
+
+## [1.1.0] - 2026-12-29
+
+Stable release: the alpha line promoted to `main`.
+
+### Added
+- **AirPlay 1 (RAOP/DACP), DLNA MediaRenderer and the in-game Radio 305 Settings section** are now on stable `main` (introduced in 1.1.0-alpha.1): AirPlay 1 input with DACP remote control and `airplay_boost_db`, DLNA MediaRenderer (MP3, WAV and raw L16), and up to 12 live rows in Pause > Settings > Audio (`settings_menu=1`, default on). Opt-in with `airplay=1` and `dlna=1`; see [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+- **Progressive wheel button hints and Triangle play/pause:** play/pause on the radio wheel moved from L3 to Triangle (`~INPUT_SCRIPT_RUP~`). Added `RadioHintController` driven by `wheel_hint=off|minimal|auto|always` (default `auto`; legacy `0` and `1` still accepted), with unambiguous wording where `/` means either button and `+` means together. `/data/radio305/wheel-hint.txt` overrides the hint text live while the input is skippable. The **Wheel Button Hint** row in Pause > Settings > Audio is a 4-stop stepper (Off / Minimal / Auto / Always), with a fail-closed row-schema guard on hot-restart reuse and reinstall.
+- **Health snapshot and tiered logging:** `/data/radio305/health.txt` is rewritten atomically every 60 s, omitting track titles and artists by default (opt in with `health_tracks=1`). `log_level` accepts `err`, `warn`, `info` or `debug` (default `info`), Soloist error/cover URLs are redacted and logged Soloist titles are sanitized and truncated, and logs rotate automatically: `radio305.log` and `slx.log` at 4 MiB, `launch.log` at 256 KiB, keeping the prior crash log on restart.
+- **Soloist hang supervision:** `SoloistLink` detects a stalled WebSocket (15 s ping, 30 s stall, three consecutive stalls) and stalled or silent PCM (35 s missing, 60 s silent), then publishes an identity-verified `/data/soloist/hang` report so `sr-launch` restarts `slx` within a per-window kill budget.
+
+### Changed
+- Bumped the `port/slx` submodule to v0.1.7: shadow-sync Phases 1-3 with planned recycling via `/data/soloist/shadow-full`, FakePulse `AUDIO_SIGNAL`, PS5 DNS resolution, and ABI/trampoline hardening.
+- Updated `README.md` and `docs/audio-flow.svg` to include AirPlay 1 and DLNA inputs and reflect Soloist hang supervision.
+
+### Fixed
+- **Thrillbilly geofence retune and wheel blip-storm:** added `EvictHook`, hooking the vehicle and portable-radio eviction-predicate vtable slots to hold `station+0x64C` at 1.0f, along with engine-owned station sorting through `list_dirty` with dynamic `asset.order` placement (`maxOrder + 1000`, clamped to 24000..99999) and the original order saved in `TKV2` for undo across restarts.
+- **Static QA hardening** across HTTP, TLS, DNS, mDNS, AirPlay, DLNA, audio, game hooks and the launcher: strict port parsing and TLS truncation checks, DNS source-address and QR validation, tiered mDNS reply rate limits, bounded RTP gap tracking, 16 KiB ALAC payload support, UPnP AVTransport state-machine and RFC 7230 path/header hardening, wheel-close gesture reset, non-blocking launcher payload sends with whole-send deadlines and `SO_LINGER` on error, and CI test reliability fixes.
+
+### Tested
+- Live-verified on PS5 firmware 4.03 with GTA VI PPSA38500 01.002.001 (including a 38-minute soak with zero re-unlocks or off-air transitions) alongside FGNG; host CTest suite green.
+
 ## [1.1.0-alpha.1] - 2026-12-15
 
-Pre-release from the `alpha` branch, built on v1.0.6 (`main` and `dev`). The 1.0.5 and 1.0.6 entries are not written in this file yet; see their tags.
+Pre-release from the `alpha` branch, built on v1.0.6 (`main` and `dev`).
 
 ### Added
 - **AirPlay 1 (RAOP) input**, native in `radio305-core.elf` (no slx or Soloist): mDNS discovery on UDP 5353, RTSP on `airplay_port` (9206), RSA/AES stream decryption, ALAC and L16 audio, DMAP track metadata and album art on the wheel. Opt-in with `airplay=1` or the **AirPlay Input** row.
@@ -35,6 +59,23 @@ Pre-release from the `alpha` branch, built on v1.0.6 (`main` and `dev`). The 1.0
 
 ### Known limits
 - AirPlay is AirPlay 1 (RAOP) only. DLNA plays only MP3, WAV and raw L16.
+
+## [1.0.6] - 2026-12-15
+
+### Added
+- Expanded slx crash diagnostics for #1: `KERN_PROC_VMMAP` and a PS5 dynlib probe, resolved side-stack frames, and mutex argument tracing.
+
+### Fixed
+- **Soloist startup and memory-protection crash (#1, #4):** bumped `port/slx` through v0.1.6-beta.7. pthread shadow-sync is enabled by default, PS5 `vm_map_entry` regions are split before `PROT_EXEC` `mprotect`, the PS5 signal-context offset is corrected (+64 `uc_mcontext`), `slx.pid` is kept on a crash so the watchdog restarts cleanly, internal `strcmp` calls are replaced with inline `slx_streq`, and FakePulse TCP teardown no longer leaks file descriptors and uses non-blocking sends.
+- **NetSource stale client superseding:** the source polls the listen socket alongside the active client, so a new FakePulse connection cleanly supersedes an idle or stalled client without mixing partial frames or carry bytes.
+
+## [1.0.5] - 2026-12-13
+
+### Changed
+- Bumped `port/slx` to v0.1.5: a lock-free in-memory ring for `SLX_TRACE` (dumped on a fatal signal or clean exit; Soloist reaches ready in about 6 s with tracing on) and raw `write(2)` trace output so traces survive crashes.
+
+### Fixed
+- The signal-safe crash handler in slx now writes a raw `write(2)` (no stdio) fault/register summary to `slx.log` and exits cleanly (`_exit(128+sig)`), ending the infinite fault spin on PS5 `sig=0` delivery (#1).
 
 ## [1.0.4] - 2026-12-12
 
