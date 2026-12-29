@@ -29,6 +29,7 @@ class GameKernel;
 
 struct BlockSpec {   // absolute addresses in the game
   uint64_t slot = 0;         // wave player vtable slot 0
+  uint64_t expectedSlot = 0; // optional: the slot must hold this value (0 = any readable non-null value)
   uint64_t gap = 0;          // 0x100 bytes of zeros for the bootstrap
   std::vector<uint64_t> gaps;  // or candidates: the first that reads all zero is used (chosen
                                // before anything is written; none free = refused)

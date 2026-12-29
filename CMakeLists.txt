@@ -172,15 +172,22 @@ target_link_libraries(net_source_test PRIVATE Threads::Threads)
 add_test(NAME net_source COMMAND net_source_test)
 set_tests_properties(net_source PROPERTIES TIMEOUT 30)
 
-add_executable(native_sink_test tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
+set(SR_NATIVE_SINK_TEST_SOURCES tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/evict_hook.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
   src/game/track_info.cpp src/game/song_line.cpp
   src/game/station_icon.cpp src/game/settings_menu.cpp src/game/radio_hint.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
   src/audio/pcm_pipeline.cpp src/platform/platform.cpp src/platform/atomic_file.cpp src/platform/redact.cpp
   src/health_snapshot.cpp)
+add_executable(native_sink_test ${SR_NATIVE_SINK_TEST_SOURCES})
 target_include_directories(native_sink_test PRIVATE src)
 target_link_libraries(native_sink_test PRIVATE Threads::Threads)
 add_test(NAME native_sink COMMAND native_sink_test)
+
+add_executable(native_sink_moved_test ${SR_NATIVE_SINK_TEST_SOURCES})
+target_include_directories(native_sink_moved_test PRIVATE src)
+target_link_libraries(native_sink_moved_test PRIVATE Threads::Threads)
+target_compile_definitions(native_sink_moved_test PRIVATE TEST_IMAGE_BASE=0x6234000)
+add_test(NAME native_sink_moved COMMAND native_sink_moved_test)
 
 add_executable(heartbeat_test tests/heartbeat_test.cpp src/heartbeat.cpp src/platform/platform.cpp
   src/platform/atomic_file.cpp)

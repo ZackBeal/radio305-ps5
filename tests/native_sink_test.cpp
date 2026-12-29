@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,9 +22,11 @@
 #include "config.hpp"
 #include "game/block_mapper.hpp"
 #include "game/boot/boot_bin.h"
+#include "game/evict_hook.hpp"
 #include "game/game_kernel.hpp"
 #include "game/game_memory.hpp"
 #include "game/mixer/mixer_bin.h"
+#include "game/no_track.hpp"
 #include "health_snapshot.hpp"
 #include "platform/platform.hpp"
 #include "sink/native_sink.hpp"
@@ -33,7 +36,10 @@ static int g_fail = 0;
 #define CHECK(c) \
   do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
 
-constexpr uint64_t B = NativeSink::kModuleBase;
+#ifndef TEST_IMAGE_BASE
+#define TEST_IMAGE_BASE GameMemory::kUsualImageBase
+#endif
+constexpr uint64_t B = TEST_IMAGE_BASE;
 constexpr uint64_t VT = 0xA395598, GEN = 0x6049F0, MGR = 0xDCEC6C0, BSS_END = 0xE7C54E8;
 constexpr uint64_t GOT_MPROT = 0xA3EA9A8, GOT_ERR = 0xA3EA5F0;
 constexpr uint64_t MMAP = 0x800012970, MPROT = 0x800015000, ERR = 0x800002d80;
@@ -42,32 +48,55 @@ const uint64_t GAP = B + NativeSink::gapFor(BSS_END), BLK = B + NativeSink::bloc
 
 class FakeKernel final : public GameKernel {
  public:
+  // A run of pages with one protection (start <= va < end); exact prot entries cover the rest.
+  struct Range {
+    uint64_t start, end;
+    int prot;
+  };
+  void mapRange(uint64_t start, uint64_t size, int p) { ranges.push_back({start, start + size, p}); }
   int protection(uint64_t va, size_t) override {
+    for (const Range& r : ranges)
+      if (r.start <= va && va < r.end) return r.prot;
     auto it = prot.find(va);
     return it == prot.end() ? -1 : it->second;
   }
   bool setProtection(uint64_t va, size_t, int p) override {
-    if (!prot.count(va) || refuse) return false;
+    if (refuse) return false;
+    for (Range& r : ranges)
+      if (r.start <= va && va < r.end) {
+        r.prot = p;
+        return true;
+      }
+    if (!prot.count(va)) return false;
     prot[va] = p;
     return true;
   }
   uint64_t libkernelSymbol(const char* nid) override {
+    if (noLibkernel) return 0;
     if (!std::strcmp(nid, "BPE9s9vQQXo")) return MMAP;
     if (!std::strcmp(nid, "vSMAm3cxYTY")) return MPROT;
     if (!std::strcmp(nid, "9BcDykPmo1I")) return ERR;
     return 0;
   }
   std::map<uint64_t, int> prot;  // map entry start -> protection (the tests only ask exact starts)
+  std::vector<Range> ranges;
   bool refuse = false;
+  bool noLibkernel = false;  // every libkernel lookup gives nothing (the game's imports can't be checked)
 };
 
 class FakeGame final : public GameMemory {
  public:
   explicit FakeGame(FakeKernel& k) : k_(k) {}
-  bool attach() override { return pid_ > 0; }
+  bool attach() override {
+    if (pid_ <= 0 && attachPid > 0) pid_ = attachPid;  // the game is found again (same process)
+    return pid_ > 0;
+  }
   bool attached() const override { return pid_ > 0; }
   int pid() const override { return pid_; }
+  uint64_t imageBase() const override { return pid_ > 0 ? base : 0; }  // as Ps5GameMemory: none once detached
   bool read(uint64_t va, void* dst, size_t n) override {
+    ++reads;
+    if (failReadOnce.erase(va)) return failed();  // an injected transient failure
     auto* d = static_cast<uint8_t*>(dst);
     for (size_t i = 0; i < n; ++i) {
       auto it = mem_.find(va + i);
@@ -76,18 +105,25 @@ class FakeGame final : public GameMemory {
     return pid_ > 0;
   }
   bool write(uint64_t va, const void* src, size_t n) override {
-    if (failWriteOnce.erase(va)) return false;  // an injected transient failure
+    // An injected failure returns before anything is stored (production never writes a failed range).
+    if (failWrite || failWriteOnce.erase(va)) return failed();
     const auto* s = static_cast<const uint8_t*>(src);
     writeLog_.push_back({va, n, ++writeStep_});
     for (size_t i = 0; i < n; ++i) mem_[va + i] = s[i];
     ++writes;
     uint64_t v = 0;
-    if (va == B + VT && n == 8 && (std::memcpy(&v, src, 8), isGap(v))) {
+    if (va == base + VT && n == 8 && (std::memcpy(&v, src, 8), isGap(v))) {
       bootGap = v;
       ++bootRuns;
       if (audioRuns) runBootstrap();  // the game's audio thread calls slot 0
     }
+    if (onWrite) onWrite(va, n);  // another owner acting between two of our writes
     return pid_ > 0;
+  }
+  // An injected failure: with detachOnFail the game is gone too (Ps5GameMemory::paged() detaches).
+  bool failed() {
+    if (detachOnFail) pid_ = -1;
+    return false;
   }
   // What boot.s does on its first call: mmap(blk, size, RW, FIXED|EXCL) then flag = 2.
   void runBootstrap() {
@@ -115,33 +151,47 @@ class FakeGame final : public GameMemory {
   const std::vector<Write>& writeLog() const { return writeLog_; }
   FakeKernel& k_;
   int pid_ = 100;
+  int attachPid = 0;          // what attach() finds when detached (0: nothing to find)
+  bool detachOnFail = false;  // an injected read/write failure detaches the game
+  uint64_t base = B;          // this game's image base (relocatable)
   int writes = 0, bootRuns = 0;
+  int reads = 0;  // every read() call, injected failures included
   std::vector<Write> writeLog_;
   int writeStep_ = 0;
   bool audioRuns = true;
   std::set<uint64_t> refuseMap;
+  bool failWrite = false;            // every write fails while set
   std::set<uint64_t> failWriteOnce;  // addresses whose next write fails once
+  std::set<uint64_t> failReadOnce;   // addresses whose next read fails once
+  std::function<void(uint64_t, size_t)> onWrite;
   uint64_t bootGap = 0;  // the window the slot was pointed at
-  static bool isGap(uint64_t v) {
+  // taken between our look and the game's mmap (a race)
+  bool isGap(uint64_t v) const {
     for (int i = 0; i < NativeSink::kGapChoices; ++i)
-      if (v == B + NativeSink::gapFor(BSS_END, i)) return true;
+      if (v == base + NativeSink::gapFor(BSS_END, i)) return true;
     return false;
-  }  // taken between our look and the game's mmap (a race)
+  }
   std::map<uint64_t, uint8_t> mem_;
 };
 
 static void setupGame(FakeGame& g, FakeKernel& k) {
+  const uint64_t b = g.base;  // this game's image base
   k.prot.clear();
-  for (int i = 0; i < NativeSink::kGapChoices; ++i) k.prot[B + NativeSink::gapFor(BSS_END, i)] = 3;  // the bss's last page
-  g.put<uint64_t>(B + VT, B + GEN);
-  g.put<uint64_t>(B + 0x200, B + GEN);  // stable fingerprint separate from the hooked slot
-  g.put<uint64_t>(B + GOT_MPROT, MPROT);
-  g.put<uint64_t>(B + GOT_ERR, ERR);
+  k.ranges.clear();
+  for (int i = 0; i < NativeSink::kGapChoices; ++i) k.prot[b + NativeSink::gapFor(BSS_END, i)] = 3;  // the bss's last page
+  // Executable code that foreign hooks (slot 0 values) point at: the chain target must be mapped x.
+  k.prot[b + 0xE802800] = 5;
+  k.prot[b + 0xE802900] = 5;
+  k.prot[0x1100000000ull] = 5;
+  g.put<uint64_t>(b + VT, b + GEN);
+  g.put<uint64_t>(b + 0x200, b + GEN);  // stable fingerprint separate from the hooked slot
+  g.put<uint64_t>(b + GOT_MPROT, MPROT);
+  g.put<uint64_t>(b + GOT_ERR, ERR);
   const uint64_t eng = 0x1100000000ull;
-  g.put<uint64_t>(B + ENGINE, eng);
+  g.put<uint64_t>(b + ENGINE, eng);
   g.put<uint32_t>(eng + TICK, 1);
   const uint64_t mgr = 0x1000000000ull, st0 = mgr + 0x2000, st1 = mgr + 0x3000, a0 = mgr + 0x4000, a1 = mgr + 0x5000;
-  g.put<uint64_t>(B + MGR, mgr);
+  g.put<uint64_t>(b + MGR, mgr);
   g.put<uint32_t>(mgr + 0x840, 2);
   g.put<uint64_t>(mgr + 0x40, st0);
   g.put<uint64_t>(mgr + 0x48, st1);
@@ -151,11 +201,14 @@ static void setupGame(FakeGame& g, FakeKernel& k) {
   g.put<uint64_t>(st1 + 0x368, a1);
   g.put<uint32_t>(a1 + 8, 0xFD094486u);
   g.put<uint16_t>(st1 + 8, 52);
-  // Immutable emitter vtable slots the takeover's geofence checks match (see takeoverSigs).
+  // Immutable emitter vtable slots the takeover's geofence checks match (see takeoverSigs), and
+  // their predicate slots (evict_slot 0x20) holding the originals, as the game has them.
   for (int i = 0; i < 4; ++i) {
-    g.put<uint64_t>(B + 0xa350fa0 + uint64_t(i) * 8, B + 0x1715b40 + uint64_t(i) * 8);
-    g.put<uint64_t>(B + 0xa350d40 + uint64_t(i) * 8, B + 0x4514e80 + uint64_t(i) * 8);
+    g.put<uint64_t>(b + 0xa350fa0 + uint64_t(i) * 8, b + 0x1715b40 + uint64_t(i) * 8);
+    g.put<uint64_t>(b + 0xa350d40 + uint64_t(i) * 8, b + 0x4514e80 + uint64_t(i) * 8);
   }
+  g.put<uint64_t>(b + 0xa350fa0 + 0x20, b + 0x1715b40);
+  g.put<uint64_t>(b + 0xa350d40 + 0x20, b + 0x4514e80);
 }
 
 static const char kSigs[] =
@@ -168,6 +221,35 @@ static SigValues sigs(const std::string& extra = {}, bool addFixtureCheck = true
   SigValues s;
   CHECK(s.parse(std::string(kSigs) + extra + (addFixtureCheck ? "check.0x200=0x6049f0\n" : "")));
   return s;
+}
+
+// Our block for an image base, and the first bootstrap window of it.
+static uint64_t blockAt(uint64_t base) { return base + NativeSink::blockFor(BSS_END); }
+// Our tag as a block from an earlier run leaves it (isOurBlock: SRBLOCK1 + the block's address).
+static void tagBlock(FakeGame& g, uint64_t blk) {
+  for (size_t i = 0; i < sizeof NativeSink::kTag; ++i)
+    g.put<uint8_t>(blk + NativeSink::kOffTag + i, uint8_t(NativeSink::kTag[i]));
+  g.put<uint64_t>(blk + NativeSink::kOffTag + 8, blk);
+}
+// The four check quads of a table (sigs() values): each slot's value, as RVAs from the image base.
+static void setChecks(FakeGame& g, uint64_t v100, uint64_t v108, uint64_t v110, uint64_t v118) {
+  g.put<uint64_t>(g.base + 0x100, g.base + v100);
+  g.put<uint64_t>(g.base + 0x108, g.base + v108);
+  g.put<uint64_t>(g.base + 0x110, g.base + v110);
+  g.put<uint64_t>(g.base + 0x118, g.base + v118);
+}
+
+// A tagged block of ours from an earlier run, its mixer chained to GenerateFrame and a foreign hook in
+// slot 0 (the reuse path's inputs).
+static void reusedHookFixture(FakeGame& g, FakeKernel& k, uint64_t hook) {
+  setupGame(g, k);
+  const uint64_t blk = blockAt(g.base);
+  k.prot[blk] = 7;
+  for (size_t i = 0; i < sizeof kMixer; ++i) g.put<uint8_t>(blk + i, kMixer[i]);
+  tagBlock(g, blk);
+  g.put<uint64_t>(blk + NativeSink::kOffState + offsetof(MixerState, old), g.base + GEN);
+  g.put<uint32_t>(blk + NativeSink::kOffState + offsetof(MixerState, enabled), 1);
+  g.put<uint64_t>(g.base + VT, hook);
 }
 
 // Fake time for the mapper (its 5 s wait and 1 s settle), so the test runs instantly.
@@ -1229,7 +1311,8 @@ int main() {
     s22.step(2200);
     CHECK(s22.installed());
   }
-  {  // only a table for another version: never installs, writes nothing
+  {  // only a table for another version: prepare() doesn't decide (no timer, no refusal); a mismatch
+     // is held for the 15 s startup grace, then final: refused, and nothing is ever written
     FakeKernel k23;
     FakeGame g23(k23);
     setupGame(g23, k23);
@@ -1237,10 +1320,13 @@ int main() {
     NativeSink s23(g23, k23, sigs(wrong, false));
     fakeTime(s23);
     PcmPipeline p23(48000, {48000, 2});
-    CHECK(!s23.prepare(p23));  // refused up front
+    CHECK(s23.prepare(p23) && !s23.sigsRefused());
     s23.step(2300);
-    s23.step(2400);
-    CHECK(!s23.installed());
+    CHECK(!s23.sigsRefused() && !s23.installed());  // the grace starts here
+    s23.step(2310);
+    CHECK(!s23.sigsRefused() && !s23.installed());  // still inside the grace window
+    s23.step(2316.0);
+    CHECK(s23.sigsRefused() && !s23.installed());   // past it: final
     CHECK(s23.sigsOrigin().empty());
     CHECK(g23.writes == 0 && g23.bootRuns == 0);
     CHECK(g23.get<uint64_t>(B + VT) == B + GEN);
@@ -1270,17 +1356,24 @@ int main() {
     t.push_back({"wrong", sigs(wrong, false)});
     t.push_back({"unchecked", sigs("", false)});
     PcmPipeline p24(48000, {48000, 2});
-    {
+    {  // refused only once the startup grace is over; nothing is written meanwhile or ever
       NativeSink refused(g24, k24, t);
       fakeTime(refused);
-      CHECK(!refused.prepare(p24));
+      CHECK(refused.prepare(p24) && !refused.sigsRefused());
+      refused.step(2450);
+      CHECK(!refused.sigsRefused());
+      refused.step(2460);
+      CHECK(!refused.sigsRefused());
+      refused.step(2466.0);
       CHECK(refused.sigsRefused() && refused.sigsOrigin().empty());
       CHECK(g24.writes == 0 && g24.bootRuns == 0);
     }
     NativeSink s24(g24, k24, std::move(t), true);
     fakeTime(s24);
     CHECK(s24.prepare(p24));
-    s24.step(2400);
+    s24.step(2400);  // the checked table is still in its grace: the unchecked one waits for it too
+    CHECK(!s24.installed() && s24.sigsOrigin().empty());
+    s24.step(2416.0);
     CHECK(s24.installed());
     CHECK(s24.sigsOrigin() == "unchecked");
   }
@@ -1374,6 +1467,859 @@ int main() {
     stopHealthSnapshotWriter();
     std::remove(hpath.c_str());
     resetSinkLogForTest();
+  }
+
+  // ---- relocation, hook validation, process identity, startup grace, off-air recovery ----
+
+  // (a) The station takeover at a relocated image base: the unlock arms the geofence (EvictHook)
+  // before any text is looked up, and uninstall puts the emitter slots back and disables its state.
+  // Run at the default base (native_sink) and at a moved one (native_sink_moved).
+  const auto geofenceCycle = [&](uint64_t base) {
+    FakeKernel k;
+    FakeGame g(k);
+    g.base = base;
+    setupGame(g, k);
+    // station_current_track (takeoverSigs: 0x1b482b0): NoTrackHook reads its entry before the unlock.
+    // Unmapped memory reads as zero, which is someone else's bytes (Foreign: the takeover stands
+    // aside), so the game's original 8-byte prologue goes in here.
+    for (size_t i = 0; i < 8; ++i) g.put<uint8_t>(base + 0x1b482b0 + i, NoTrackHook::kOriginal[i]);
+    // radio_mgr.wheel (takeoverSigs: 0x964): readMgr needs a nonzero wheel count <= the list count.
+    // One station on the wheel (list[0]); the hidden station (list[1]) is off it, so the unlock runs.
+    g.put<uint32_t>(0x1000000000ull + 0x964, 1);
+    const uint64_t blk = blockAt(base);
+    const uint64_t station = 0x1000000000ull + 0x3000, asset = 0x1000000000ull + 0x5000;
+    const uint64_t vehSlot = base + 0xa350fa0 + 0x20, portSlot = base + 0xa350d40 + 0x20;
+    const uint64_t state = blk + EvictHook::kOffState;
+    NativeSink s(g, k, sigs(takeoverSigs + tunedSig + textVtableSig));
+    fakeTime(s);
+    s.setTakeover(true);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(5000);
+    s.step(5003.1);
+    CHECK(s.installed());
+    s.step(5004.5);  // the unlock: the station is ours, the geofence goes up (the text is still pending)
+    s.step(5006.0);
+    CHECK(g.get<uint64_t>(vehSlot) == blk + EvictHook::kOffStub);
+    CHECK(g.get<uint64_t>(portSlot) == blk + EvictHook::kOffStub + 0x10);
+    CHECK(g.get<uint64_t>(state) == EvictHook::kMagic);
+    CHECK(g.get<uint32_t>(state + offsetof(EvictShared, enabled)) == 1);
+    CHECK(g.get<uint64_t>(state + offsetof(EvictShared, targetStation)) == station);
+    CHECK(g.get<uint64_t>(state + offsetof(EvictShared, targetAsset)) == asset);
+    s.uninstall();
+    CHECK(g.get<uint64_t>(vehSlot) == base + 0x1715b40);  // the originals back
+    CHECK(g.get<uint64_t>(portSlot) == base + 0x4514e80);
+    CHECK(g.get<uint64_t>(base + VT) == base + GEN);
+    CHECK(g.get<uint32_t>(state + offsetof(EvictShared, enabled)) == 0);
+  };
+  geofenceCycle(B);             // native_sink
+  geofenceCycle(0x6234000ull);  // native_sink_moved
+
+  {  // (b) An image base 4 KiB aligned but not 16 KiB: refused before anything is written
+    FakeKernel kb;
+    FakeGame gb(kb);
+    gb.base = B + 0x1000;
+    setupGame(gb, kb);
+    NativeSink sb(gb, kb, sigs());
+    fakeTime(sb);
+    PcmPipeline pb(48000, {48000, 2});
+    const int w = gb.writes;
+    CHECK(sb.prepare(pb));
+    sb.step(7000);
+    sb.step(7005);
+    CHECK(!sb.installed() && sb.sigsOrigin().empty());
+    CHECK(gb.writes == w && gb.bootRuns == 0);
+    CHECK(gb.get<uint64_t>(gb.base + VT) == gb.base + GEN);
+  }
+
+  {  // (c) Foreign hooks: slot 0 may hold a value the kernel maps executable; anything else is refused
+    struct Case {
+      const char* name;
+      uint64_t hook;
+      int prot;     // -1: unmapped
+      bool range;   // the protection comes from a mapped run (64 KiB at 0x70000000)
+      bool accept;
+    };
+    const uint64_t lo = 0x70000000ull, hi = 0x1200000000ull;
+    const Case cases[] = {
+        {"x only", lo, 4, false, true},
+        {"rx", lo, 5, false, true},
+        {"rwx", lo, 7, false, true},
+        {"rw, not executable", lo, 3, false, false},
+        {"unmapped", lo, -1, false, false},
+        {"inside a mapped executable run (+0x40)", lo + 0x40, 5, true, true},
+        {"high memory, rw", hi, 3, false, false},
+    };
+    for (const Case& c : cases) {
+      FakeKernel kc;
+      FakeGame gc(kc);
+      setupGame(gc, kc);
+      if (c.prot >= 0) {
+        if (c.range)
+          kc.mapRange(lo, 0x10000, c.prot);
+        else
+          kc.prot[c.hook] = c.prot;
+      }
+      gc.put<uint64_t>(gc.base + VT, c.hook);
+      NativeSink sc(gc, kc, sigs());
+      fakeTime(sc);
+      PcmPipeline pc(48000, {48000, 2});
+      const int w = gc.writes;
+      CHECK(sc.prepare(pc));
+      sc.step(8000);
+      if (sc.installed() != c.accept) std::fprintf(stderr, "  hook case: %s\n", c.name);
+      CHECK(sc.installed() == c.accept);
+      if (c.accept)
+        CHECK(gc.get<uint64_t>(blockAt(gc.base) + NativeSink::kOffState + offsetof(MixerState, old)) == c.hook);
+      else
+        CHECK(gc.bootRuns == 0 && gc.writes == w && gc.get<uint64_t>(gc.base + VT) == c.hook);
+    }
+  }
+
+  {  // (c) Runtime rechain: the slot moves to a non-executable value while the game's mixer ticks
+    // (our calls don't): the chain is refused and the slot is left as the game set it
+    FakeKernel kr;
+    FakeGame gr(kr);
+    setupGame(gr, kr);
+    NativeSink sr2(gr, kr, sigs());
+    fakeTime(sr2);
+    PcmPipeline pr(48000, {48000, 2});
+    CHECK(sr2.prepare(pr));
+    sr2.step(8100);
+    sr2.step(8101.1);
+    CHECK(sr2.installed());
+    const uint64_t blkR = blockAt(gr.base), engR = 0x1100000000ull;
+    gr.put<uint64_t>(gr.base + VT, 0x1200000000ull);  // read/write, not executable
+    gr.put<uint32_t>(engR + TICK, gr.get<uint32_t>(engR + TICK) + 188);
+    sr2.step(8102.2);
+    CHECK(gr.get<uint64_t>(gr.base + VT) == 0x1200000000ull);
+    CHECK(gr.get<uint64_t>(blkR + NativeSink::kOffState + offsetof(MixerState, old)) == gr.base + GEN);
+  }
+
+  for (int c = 0; c < 3; ++c) {  // Crash recovery: an earlier mixer of ours chaining to zero, to itself, or to
+                                 // a non-executable value is refused, and slot 0 is not written
+    FakeKernel kx;
+    FakeGame gx(kx);
+    setupGame(gx, kx);
+    const uint64_t blkX = blockAt(gx.base);
+    kx.prot[blkX] = 7;
+    tagBlock(gx, blkX);
+    const uint64_t prev = c == 0 ? uint64_t(0) : (c == 1 ? blkX : uint64_t(0x1200000000ull));
+    gx.put<uint64_t>(blkX + NativeSink::kOffState + offsetof(MixerState, old), prev);
+    gx.put<uint64_t>(gx.base + VT, blkX);  // the slot holds that mixer
+    NativeSink sx(gx, kx, sigs());
+    fakeTime(sx);
+    PcmPipeline px(48000, {48000, 2});
+    const int w = gx.writes;
+    CHECK(sx.prepare(px));
+    sx.step(8200.0 + c);
+    CHECK(!sx.installed() && gx.writes == w && gx.get<uint64_t>(gx.base + VT) == blkX);
+  }
+
+  {  // TOCTOU: the slot changes between our look and the swap (another owner's hook): no swap, our
+    // mixer is left disabled, and the sink takes the new value on its next look
+    FakeKernel kt;
+    FakeGame gt(kt);
+    setupGame(gt, kt);
+    const uint64_t blkT = blockAt(gt.base), moved = gt.base + 0xE802900;
+    gt.onWrite = [&](uint64_t va, size_t n) {
+      if (va == blkT + NativeSink::kOffState && n == sizeof(MixerState)) gt.put<uint64_t>(gt.base + VT, moved);
+    };
+    NativeSink sT(gt, kt, sigs());
+    fakeTime(sT);
+    PcmPipeline pt(48000, {48000, 2});
+    CHECK(sT.prepare(pt));
+    sT.step(8300);
+    CHECK(!sT.installed());
+    CHECK(gt.get<uint64_t>(gt.base + VT) == moved);
+    CHECK(gt.get<uint32_t>(blkT + NativeSink::kOffState + offsetof(MixerState, enabled)) == 0);
+    gt.onWrite = nullptr;
+  }
+
+  {  // (d) Two consecutive game sessions at distinct image bases: the second is a new process at another
+     // base. Nothing is written to the first image after the change; the second game's signatures are
+     // checked afresh (the table that fits it is chosen); it installs, and uninstalls on its own.
+    const std::vector<NativeSink::SigTable> tabs = {{"good", sigs(good, false)}, {"wrong", sigs(wrong, false)}};
+    const uint64_t base1 = B, base2 = B + 0x20000000ull;
+    FakeKernel kd;
+    FakeGame gd(kd);
+    setupGame(gd, kd);
+    setChecks(gd, 0x5000, 0x6000, 0x7000, 0x8000);  // session 1: the "good" table fits
+    NativeSink d1(gd, kd, tabs);
+    fakeTime(d1);
+    PcmPipeline dp1(48000, {48000, 2});
+    CHECK(d1.prepare(dp1));
+    d1.step(9000);
+    d1.step(9003.1);
+    CHECK(d1.installed() && d1.sigsOrigin() == "good");
+    const size_t mark = gd.writeLog().size();
+    gd.pid_ = 101;  // the game restarts at base2
+    gd.base = base2;
+    setupGame(gd, kd);
+    setChecks(gd, 0x9000, 0x6000, 0xa000, 0xb000);  // session 2: the "wrong" table fits
+    d1.step(9010);
+    CHECK(d1.sigsOrigin() == "wrong" && d1.installed());
+    d1.step(9013.1);
+    CHECK(d1.installed());
+    CHECK(gd.get<uint64_t>(base2 + VT) == blockAt(base2));
+    for (size_t i = mark; i < gd.writeLog().size(); ++i) CHECK(gd.writeLog()[i].addr >= base2);
+    CHECK(gd.get<uint64_t>(base1 + VT) == blockAt(base1));  // the first image still holds our first mixer
+    const size_t mark2 = gd.writeLog().size();
+    d1.uninstall();
+    CHECK(gd.get<uint64_t>(base2 + VT) == base2 + GEN);
+    for (size_t i = mark2; i < gd.writeLog().size(); ++i) CHECK(gd.writeLog()[i].addr >= base2);
+    CHECK(gd.get<uint64_t>(base1 + VT) == blockAt(base1));
+  }
+
+  {  // (e) Same image base, new PID: the signatures are checked afresh for the new process
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000);
+    NativeSink s(g, k, std::vector<NativeSink::SigTable>{{"good", sigs(good, false)}, {"wrong", sigs(wrong, false)}});
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(9100);
+    s.step(9103.1);
+    CHECK(s.installed() && s.sigsOrigin() == "good");
+    s.uninstall();
+    g.pid_ = 101;
+    setChecks(g, 0x9000, 0x6000, 0xa000, 0xb000);
+    s.step(9110);
+    CHECK(s.sigsOrigin() == "wrong" && s.installed());
+    s.step(9113.1);
+    CHECK(s.installed());
+    s.uninstall();
+    CHECK(g.get<uint64_t>(g.base + VT) == g.base + GEN);
+  }
+
+  {  // (e) Same PID, another image base: uninstall writes nothing to the old image (the game under us
+     // is not the one we installed into); the new image is installed on its own
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    const uint64_t base1 = g.base, base2 = B + 0x20000000ull;
+    NativeSink s(g, k, sigs());
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(9200);
+    s.step(9203.1);
+    CHECK(s.installed());
+    const size_t mark = g.writeLog().size();
+    g.base = base2;
+    setupGame(g, k);
+    s.uninstall();
+    CHECK(g.writeLog().size() == mark);
+    CHECK(g.get<uint64_t>(base1 + VT) == blockAt(base1));
+    s.step(9210);
+    s.step(9213.1);
+    CHECK(s.installed() && g.get<uint64_t>(base2 + VT) == blockAt(base2));
+  }
+
+  {  // (e) A refusal latched in one session; the game detaches and comes back (same PID and base): the
+     // old verdict is dropped and the same game installs cleanly
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);  // a version we don't know
+    NativeSink s(g, k, sigs(good, false));
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(9300);
+    s.step(9316.0);
+    CHECK(s.sigsRefused() && !s.installed());
+    g.pid_ = 0;  // detached
+    s.step(9317);
+    CHECK(!s.sigsRefused());
+    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000);  // the build we know, back with the same PID and base
+    g.pid_ = 100;
+    s.step(9318);
+    s.step(9321.1);
+    CHECK(s.installed() && s.sigsOrigin() == "test");
+  }
+
+  {  // (e) A read detaches the game between two steps; the attach right after finds the same PID and base:
+     // the live session carries on (no new bootstrap, slot 0 untouched, the block kept)
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    NativeSink s(g, k, sigs());
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(9400);
+    s.step(9403.1);
+    CHECK(s.installed());
+    const int boots = g.bootRuns;
+    const uint64_t blkE = blockAt(g.base);
+    g.attachPid = 100;  // the attach finds the same process
+    g.detachOnFail = true;
+    g.failReadOnce.insert(blkE + NativeSink::kOffState + offsetof(MixerState, rpos));
+    s.step(9405);  // the rpos read fails: the game is detached from here
+    CHECK(!g.attached());
+    s.step(9405.5);  // the immediate re-attach: same PID and image, the session carries on
+    CHECK(g.attached() && s.installed());
+    CHECK(g.bootRuns == boots && g.get<uint64_t>(g.base + VT) == blkE);
+    g.detachOnFail = false;
+  }
+
+  {  // (e) Every block address taken: the retry backs off for 300 s, but a new game (a new PID) at the next
+     // step is looked at right away and installs within 3 s
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    for (int i = 0; i < NativeSink::kBlockChoices; ++i) k.prot[g.base + NativeSink::blockFor(BSS_END, i)] = 3;
+    NativeSink s(g, k, sigs());
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(9500);
+    CHECK(!s.installed() && g.bootRuns == 0);
+    g.pid_ = 101;  // a new game: fresh memory, its blocks free
+    g.mem_.clear();
+    setupGame(g, k);
+    s.step(9501);
+    CHECK(s.installed());
+  }
+
+  {  // (f) A mismatch at t = 0 is held for the grace; the game settles and the checks match at t = 10
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);
+    NativeSink s(g, k, sigs(good, false));
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(0.0);
+    CHECK(!s.sigsRefused() && !s.installed());
+    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000);
+    s.step(10.0);
+    CHECK(s.installed() && s.sigsOrigin() == "test");
+  }
+
+  {  // (f) Mismatch at t = 0, every check unreadable at t = 5 (that drops the grace), mismatch again at t = 12:
+     // not refused at t = 20 (8 s into the new grace), refused at t = 27.5
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);
+    NativeSink s(g, k, sigs(good, false));
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(0.0);
+    for (uint64_t rva : {0x100ull, 0x108ull, 0x110ull, 0x118ull}) g.failReadOnce.insert(g.base + rva);
+    s.step(5.0);
+    CHECK(g.failReadOnce.empty());  // verify() read every check, so each injected failure was consumed
+    CHECK(!s.sigsRefused());
+    s.step(12.0);
+    s.step(20.0);
+    CHECK(!s.sigsRefused() && !s.installed());
+    s.step(27.5);
+    CHECK(s.sigsRefused() && !s.installed());
+  }
+
+  {  // (f) The production detach sequence: a mismatch at t = 0; a failed read at t = 5 detaches the game (the
+     // reads after it fail too: unreadable). The game is back at once with the same PID and base. The detach
+     // dropped the grace, so the mismatch at t = 16 starts a new one: not refused at 16, refused at 32.
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);
+    NativeSink s(g, k, sigs(good, false));
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    g.detachOnFail = true;
+    CHECK(s.prepare(p));
+    s.step(0.0);
+    CHECK(!s.sigsRefused() && !s.installed());
+    g.failReadOnce.insert(g.base + 0x100);  // the first check's read fails: the game is detached
+    s.step(5.0);
+    CHECK(!g.attached());
+    s.step(5.5);  // the sink sees the detach: what it resolved for that session is dropped
+    CHECK(!s.sigsRefused() && !s.installed());
+    g.attachPid = 100;
+    CHECK(g.attach() && g.pid() == 100 && g.imageBase() == B);  // the immediate re-attach: same PID and base
+    s.step(16.0);
+    CHECK(!s.sigsRefused() && !s.installed());  // a new grace starts here, not the old one
+    s.step(32.0);
+    CHECK(s.sigsRefused() && !s.installed());   // 16 s after the mismatch at 16
+    g.detachOnFail = false;
+  }
+
+  {  // (f) A checked table that doesn't fit, plus an allowed unchecked one: the unchecked waits out the grace
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);
+    std::vector<NativeSink::SigTable> t;
+    t.push_back({"wrong", sigs(wrong, false)});
+    t.push_back({"unchecked", sigs("", false)});
+    NativeSink s(g, k, std::move(t), true);
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(0.0);
+    s.step(10.0);
+    CHECK(!s.installed() && s.sigsOrigin().empty());
+    s.step(16.0);
+    CHECK(s.sigsOrigin() == "unchecked" && s.installed());
+  }
+
+  {  // (f) One sink across two game sessions: session 1 (base B) matches the short table (no song-line
+     // signatures); session 2 (a new PID at another base) matches the full one. The same sink re-resolves and
+     // installs with it. songLineOn_ is private: this checks the table chosen and the install, not its state.
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    const std::string tk = takeoverSigs + tunedSig + textVtableSig;
+    static const char* const kSong[] = {
+        "track_info.stream_count", "track_info.streams", "track_info.stream_kind", "track_info.stream_state",
+        "track_info.ready_slot", "track_info.ready_flag", "track_info.ready_entries", "track_info.clock_slot",
+        "track_info.marker_count", "track_info.markers", "track_info.stream_vtable", "track_info.clock_fn",
+        "track_info.clock_start", "track_info.clock_station", "track_info.clock_stride", "track_info.clock_active",
+        "track_info.clock_time", "track_info.clock_offset", "track_info.handle_id", "track_info.handle_ref",
+        "track_info.sound_flags", "track_info.sound_time", "track_info.handle_banks", "track_info.bank_stride",
+        "track_info.bank_keys", "track_info.bank_other_keys", "track_info.sound_stride", "track_info.bank_sounds",
+    };
+    std::string songSigs;
+    for (size_t i = 0; i < sizeof kSong / sizeof kSong[0]; ++i) {
+      char line[96];
+      std::snprintf(line, sizeof line, "%s=0x%llx\n", kSong[i], static_cast<unsigned long long>(0x100000ull + i * 0x100));
+      songSigs += line;
+    }
+    // Session 1 (base B) has the short table's checks. The full table's own checks miss here: 8 of its
+    // 12 match (the shared takeover quads), below the 75% bar, so the short table is the one chosen.
+    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000);
+    const std::string fullChecks = "check.0x100=0x9000\ncheck.0x108=0x9100\ncheck.0x110=0x9200\ncheck.0x118=0x9300\n";
+    std::vector<NativeSink::SigTable> tabs = {{"full", sigs(tk + songSigs + fullChecks, false)},
+                                              {"short", sigs(tk + good, false)}};
+    NativeSink s(g, k, std::move(tabs));
+    s.setTakeover(true);
+    s.setSongLine(true);
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(9600);
+    s.step(9603.1);
+    CHECK(s.installed() && s.sigsOrigin() == "short");
+    // Session 2: a new PID at another base. The same sink re-resolves; the full table fits and installs.
+    const uint64_t base2 = B + 0x20000000ull;
+    g.pid_ = 101;
+    g.base = base2;
+    g.mem_.clear();
+    setupGame(g, k);
+    setChecks(g, 0x9000, 0x9100, 0x9200, 0x9300);
+    s.step(9610);
+    s.step(9613.1);
+    CHECK(s.sigsOrigin() == "full" && s.installed());
+    CHECK(g.get<uint64_t>(base2 + VT) == blockAt(base2));
+    s.uninstall();
+    CHECK(g.get<uint64_t>(base2 + VT) == base2 + GEN);
+  }
+
+  {  // (g) Off air: the game's tick counter starts at 0; a FLUSH while off air; the tick wakes the sink; a
+     // second stall, a flush and a tick again; then a ring overflow while off air
+    FakeKernel k;
+    FakeGame g(k);
+    setupGame(g, k);
+    NativeSink s(g, k, sigs());
+    fakeTime(s);
+    PcmPipeline p(48000, {48000, 2});
+    CHECK(s.prepare(p));
+    s.step(2900);
+    CHECK(s.installed());
+    const uint64_t st = blockAt(g.base) + NativeSink::kOffState;
+    const uint64_t wposVa = st + offsetof(MixerState, wpos), rposVa = st + offsetof(MixerState, rpos),
+                   ticksVa = st + offsetof(MixerState, ticks);
+    CHECK(g.get<uint32_t>(ticksVa) == 0);
+    auto push = [&p](size_t frames) {
+      std::vector<int16_t> pcm(frames * 2, 3);
+      CHECK(p.pushInput(reinterpret_cast<const uint8_t*>(pcm.data()), pcm.size() * 2) == pcm.size() * 2);
+    };
+    push(9600);
+    s.step(2900.01);  // the ring fills; rpos stays 0
+    CHECK(g.get<uint32_t>(wposVa) == 9600);
+    s.step(2902.1);  // stalled for > 1.5 s with plenty queued: off air, ticks at 0
+    CHECK(s.offAir());
+    p.requestFlush();  // a skip while off air: the ring is dropped (wpos = rpos)
+    s.step(2902.2);
+    CHECK(s.offAir() && g.get<uint32_t>(wposVa) == 0);
+    s.step(2902.3);  // no tick: still off air, the ring stays empty
+    CHECK(s.offAir() && g.get<uint32_t>(wposVa) == 0);
+    push(4800);  // the game's mixer reaches our player again: the tick moves, off air ends, the ring refills
+    g.put<uint32_t>(ticksVa, 1);
+    s.step(2902.4);
+    CHECK(!s.offAir() && g.get<uint32_t>(wposVa) == 4800);
+    push(9600);
+    s.step(2902.5);
+    CHECK(g.get<uint32_t>(wposVa) == 14400);
+    s.step(2904.1);  // stalled again (the snapshot is tick 1)
+    CHECK(s.offAir());
+    p.requestFlush();  // a flush while off air, no tick since: still off air
+    s.step(2904.2);
+    CHECK(s.offAir() && g.get<uint32_t>(wposVa) == 0);
+    push(9600);
+    g.put<uint32_t>(ticksVa, 2);  // a tick: wakes the sink and refills
+    s.step(2904.3);
+    CHECK(!s.offAir() && g.get<uint32_t>(wposVa) == 9600);
+    s.step(2905.9);  // stalled again (the snapshot is tick 2)
+    CHECK(s.offAir());
+    g.put<uint32_t>(rposVa, 0xFFFFC000u);  // rpos runs past the ring: more than the ring holds queued
+    s.step(2905.95);
+    CHECK(!s.offAir() && g.get<uint32_t>(wposVa) == 0xFFFFC000u);  // reset to rpos, nothing queued
+    s.uninstall();
+  }
+
+  // ---- regressions for the concurrence fixes (each block names the behaviour it pins) ----
+
+  {  // (h) Reuse of our block while a foreign hook holds slot 0 and the game is paused (the engine's tick does
+     // not move during install's 0.3 s look): install() defers; slot 0 and the block's code stay as they are.
+     // When the tick moves during the look (the game runs, the hook bypasses us), install() chains in front.
+    const uint64_t hook = B + 0xE802800, eng = 0x1100000000ull;
+    FakeKernel kh;
+    FakeGame gh(kh);
+    reusedHookFixture(gh, kh, hook);
+    NativeSink sh(gh, kh, sigs());
+    fakeTime(sh);
+    PcmPipeline ph(48000, {48000, 2});
+    CHECK(sh.prepare(ph));
+    const size_t mark = gh.writeLog().size();
+    sh.step(12000);
+    sh.step(12003.5);
+    CHECK(!sh.installed());
+    CHECK(gh.get<uint64_t>(B + VT) == hook);
+    for (size_t i = mark; i < gh.writeLog().size(); ++i) {  // nothing written into the block's code
+      const auto& w = gh.writeLog()[i];
+      CHECK(!(w.addr < blockAt(B) + sizeof kMixer && w.addr + w.size > blockAt(B)));
+    }
+    FakeKernel kr;
+    FakeGame gr(kr);
+    reusedHookFixture(gr, kr, hook);
+    NativeSink sh2(gr, kr, sigs());
+    sh2.mapper().setTime([] { return g_clock; }, [&gr, eng](double d) {
+      g_clock += d;
+      gr.put<uint32_t>(eng + TICK, gr.get<uint32_t>(eng + TICK) + 188);  // the game runs during the look
+    });
+    PcmPipeline ph2(48000, {48000, 2});
+    CHECK(sh2.prepare(ph2));
+    sh2.step(12010);
+    CHECK(sh2.installed());
+    CHECK(gr.get<uint64_t>(B + VT) == blockAt(B));
+    CHECK(gr.get<uint64_t>(blockAt(B) + NativeSink::kOffState + offsetof(MixerState, old)) == hook);
+    sh2.uninstall();
+  }
+
+  {  // (h) case 3: a failed MixerState.calls read during the reused-block look defers install(), even though the
+     // engine's tick advances and slot 0 holds the foreign hook. The slot and the block's code stay untouched.
+    const uint64_t hook = B + 0xE802800, eng = 0x1100000000ull;
+    FakeKernel kd;
+    FakeGame gd(kd);
+    reusedHookFixture(gd, kd, hook);
+    NativeSink sd(gd, kd, sigs());
+    sd.mapper().setTime([] { return g_clock; }, [&gd, eng](double d) {
+      g_clock += d;
+      gd.put<uint32_t>(eng + TICK, gd.get<uint32_t>(eng + TICK) + 188);  // the game runs during the look
+    });
+    PcmPipeline pd(48000, {48000, 2});
+    CHECK(sd.prepare(pd));
+    gd.failReadOnce.insert(blockAt(B) + NativeSink::kOffState + offsetof(MixerState, calls));
+    sd.step(12010);
+    CHECK(gd.failReadOnce.empty());  // the injected failure was the look's calls read
+    CHECK(!sd.installed());
+    CHECK(gd.get<uint64_t>(B + VT) == hook);
+  }
+
+  {  // (i) BlockMapper::map() around its one live swap of the slot
+    const auto spec = [] {
+      BlockSpec s;
+      s.slot = B + VT;
+      s.gap = GAP;
+      s.blocks = {BLK};
+      s.size = NativeSink::kBlockSize;
+      s.gotMprotect = B + GOT_MPROT;
+      s.gotError = B + GOT_ERR;
+      return s;
+    };
+    const auto zeroWindow = [](FakeGame& m, uint64_t va) {
+      uint8_t bytes[sizeof kBoot], zero[sizeof kBoot] = {};
+      m.read(va, bytes, sizeof bytes);
+      return std::memcmp(bytes, zero, sizeof bytes) == 0;
+    };
+    {  // before the swap: the slot is not the expected value; nothing is written, the window stays as it was
+      FakeKernel ki;
+      FakeGame gi(ki);
+      setupGame(gi, ki);
+      BlockMapper mi(gi, ki);
+      mi.setTime([] { return g_clock; }, [](double d) { g_clock += d; });
+      BlockSpec si = spec();
+      si.expectedSlot = B + 0xE802800;  // the slot holds GenerateFrame
+      CHECK(mi.map(si) == 0 && mi.retryable());
+      CHECK(zeroWindow(gi, GAP) && ki.prot[GAP] == 3);
+      CHECK(gi.get<uint64_t>(B + VT) == B + GEN && gi.bootRuns == 0);
+    }
+    {  // after the swap: the slot reads back as a third value (another owner hooked in between). The bootstrap
+       // has run, or may be running: the mapper fails and leaves it in place and RWX, never zeroed.
+      FakeKernel kj;
+      FakeGame gj(kj);
+      setupGame(gj, kj);
+      gj.onWrite = [&gj](uint64_t va, size_t n) {
+        if (va == B + VT && n == 8 && gj.get<uint64_t>(va) == GAP) gj.put<uint64_t>(va, 0x70001000ull);
+      };
+      BlockMapper mj(gj, kj);
+      mj.setTime([] { return g_clock; }, [](double d) { g_clock += d; });
+      CHECK(mj.map(spec()) == 0 && mj.why() != nullptr);
+      CHECK(!zeroWindow(gj, GAP));
+      CHECK(kj.prot[GAP] == 7);
+    }
+  }
+
+  {  // (j) Unchecked table, and an earlier tagged mixer of ours in slot 0 chained to GenerateFrame. When the
+     // libkernel lookup gives nothing, or the game's mprotect GOT entry disagrees with it, install() refuses,
+     // and the earlier mixer is still in slot 0 (validation comes before the unhook).
+    for (int c = 0; c < 2; ++c) {
+      FakeKernel kj;
+      FakeGame gj(kj);
+      setupGame(gj, kj);
+      kj.noLibkernel = (c == 0);
+      if (c == 1) gj.put<uint64_t>(B + GOT_MPROT, 0x800009999ull);
+      const uint64_t blkJ = blockAt(B);
+      kj.prot[blkJ] = 7;
+      tagBlock(gj, blkJ);
+      gj.put<uint64_t>(blkJ + NativeSink::kOffState + offsetof(MixerState, old), B + GEN);
+      gj.put<uint32_t>(blkJ + NativeSink::kOffState + offsetof(MixerState, enabled), 1);
+      gj.put<uint64_t>(B + VT, blkJ);
+      NativeSink sj(gj, kj, std::vector<NativeSink::SigTable>{{"unchecked", sigs("", false)}}, true);
+      fakeTime(sj);
+      PcmPipeline pj(48000, {48000, 2});
+      CHECK(sj.prepare(pj));
+      sj.step(13000);
+      CHECK(!sj.installed());
+      CHECK(gj.get<uint64_t>(B + VT) == blkJ);
+      CHECK(gj.get<uint32_t>(blkJ + NativeSink::kOffState + offsetof(MixerState, enabled)) == 1);
+    }
+  }
+
+  {  // (k) Runtime rechain. (0) The slot write lands and reads back as a third value (another owner hooked in
+     // front of us): MixerState.old keeps the chain we read, not the rollback value. (1) The slot write fails
+     // while the slot still holds the chain: MixerState.old is rolled back to what it was.
+    const uint64_t hookK = B + 0xE802800, engK = 0x1100000000ull, blkK = blockAt(B);
+    const uint64_t oldVa = blkK + NativeSink::kOffState + offsetof(MixerState, old);
+    for (int c = 0; c < 2; ++c) {
+      FakeKernel kk;
+      FakeGame gk(kk);
+      setupGame(gk, kk);
+      NativeSink sk(gk, kk, sigs());
+      fakeTime(sk);
+      PcmPipeline pk(48000, {48000, 2});
+      CHECK(sk.prepare(pk));
+      sk.step(8400);
+      sk.step(8401.1);
+      CHECK(sk.installed());
+      gk.put<uint64_t>(B + VT, hookK);  // a hook that bypasses us: the game's mixer ticks, our calls don't
+      gk.put<uint32_t>(engK + TICK, gk.get<uint32_t>(engK + TICK) + 188);
+      if (c == 0) {
+        gk.onWrite = [&gk, blkK](uint64_t va, size_t n) {
+          if (va == B + VT && n == 8 && gk.get<uint64_t>(va) == blkK) gk.put<uint64_t>(va, 0x70002000ull);
+        };
+      } else {
+        gk.failWriteOnce.insert(B + VT);
+      }
+      sk.step(8402.2);
+      gk.onWrite = nullptr;
+      if (c == 0) {
+        CHECK(gk.get<uint64_t>(oldVa) == hookK);
+      } else {
+        CHECK(gk.get<uint64_t>(oldVa) == B + GEN && gk.get<uint64_t>(B + VT) == hookK);
+      }
+    }
+  }
+
+  {  // (l) A failed engine tick read in step() is not a tick change. The bypass check (slot 0 holds a foreign
+     // hook that doesn't call us) needs a tick that was actually read, so a failed read must not rechain.
+    const uint64_t hookL = B + 0xE802800, engL = 0x1100000000ull, blkL = blockAt(B);
+    FakeKernel kl;
+    FakeGame gl(kl);
+    setupGame(gl, kl);
+    gl.put<uint32_t>(engL + TICK, 100);
+    NativeSink sl(gl, kl, sigs());
+    fakeTime(sl);
+    PcmPipeline pl(48000, {48000, 2});
+    CHECK(sl.prepare(pl));
+    sl.step(8400);
+    sl.step(8401.1);
+    CHECK(sl.installed());
+    sl.step(8402.2);  // baseline: lastTick_ == 100
+    gl.put<uint64_t>(B + VT, hookL);  // a foreign hook in slot 0; the calls into our mixer are unchanged
+    gl.failReadOnce.insert(engL + TICK);
+    sl.step(8403.3);
+    CHECK(gl.failReadOnce.empty());  // the injected failure was the step's tick read
+    CHECK(gl.get<uint64_t>(B + VT) == hookL);
+    CHECK(gl.get<uint64_t>(blkL + NativeSink::kOffState + offsetof(MixerState, old)) == B + GEN);
+    sl.uninstall();
+  }
+
+  {  // (m) BlockMapper::map() accepts only flag 2 (boot.s finished). Flag 1 is a call still in flight: the mapper
+     // fails and leaves the bootstrap in place (not zeroed, still RWX), also when the flag can't be read after the swap.
+    const auto specM = [] {
+      BlockSpec s;
+      s.slot = B + VT;
+      s.gap = GAP;
+      s.blocks = {BLK};
+      s.size = NativeSink::kBlockSize;
+      s.gotMprotect = B + GOT_MPROT;
+      s.gotError = B + GOT_ERR;
+      return s;
+    };
+    const auto gapZero = [](FakeGame& m) {
+      uint8_t bytes[sizeof kBoot], zero[sizeof kBoot] = {};
+      m.read(GAP, bytes, sizeof bytes);
+      return std::memcmp(bytes, zero, sizeof bytes) == 0;
+    };
+    {  // flag 1 after the swap, with a non-zero result
+      FakeKernel km;
+      FakeGame gm(km);
+      setupGame(gm, km);
+      gm.onWrite = [&gm](uint64_t va, size_t n) {
+        if (va == B + VT && n == 8 && gm.get<uint64_t>(va) == GAP) {
+          gm.put<uint32_t>(GAP + kBootFlag, 1);
+          gm.put<uint64_t>(GAP + kBootResult, BLK);
+        }
+      };
+      BlockMapper mm(gm, km);
+      mm.setTime([] { return g_clock; }, [](double d) { g_clock += d; });
+      CHECK(mm.map(specM()) == 0 && mm.why() != nullptr);
+      CHECK(!gapZero(gm) && km.prot[GAP] == 7);
+      CHECK(gm.get<uint64_t>(B + VT) == B + GEN);  // the slot is back on GenerateFrame
+    }
+    {  // flag 2, but the flag can't be read after the slot is restored: the bootstrap stays in place
+      FakeKernel kf;
+      FakeGame gf(kf);
+      setupGame(gf, kf);
+      gf.onWrite = [&gf](uint64_t va, size_t n) {
+        if (va == B + VT && n == 8 && gf.get<uint64_t>(va) == B + GEN) gf.failReadOnce.insert(GAP + kBootFlag);
+      };
+      BlockMapper mf(gf, kf);
+      mf.setTime([] { return g_clock; }, [](double d) { g_clock += d; });
+      CHECK(mf.map(specM()) == 0 && mf.why() != nullptr);
+      CHECK(gf.failReadOnce.empty());  // the injected failure was the post-restore flag read
+      CHECK(!gapZero(gf) && kf.prot[GAP] == 7);
+    }
+  }
+
+  {  // (n) SigValues::verify(): a check whose RVA leaves user space (alone, or via base + va) is a Mismatch:
+     // never a Match, and never Unreadable (it counts as readable and wrong, without a read).
+    FakeKernel kn;
+    FakeGame gn(kn);
+    for (const uint64_t va : {0x800000000000ull, 0x800000000000ull - B}) {
+      char line[64];
+      std::snprintf(line, sizeof line, "check.0x%llx=0x6049f0\n", (unsigned long long)va);
+      SigValues vn;
+      CHECK(vn.parse(std::string(kSigs) + line));
+      const int reads0 = gn.reads;
+      CHECK(vn.verify(gn, B).kind == SigValues::Verdict::Kind::Mismatch);
+      CHECK(gn.reads == reads0);  // the guard rejected it: no read at all, not a zero read from FakeGame
+    }
+    {  // control: a canonical check does read once, so the counter above is really wired to verify()
+      SigValues vc;
+      CHECK(vc.parse(std::string(kSigs) + "check.0x100=0x6049f0\n"));
+      const int reads0 = gn.reads;
+      CHECK(vc.verify(gn, B).kind == SigValues::Verdict::Kind::Mismatch);
+      CHECK(gn.reads == reads0 + 1);
+    }
+    {  // the exact exclusive want bound: base + want == the end of user space is rejected without a read
+      char line[64];
+      std::snprintf(line, sizeof line, "check.0x1000=0x%llx\n", (unsigned long long)(0x800000000000ull - B));
+      SigValues vw;
+      CHECK(vw.parse(std::string(kSigs) + line));
+      const int reads0 = gn.reads;
+      CHECK(vw.verify(gn, B).kind == SigValues::Verdict::Kind::Mismatch);
+      CHECK(gn.reads == reads0);
+    }
+  }
+
+  {  // (o) uninstall() reconciles the live MixerState.old. A rechain wrote the chain (HOOK) into MixerState.old and
+     // our block into slot 0, but the readback of slot 0 failed, so the host's old_ was never committed (stale).
+     // uninstall() must put back what the live field says (HOOK), not the stale value (GenerateFrame).
+    const uint64_t hookO = B + 0xE802800, engO = 0x1100000000ull, blkO = blockAt(B);
+    FakeKernel ko;
+    FakeGame go(ko);
+    setupGame(go, ko);
+    NativeSink so(go, ko, sigs());
+    fakeTime(so);
+    PcmPipeline po(48000, {48000, 2});
+    CHECK(so.prepare(po));
+    so.step(8400);
+    so.step(8401.1);
+    CHECK(so.installed());
+    go.put<uint64_t>(B + VT, hookO);  // a hook that bypasses us: the game's mixer ticks, our calls don't
+    go.put<uint32_t>(engO + TICK, go.get<uint32_t>(engO + TICK) + 188);
+    go.onWrite = [&go, blkO](uint64_t va, size_t n) {
+      // the rechain's slot write lands; the next read of slot 0 (the readback) fails
+      if (va == B + VT && n == 8 && go.get<uint64_t>(va) == blkO) go.failReadOnce.insert(B + VT);
+    };
+    so.step(8402.2);
+    go.onWrite = nullptr;
+    CHECK(go.failReadOnce.empty());  // the injected failure was the readback
+    CHECK(go.get<uint64_t>(B + VT) == blkO);
+    CHECK(go.get<uint64_t>(blkO + NativeSink::kOffState + offsetof(MixerState, old)) == hookO);
+    so.uninstall();
+    CHECK(go.get<uint64_t>(B + VT) == hookO);
+  }
+
+  {  // (p) A failed engine tick read in step() drops the baseline. With a foreign hook (not calling us) in slot 0,
+     // the step with the failed read does not rechain; the next step's read is a fresh coherent baseline, still no
+     // rechain; only a tick that moves between two coherent samples rechains in front of the hook.
+    const uint64_t hookP = B + 0xE802800, engP = 0x1100000000ull, blkP = blockAt(B);
+    const uint64_t oldP = blkP + NativeSink::kOffState + offsetof(MixerState, old);
+    FakeKernel kp;
+    FakeGame gp(kp);
+    setupGame(gp, kp);
+    gp.put<uint32_t>(engP + TICK, 100);
+    NativeSink sp(gp, kp, sigs());
+    fakeTime(sp);
+    PcmPipeline pp(48000, {48000, 2});
+    CHECK(sp.prepare(pp));
+    sp.step(8600);
+    sp.step(8601.1);  // installed
+    CHECK(sp.installed() && gp.get<uint64_t>(B + VT) == blkP);
+    sp.step(8602.2);  // coherent baseline: our calls and the tick (100)
+    gp.put<uint64_t>(B + VT, hookP);  // a foreign hook in slot 0; our calls are unchanged
+    gp.failReadOnce.insert(engP + TICK);
+    sp.step(8603.3);  // the tick read fails: no rechain, and the baseline is dropped
+    CHECK(gp.failReadOnce.empty());  // the injected failure was the step's tick read
+    CHECK(gp.get<uint64_t>(B + VT) == hookP && gp.get<uint64_t>(oldP) == B + GEN);
+    gp.put<uint32_t>(engP + TICK, 200);
+    sp.step(8604.4);  // the first coherent pair since the failure: a fresh baseline, still no rechain
+    CHECK(gp.get<uint64_t>(B + VT) == hookP && gp.get<uint64_t>(oldP) == B + GEN);
+    gp.put<uint32_t>(engP + TICK, 300);
+    sp.step(8605.5);  // two coherent samples: the tick moved, our calls didn't: rechain in front of the hook
+    CHECK(gp.get<uint64_t>(B + VT) == blkP && gp.get<uint64_t>(oldP) == hookP);
+    sp.uninstall();
+  }
+  {  // (q) uninstall() with the live MixerState.old unreadable: slot 0 stays on our block (the host's old_ is not
+     // written back blind), and the mixer is disabled: a pass-through to whatever the live chain is.
+    const uint64_t blkQ = blockAt(B);
+    FakeKernel kq;
+    FakeGame gq(kq);
+    setupGame(gq, kq);
+    NativeSink sq(gq, kq, sigs());
+    fakeTime(sq);
+    PcmPipeline pq(48000, {48000, 2});
+    CHECK(sq.prepare(pq));
+    sq.step(8700);
+    sq.step(8701.1);
+    CHECK(sq.installed() && gq.get<uint64_t>(B + VT) == blkQ);
+    gq.failReadOnce.insert(blkQ + NativeSink::kOffState + offsetof(MixerState, old));
+    sq.uninstall();
+    CHECK(gq.failReadOnce.empty());  // the injected failure was uninstall()'s read of MixerState.old
+    CHECK(gq.get<uint64_t>(B + VT) == blkQ);  // not overwritten
+    CHECK(gq.get<uint32_t>(blkQ + NativeSink::kOffState + offsetof(MixerState, enabled)) == 0);
+    CHECK(!sq.installed());
   }
 
   if (g_fail) return std::fprintf(stderr, "%d check(s) failed\n", g_fail), 1;

@@ -20,6 +20,13 @@ class GameMemory {
   virtual bool write(uint64_t va, const void* src, size_t n) = 0;
   // The attached process (PS5 pid); -1 if none / not applicable.
   virtual int pid() const { return -1; }
+
+  // The game's eboot image base (0 if unknown). Usual PS5 base; plausibility check for attach().
+  static constexpr uint64_t kUsualImageBase = 0x400000;
+  static constexpr bool isPlausibleImageBase(uint64_t b) {
+    return b != 0 && (b & 0x3FFFull) == 0 && b < 0x800000000000ull;
+  }
+  virtual uint64_t imageBase() const { return kUsualImageBase; }
 };
 
 inline constexpr const char* kGta6TitleId = "PPSA38500";  // GTA VI (the signatures are for v01.002.001)

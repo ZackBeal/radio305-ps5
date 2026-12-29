@@ -75,7 +75,6 @@ class NativeSink final : public PcmSink, public MetadataSink {
   static constexpr uint64_t kOffState = 0x1000, kOffRing = 0x4000;
   static constexpr uint32_t kRingFrames = 16384;  // = mixer.c RING
   static constexpr uint32_t kHighWater = 48000 * 3 / 10;
-  static constexpr uint64_t kModuleBase = 0x400000;  // the eboot's load address
 
   // Signature tables in order of preference (e.g. the console's gta6-sigs.txt, then the built-in
   // one). The first whose live checks match the running game is used; one without checks (an
@@ -85,7 +84,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
     SigValues values;
   };
   NativeSink(GameMemory& mem, GameKernel& kern, std::vector<SigTable> tables, bool allowUnchecked = false)
-      : mem_(mem), mapper_(mem, kern), tables_(std::move(tables)), allowUnchecked_(allowUnchecked) {
+      : mem_(mem), kern_(kern), mapper_(mem, kern), tables_(std::move(tables)), allowUnchecked_(allowUnchecked) {
     // The hint controller starts in step with hintMode_ (Auto) and the default capabilities.
     hintCtrl_.setMode(hintMode());
     hintCtrl_.setCapabilities(0, HintCapabilities{true, PauseAction::None, false, false, std::string()});
@@ -108,7 +107,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // Our station takeover (unlock, name + song text, no game song line, triggers, icon). Set
   // before start().
   void setTakeover(bool on) { takeover_ = on; }
-  void setSongLine(bool on) { songLineOn_ = on; }  // before start()
+  void setSongLine(bool on) { songLineCfg_ = on, songLineOn_ = on; }  // before start()
   void setStationHash(uint32_t h) { hash_ = h; }
   void setChannel(const std::string& name);  // first line of the station's name ("Spotify")
   // MetadataSink: the song shown under the channel name (takeover only).
@@ -251,30 +250,53 @@ class NativeSink final : public PcmSink, public MetadataSink {
   bool wheelStationIsOurs(uint64_t mgr);  // the tuned station is ours (after wheelCallbackOpen)
   void syncText(double now);              // sink thread: pushes the text once it has settled
   void applyCapsLocked();                 // textMu_ held: the hint controller's capabilities
-  bool resolve();
+  bool resolve(double now);
   bool install(double now);
+  // Process identity: follows the attached game (pid + image base); a change drops everything
+  // resolved for the old one. resetResolvedState() = signature/address state; resetSessionHandles()
+  // = the live block's session (takeover, icon, settings, wheel, input, block_).
+  bool followGame();
+  void resetResolvedState();
+  void resetSessionHandles();
+  void publishHealth(uint32_t ticks, double playersPerTick, uint32_t underruns);
+  bool addVa(uint64_t rva, uint64_t span, uint64_t& out) const;  // overflow-safe base_ + rva
+  bool isExecutableCode(uint64_t va);
+  bool isCandidateBlock(uint64_t va) const;
+  bool isValidChainTarget(uint64_t va, uint64_t genVa, uint64_t selfBlock, bool rejectCandidates);
+  void rejectChain(const char* why);  // logs a refused chain target once, until the reason changes
   bool isOurBlock(uint64_t b);  // our tag, or (a block from before the tag) our mixer state
   bool writeFrames(const int16_t* f, uint32_t n);
   int targetSoundId();
   void sleepS(double s);
 
   GameMemory& mem_;
+  GameKernel& kern_;
   BlockMapper mapper_;
+  int sigPid_ = -1;      // the game process the signature state was resolved for (-1 = none)
+  uint64_t base_ = 0;    // its image base (0 = none); every game address is base_ + an RVA
+  bool wasAttached_ = false;
+  double nextAttach_ = 0;
+  static constexpr double kSigStartupGraceS = 15.0;  // a signature mismatch is final only after this long
   std::vector<SigTable> tables_;
   bool allowUnchecked_;
   SigValues sigs_;           // the chosen table
   std::string sigsOrigin_;   // its origin; empty until chosen
   bool sigsHaveChecks_ = false;  // the chosen table carries live checks
   bool sigsRefused_ = false; // no table fits this game: never install
-  bool chooseSigs();
+  bool chooseSigs(double now);  // now < 0: from prepare(), no timer and no refusal on a mismatch
   Addrs a_;
   bool resolved_ = false;
+  double sigFirstMismatchT_ = -1.0;  // when the current mismatch first showed (< 0 = none)
+  bool sigRetryLogged_ = false;
+  std::vector<uint64_t> candidateBlocks_;  // absolute: the block candidates (blockFor order), from resolve()
+  const char* lastRechainWhy_ = nullptr;   // the last refused chain target (logged once per reason)
   int target_ = -1;  // the sound id our mixer serves (MixerState.target)
   std::vector<uint64_t> gaps_;  // bootstrap window candidates (absolute), from resolve()
   size_t sharedGaps_ = 0;       // how many of them lie in the bss tail (other mods use it too)
   uint32_t hash_ = kStationHash;
   bool takeover_ = false;
-  bool songLineOn_ = false;
+  bool songLineCfg_ = false;  // configured (setSongLine)
+  bool songLineOn_ = false;   // this session: off when the song line's signatures are missing
   SongLineAddrs songLineAddrs_;
   std::unique_ptr<StationTakeover> tk_;
   std::atomic<StationTakeover::Status> tkStatus_{StationTakeover::Status::Waiting};
@@ -355,7 +377,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // sink-thread state
   uint64_t block_ = 0, old_ = 0;
   int pid_ = -1;
+  uint64_t blockBase_ = 0;  // the image base block_ was installed into (checked before any teardown)
   uint32_t w_ = 0, lastRpos_ = 0, lastCalls_ = 0, lastTick_ = 0;
+  bool baselineValid_ = false;  // lastCalls_/lastTick_ were read together (both readable) and are current
   uint32_t lastOffAirTicks_ = 0;  // MixerState::ticks when offAir_ was entered
   bool behind_ = false;  // another hook in slot 0 calls us
   uint8_t targetMisses_ = 0;  // consecutive 1 s checks without our station in the list (reset in install())
@@ -370,6 +394,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   uint64_t seenFlushGen_ = 0;
   std::vector<int16_t> scratch_;
   const char* lastWhy_ = nullptr;
+  bool idleDeferLogged_ = false;  // sink thread: the "engine idle, deferring reuse" note is logged once
 };
 
 }  // namespace sr

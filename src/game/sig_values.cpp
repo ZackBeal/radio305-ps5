@@ -2,6 +2,7 @@
 // Copyright (C) 2026 ZackBeal
 #include "sig_values.hpp"
 
+#include <cstdint>
 #include <cstdlib>
 
 #include "../platform/platform.hpp"
@@ -53,7 +54,15 @@ SigValues::Verdict SigValues::verify(GameMemory& mem, uint64_t base) const {
   r.total = int(checks_.size());
   if (checks_.empty()) return r;  // NoChecks
   int readable = 0;
+  // The canonical lower half (matches NativeSink::addVa): an entry past it never matches.
+  constexpr uint64_t kUserSpaceEnd = 0x800000000000ull;
   for (const auto& [va, want] : checks_) {
+    // Overflow-safe: an entry that would leave user space is rejected without a read.
+    if (base >= kUserSpaceEnd || va > kUserSpaceEnd - base || 8 > kUserSpaceEnd - (base + va) ||
+        want >= kUserSpaceEnd - base) {
+      ++readable;
+      continue;
+    }
     uint64_t got = 0;
     if (!mem.read(base + va, &got, 8)) continue;
     ++readable;

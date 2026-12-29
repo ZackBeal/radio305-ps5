@@ -68,18 +68,32 @@ const char* channelInputName(const std::string& name) {
 void NativeSink::sleepS(double s) { mapper_.sleep(s); }
 
 // Picks the signature table for the running game: the first whose live checks match. Tables
-// without checks require an explicit opt-in. A table whose checks fail is never used.
-bool NativeSink::chooseSigs() {
+// without checks require an explicit opt-in. A table whose checks fail is never used, and a
+// mismatch is final only after kSigStartupGraceS of the game being readable (a game still
+// starting can show another version's bytes for a moment). now < 0 (prepare()) never starts that
+// timer, never latches a refusal and never picks the unchecked fallback on a mismatch.
+bool NativeSink::chooseSigs(double now) {
+  followGame();
+  if (!mem_.attached() || !GameMemory::isPlausibleImageBase(base_)) return false;
   if (!sigsOrigin_.empty()) return true;
   if (sigsRefused_) return false;
+  using K = SigValues::Verdict::Kind;
   const SigTable* unchecked = nullptr;
-  std::string others;
+  std::string report;  // one entry per table that didn't match or has no checks (for the log)
+  bool sawMismatch = false;
   for (const auto& t : tables_) {
-    const auto v = t.values.verify(mem_, kModuleBase);
-    using K = SigValues::Verdict::Kind;
-    if (v.kind == K::Unreadable) return false;  // the game isn't readable yet: decide later
+    const auto v = t.values.verify(mem_, base_);
+    if (!mem_.attached()) {  // a late failed read detached the game: decide later, grace starts over
+      sigFirstMismatchT_ = -1.0, sigRetryLogged_ = false;
+      return false;
+    }
+    if (v.kind == K::Unreadable) {  // the game isn't readable yet: decide later
+      sigFirstMismatchT_ = -1.0, sigRetryLogged_ = false;
+      return false;
+    }
     if (v.kind == K::Match) {
-      if (!others.empty()) logSinkAsync(LogLevel::Info, "native: signatures:%s", others.c_str());
+      sigFirstMismatchT_ = -1.0, sigRetryLogged_ = false;
+      if (!report.empty()) logSinkAsync(LogLevel::Info, "native: signatures:%s", report.c_str());
       logSinkAsync(LogLevel::Info, "native: signatures: %s (%d of %d live checks match)", t.origin.c_str(), v.matched, v.total);
       sigs_ = t.values;
       sigsOrigin_ = t.origin;
@@ -88,15 +102,28 @@ bool NativeSink::chooseSigs() {
     }
     if (v.kind == K::NoChecks) {
       if (allowUnchecked_ && !unchecked && t.values.size()) unchecked = &t;
-      if (!allowUnchecked_) logSinkAsync(LogLevel::Info, "native: signatures: %s skipped (no live checks)", t.origin.c_str());
+      if (!allowUnchecked_) report += " " + t.origin + " skipped (no live checks);";
       continue;
     }
+    sawMismatch = true;
     char b[160];
     std::snprintf(b, sizeof b, " %s is for another game version (%d of %d live checks match);", t.origin.c_str(),
                   v.matched, v.total);
-    others += b;
+    report += b;
   }
-  if (!others.empty()) logSinkAsync(LogLevel::Info, "native: signatures:%s", others.c_str());
+  if (sawMismatch) {
+    if (now < 0.0) return false;  // prepare(): no timer, no refusal, no fallback yet
+    if (sigFirstMismatchT_ < 0.0) sigFirstMismatchT_ = now;
+    if (now - sigFirstMismatchT_ < kSigStartupGraceS) {
+      if (!sigRetryLogged_) {
+        sigRetryLogged_ = true;
+        logSinkAsync(LogLevel::Info, "native: signatures:%s (waiting up to %.0f s for the game to settle)", report.c_str(), kSigStartupGraceS);
+      }
+      return false;  // holds back both the unchecked fallback and the refusal
+    }
+  }
+  sigFirstMismatchT_ = -1.0, sigRetryLogged_ = false;
+  if (!report.empty()) logSinkAsync(LogLevel::Info, "native: signatures:%s", report.c_str());
   if (unchecked) {
     logSinkAsync(LogLevel::Info, "native: signatures: %s has no live checks: using it because sigs_unchecked=1", unchecked->origin.c_str());
     sigs_ = unchecked->values;
@@ -111,9 +138,12 @@ bool NativeSink::chooseSigs() {
   return false;
 }
 
-bool NativeSink::resolve() {
+// The module-relative values of the chosen table into a_, and the absolute addresses derived from
+// them (gaps, block candidates). Re-run after a game change; a finished resolve stays until then.
+bool NativeSink::resolve(double now) {
+  followGame();
   if (resolved_) return true;
-  if (!chooseSigs()) return false;
+  if (!chooseSigs(now)) return false;
   const struct {
     const char* n;
     uint64_t* v;
@@ -127,6 +157,24 @@ bool NativeSink::resolve() {
       logSinkAsync(LogLevel::Info, "native: signature value '%s' missing (gta6-sigs.txt from sigscan export)", x.n);
       return false;
     }
+  // Module-relative values must stay in user space with room for their bytes (a wrapping or
+  // escaping address would reach foreign memory). Struct offsets narrowed to uint32_t must fit.
+  auto rvaOk = [this](uint64_t r) {
+    uint64_t t = 0;
+    return addVa(r, 8, t);
+  };
+  for (const uint64_t r : {a_.vt, a_.gen, a_.mixer, a_.engine, a_.mgr, a_.bssEnd, a_.gotMprot, a_.gotErr}) {
+    if (!rvaOk(r)) {
+      logSinkAsync(LogLevel::Info, "native: signature address %#llx is out of range: not installing", (unsigned long long)r);
+      return false;
+    }
+  }
+  for (const uint64_t o : {a_.pool, a_.tick, a_.count, a_.list, a_.asset}) {
+    if (o > UINT32_MAX) {
+      logSinkAsync(LogLevel::Info, "native: signature offset %#llx is out of range: not installing", (unsigned long long)o);
+      return false;
+    }
+  }
   if (takeover_) {
     const struct {
       const char* n;
@@ -143,6 +191,19 @@ bool NativeSink::resolve() {
         logSinkAsync(LogLevel::Info, "native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
         return false;
       }
+    // Required takeover addresses (required: out of range means refuse) and struct offsets.
+    for (const uint64_t r : {a_.currentTrack, a_.textVtable, a_.tCount, a_.tBitmap, a_.tPool, a_.tStride, a_.pad0, a_.cbVtable}) {
+      if (!rvaOk(r)) {
+        logSinkAsync(LogLevel::Info, "native: takeover address %#llx is out of range: not installing", (unsigned long long)r);
+        return false;
+      }
+    }
+    for (const uint64_t o : {a_.wheel, a_.callbacks, a_.listDirty, a_.padHeld, a_.tuned}) {
+      if (o > UINT32_MAX) {
+        logSinkAsync(LogLevel::Info, "native: takeover offset %#llx is out of range: not installing", (unsigned long long)o);
+        return false;
+      }
+    }
     // Station geofence protection (reception + emitter vtables + their immutable slot values):
     // required for Thrillbilly so we never run it without geofence protection; optional for
     // other stations (a missing value only disables the protection, logged once here).
@@ -165,12 +226,20 @@ bool NativeSink::resolve() {
           }
           logSinkAsync(LogLevel::Info, "native: signature value '%s' missing: no geofence protection for station %08x", x.n, hash_);
         }
+      // Out-of-range geofence values: the protection is off (Thrillbilly refuses to run without it).
+      if (!(rvaOk(a_.vehVt) && rvaOk(a_.vehEvict) && rvaOk(a_.portVt) && rvaOk(a_.portEvict) && a_.evictSlot <= UINT32_MAX &&
+            a_.reception <= UINT32_MAX)) {
+        if (thrillbilly) {
+          logSinkAsync(LogLevel::Info, "native: station geofence values out of range (Thrillbilly geofence protection needs them): not installing");
+          return false;
+        }
+        logSinkAsync(LogLevel::Info, "native: station geofence values out of range: no geofence protection for station %08x", hash_);
+        a_.vehVt = a_.vehEvict = a_.portVt = a_.portEvict = a_.evictSlot = a_.reception = 0;
+        addrsOk = false;
+      }
       auto findCheck = [this](uint64_t rva, uint64_t& out) {
         for (const auto& c : sigs_.checkEntries())
-          if (c.first == rva) {
-            out = kModuleBase + c.second;
-            return true;
-          }
+          if (c.first == rva) return addVa(c.second, 8, out);
         return false;
       };
       bool checksOk = addrsOk;
@@ -191,10 +260,23 @@ bool NativeSink::resolve() {
         if (addrsOk) logSinkAsync(LogLevel::Info, "native: immutable emitter slot checks missing: no geofence protection for station %08x", hash_);
       }
     }
-    if (songLineOn_ && !loadTrackInfoAddrs(songLineAddrs_.track, kModuleBase, [this](const char* key, uint64_t& value) {
-          if (sigs_.get(key, value)) return true;
-          logSinkAsync(LogLevel::Info, "native: signature value '%s' missing: song_line disabled (refresh gta6-sigs.txt)", key);
-          return false;
+    if (songLineOn_ && !loadTrackInfoAddrs(songLineAddrs_.track, base_, [this](const char* key, uint64_t& value) {
+          if (!sigs_.get(key, value)) {
+            logSinkAsync(LogLevel::Info, "native: signature value '%s' missing: song_line disabled (refresh gta6-sigs.txt)", key);
+            return false;
+          }
+          // loadTrackInfoAddrs adds the image base to these module-relative values; the others are
+          // struct offsets narrowed to uint32_t. Out of range disables the song line.
+          static constexpr const char* kRvas[] = {"audio_engine", "track_info.stream_vtable", "track_info.clock_fn",
+                                                  "track_info.handle_banks"};
+          bool rva = false;
+          for (const char* r : kRvas) rva = rva || !std::strcmp(key, r);
+          uint64_t tmp = 0;
+          if (rva ? !addVa(value, 8, tmp) : value > UINT32_MAX) {
+            logSinkAsync(LogLevel::Info, "native: signature value '%s' out of range: song_line disabled", key);
+            return false;
+          }
+          return true;
         }))
       songLineOn_ = false;
     // The icon (and live-label) signatures are optional and always resolved, whatever the
@@ -213,6 +295,11 @@ bool NativeSink::resolve() {
           logSinkAsync(LogLevel::Info, "native: signature value '%s' missing: no album art on the wheel icon", x.n);
           iconOk = false;
         }
+      if (iconOk && !(rvaOk(a_.iconBuckets) && rvaOk(a_.iconCounts) && rvaOk(a_.iconPages) && rvaOk(a_.iconSlots) &&
+                      rvaOk(a_.iconVt) && a_.ui <= UINT32_MAX && a_.uiCount <= UINT32_MAX)) {
+        logSinkAsync(LogLevel::Info, "native: icon signature values out of range: no album art on the wheel icon");
+        iconOk = false;
+      }
       iconSigsOk_.store(iconOk);
     }
     // The settings menu signatures are optional too, and always resolved, whatever the
@@ -240,26 +327,58 @@ bool NativeSink::resolve() {
           logSinkAsync(LogLevel::Info, "native: signature value '%s' missing: no Pause -> Settings menu", x.n);
           settingsOk = false;
         }
+      bool setRvasOk = a_.setTabHashOff <= UINT32_MAX;  // an offset inside the settings manager
+      for (const uint64_t r :
+           {a_.setTextLookup, a_.setTabPopulate, a_.setTabEnumFn, a_.setAddRow, a_.setRowPool, a_.setCommitRet, a_.setRowVtable,
+            a_.setAttrCategory, a_.setAttrSection, a_.setAttrTitle, a_.setAttrDesc, a_.setAttrSort, a_.setAttrWidget,
+            a_.setAttrUmin, a_.setAttrUmax, a_.setAttrUstep, a_.setAttrSmin, a_.setAttrSmax, a_.setAttrSstep, a_.setAttrNosave})
+        setRvasOk = setRvasOk && rvaOk(r);
+      if (settingsOk && !setRvasOk) {
+        logSinkAsync(LogLevel::Info, "native: settings signature values out of range: no Pause -> Settings menu");
+        settingsOk = false;
+      }
       settingsSigsOk_.store(settingsOk);
     }
     a_.events = 0;
     if (!sigs_.get("script_events", a_.events))
       logSinkAsync(LogLevel::Info, "native: signature value 'script_events' missing: no live label (the wheel shows a new song when reopened)");
+    if (a_.events && !rvaOk(a_.events)) {  // out of range: no live label (applyLiveLabel checks a_.events)
+      logSinkAsync(LogLevel::Info, "native: signature value 'script_events' out of range: no live label");
+      a_.events = 0;
+    }
   }
   // Each window must fit wholly inside its padding: the bss tail page after the bss end, or (only
   // for the audited image, cross-checked by its GOT entries and a checked signature file) the
   // RELRO segment's page padding.
+  // Block candidates (absolute), in blockFor's order. The bss end must leave room for all of them
+  // (checked before the arithmetic), and each must be a plausible address.
+  candidateBlocks_.clear();
+  // Worst case: 0x3FFF (align) + 0x3FFFF (block align) + 0x80000 = 0xC3FFE, so the margin is 0xC4000.
+  if (a_.bssEnd > UINT64_MAX - 0xC4000ull - uint64_t(kBlockChoices) * kBlockSize) {
+    logSinkAsync(LogLevel::Info, "native: bss end %#llx out of range: no block candidates", (unsigned long long)a_.bssEnd);
+    return false;
+  }
+  for (int i = 0; i < kBlockChoices; ++i) {
+    uint64_t b = 0;
+    if (addVa(blockFor(a_.bssEnd, i), kBlockSize, b)) candidateBlocks_.push_back(b);
+  }
+  if (candidateBlocks_.size() != size_t(kBlockChoices)) {
+    logSinkAsync(LogLevel::Info, "native: block candidates do not fit the image: not installing");
+    candidateBlocks_.clear();
+    return false;
+  }
   gaps_.clear();
   sharedGaps_ = 0;
   for (int i = 0; i < kGapChoices; ++i) {
     const uint64_t gap = gapFor(a_.bssEnd, i);
-    if (!gap || gap > UINT64_MAX - kModuleBase - 0x100) continue;
+    uint64_t gapVa = 0;
+    if (!gap || !addVa(gap, 0x100, gapVa)) continue;
     const bool tail = i < kBssGapChoices;
     if (!tail && (!sigsHaveChecks_ || a_.gotMprot != kAuditedGotMprotect || a_.gotErr != kAuditedGotError)) continue;
     const uint64_t lo = tail ? a_.bssEnd : kRelroFileEnd;
     const uint64_t hi = tail ? (a_.bssEnd + 0x3FFF) & ~0x3FFFull : kRelroMapEnd;
     if (gap < lo || gap + 0x100 > hi) continue;
-    gaps_.push_back(kModuleBase + gap);
+    gaps_.push_back(gapVa);
     if (tail) ++sharedGaps_;
   }
   if (gaps_.empty()) {
@@ -273,7 +392,7 @@ bool NativeSink::resolve() {
 int NativeSink::targetSoundId() {
   uint64_t mgr = 0;
   uint32_t count = 0;
-  if (!mem_.read(kModuleBase + a_.mgr, &mgr, 8) || !mgr || !mem_.read(mgr + a_.count, &count, 4) || !count ||
+  if (!mem_.read(base_ + a_.mgr, &mgr, 8) || !mgr || !mem_.read(mgr + a_.count, &count, 4) || !count ||
       count > 512)
     return -1;
   std::vector<uint64_t> list(count);
@@ -298,12 +417,12 @@ bool NativeSink::isOurBlock(uint64_t b) {
   uint64_t mixer = 0, engine = 0;
   return mem_.read(b, head.data(), head.size()) && std::memcmp(head.data(), kMixer, sizeof kMixer) == 0 &&
          mem_.read(b + kOffState + offsetof(MixerState, mixer), &mixer, 8) &&
-         mem_.read(b + kOffState + offsetof(MixerState, engine), &engine, 8) && mixer == kModuleBase + a_.mixer &&
-         engine == kModuleBase + a_.engine;
+         mem_.read(b + kOffState + offsetof(MixerState, engine), &engine, 8) && mixer == base_ + a_.mixer &&
+         engine == base_ + a_.engine;
 }
 
 bool NativeSink::install(double now) {
-  if (!resolve()) return false;
+  if (!resolve(now)) return false;
   auto why = [&](const char* r) {  // each reason once, until it changes
     if (lastWhy_ != r) logSinkAsync(LogLevel::Info, "native: not installed yet: %s", r);
     lastWhy_ = r;
@@ -314,39 +433,68 @@ bool NativeSink::install(double now) {
   // 0xFFFF = no sound id yet (the station is listed before it's set up, e.g. early in a game start:
   // live 2026-12-10, our mixer then caught ~140 unrelated players a tick and silenced them).
   if (target == 0xFFFF) return why("our station has no sound id yet (the radio is still loading)");
-  const uint64_t slotVa = kModuleBase + a_.vt;
-  std::vector<uint64_t> blocks;
-  for (int i = 0; i < kBlockChoices; ++i) blocks.push_back(kModuleBase + blockFor(a_.bssEnd, i));
+  const uint64_t slotVa = base_ + a_.vt;
+  const uint64_t genVa = base_ + a_.gen;
+  // Without live checks in the table, the game's own mprotect GOT entry must agree with the
+  // kernel's libkernel symbol. Checked before anything is touched (the earlier-mixer unhook, the
+  // mapper, which may reuse a block through that entry). Fail closed: no symbol or a mismatch.
+  if (!sigsHaveChecks_) {
+    const uint64_t lk = kern_.libkernelSymbol(BlockMapper::kNidMprotect);
+    uint64_t got = 0;
+    if (!lk || !mem_.read(base_ + a_.gotMprot, &got, 8) || got != lk) {
+      logSinkAsync(LogLevel::Info, "native: no live checks in this table, and the game's mprotect GOT entry does not match libkernel (or the symbol is unavailable): not installing");
+      nextTry_ = now + 30;
+      return false;
+    }
+  }
   uint64_t old = 0;
   if (!mem_.read(slotVa, &old, 8) || !old) return why("wave player slot 0 unreadable");
   // Our mixer from an earlier run still installed (the payload died before uninstalling): take
   // it out of the chain first, so its block is never rewritten while the game runs it.
-  if (std::find(blocks.begin(), blocks.end(), old) != blocks.end() && isOurBlock(old)) {
+  if (std::find(candidateBlocks_.begin(), candidateBlocks_.end(), old) != candidateBlocks_.end() && isOurBlock(old)) {
     uint64_t prev = 0;
     if (!mem_.read(old + kOffState + offsetof(MixerState, old), &prev, 8) || !prev)
       return why("slot 0 holds our block but its chain pointer is unreadable");
+    if (!isValidChainTarget(prev, genVa, old, true)) {
+      logSinkAsync(LogLevel::Info, "native: an earlier mixer chains to %#llx, which is not usable: not unhooking it", (unsigned long long)prev);
+      nextTry_ = now + 30;
+      return false;
+    }
+    uint64_t readBack = 0;
+    if (!mem_.read(slotVa, &readBack, 8) || readBack != old) {  // re-read: the slot must still hold our block
+      logSinkAsync(LogLevel::Info, "native: slot 0 changed before the earlier mixer could be unhooked: retrying");
+      nextTry_ = now + 3;
+      return false;
+    }
     logSinkAsync(LogLevel::Info, "native: an earlier mixer is still installed: unhooking it (chained to %#llx)", (unsigned long long)prev);
     mem_.write(slotVa, &prev, 8);
+    readBack = 0;
+    if (!mem_.read(slotVa, &readBack, 8) || readBack != prev) {
+      logSinkAsync(LogLevel::Info, "native: unhooking the earlier mixer failed (slot holds %#llx)", (unsigned long long)readBack);
+      nextTry_ = now + 10;
+      return false;
+    }
     sleepS(1);
     old = prev;
   }
-  const bool isGen = old == kModuleBase + a_.gen;
-  if (!isGen && !(old >= kModuleBase && old < kModuleBase + 0x10000000) && old < 0x100000000ull) {
-    logSinkAsync(LogLevel::Info, "native: wave player slot 0 holds %#llx: unexpected, not installing", (unsigned long long)old);
+  if (!isValidChainTarget(old, genVa, 0, true)) {
+    logSinkAsync(LogLevel::Info, "native: wave player slot 0 holds %#llx, not usable as a chain target: not installing", (unsigned long long)old);
     nextTry_ = now + 30;
     return false;
   }
+  const bool isGen = old == genVa;
   lastWhy_ = nullptr;
 
   BlockSpec spec;
   spec.slot = slotVa;
   spec.gaps = gaps_;
   spec.sharedGaps = sharedGaps_;
-  spec.blocks = blocks;
+  spec.blocks = candidateBlocks_;
   spec.ours = [this](uint64_t b) { return isOurBlock(b); };
   spec.size = kBlockSize;
-  spec.gotMprotect = kModuleBase + a_.gotMprot;
-  spec.gotError = kModuleBase + a_.gotErr;
+  spec.gotMprotect = base_ + a_.gotMprot;
+  spec.gotError = base_ + a_.gotErr;
+  spec.expectedSlot = old;
   const uint64_t block = mapper_.map(spec);
   if (!block) {
     const std::string why = mapper_.why() ? mapper_.why() : "?";
@@ -363,23 +511,62 @@ bool NativeSink::install(double now) {
   // of ours) took our mixer as its "original". Installing in front of it would make
   // the two call each other forever. Stay behind it: refresh the mixer in place, slot untouched.
   if (mapper_.reused()) {
-    uint32_t c0 = 0, c1 = 0;
-    mem_.read(block + kOffState + offsetof(MixerState, calls), &c0, 4);
+    // Is something still calling our mixer? Its call count and the game's audio tick, read 0.3 s
+    // apart. The tick moves only while the game runs its audio; an unreadable one is unknown.
+    auto readTick = [this](uint32_t& t) {
+      uint64_t eng = 0;
+      return mem_.read(base_ + a_.engine, &eng, 8) && eng && mem_.read(eng + a_.tick, &t, 4);
+    };
+    uint32_t c0 = 0, c1 = 0, t0 = 0, t1 = 0;
+    const bool c0Ok = mem_.read(block + kOffState + offsetof(MixerState, calls), &c0, 4);
+    const bool tickOk0 = readTick(t0);
     sleepS(0.3);
-    mem_.read(block + kOffState + offsetof(MixerState, calls), &c1, 4);
+    const bool c1Ok = mem_.read(block + kOffState + offsetof(MixerState, calls), &c1, 4);
+    const bool tickOk1 = readTick(t1);
+    // An unreadable call count is unknown, not zero: defer without touching the block or slot 0.
+    if (!c0Ok || !c1Ok) {
+      if (!idleDeferLogged_) {
+        idleDeferLogged_ = true;
+        logSinkAsync(LogLevel::Info, "native: cannot read our reused mixer's call count; deferring reuse");
+      }
+      nextTry_ = now + 3;
+      return false;
+    }
+    // Nothing calls our mixer while a foreign hook sits in slot 0 and the game's audio hasn't ticked
+    // (paused, idle, or unreadable): whether that hook still chains to us can't be told yet.
+    // Touch neither the block nor slot 0.
+    if (!isGen && c1 == c0 && !(tickOk0 && tickOk1 && t1 != t0)) {
+      if (!idleDeferLogged_) {
+        idleDeferLogged_ = true;
+        logSinkAsync(LogLevel::Info, "native: slot 0 holds %#llx while audio engine is paused/idle; deferring reuse until engine ticks",
+             (unsigned long long)old);
+      }
+      nextTry_ = now + 3;
+      return false;
+    }
+    idleDeferLogged_ = false;
     if (c1 != c0) {
       std::vector<uint8_t> head(sizeof kMixer);
       uint64_t chain = 0;
       if (!mem_.read(block, head.data(), head.size()) || std::memcmp(head.data(), kMixer, sizeof kMixer) ||
-          !mem_.read(block + kOffState + offsetof(MixerState, old), &chain, 8) || !chain) {
+          !mem_.read(block + kOffState + offsetof(MixerState, old), &chain, 8) || !chain ||
+          !isValidChainTarget(chain, genVa, block, true)) {
         logSinkAsync(LogLevel::Info, "native: an older mixer in our block is still called by %#llx: not touching it (restart the game)",
              (unsigned long long)old);
         nextTry_ = now + 300;
         return false;
       }
+      // The observation above showed the chain moving. Before any live state is patched, the slot
+      // must still hold what it held (this path writes no slot).
+      uint64_t cur2 = 0;
+      if (!mem_.read(slotVa, &cur2, 8) || cur2 != old || cur2 == block) {
+        logSinkAsync(LogLevel::Info, "native: slot 0 changed while checking the reused mixer: retrying");
+        nextTry_ = now + 3;
+        return false;
+      }
       const uint32_t tgt = uint32_t(target), on = 1;
       const float g = float(volume_.load()) / 100.0f / 32768.0f;
-      const uint64_t mixerVa = kModuleBase + a_.mixer, engineVa = kModuleBase + a_.engine;
+      const uint64_t mixerVa = base_ + a_.mixer, engineVa = base_ + a_.engine;
       uint32_t rpos = 0;
       mem_.read(block + kOffState + offsetof(MixerState, rpos), &rpos, 4);
       mem_.write(block + kOffState + offsetof(MixerState, mixer), &mixerVa, 8);
@@ -398,9 +585,9 @@ bool NativeSink::install(double now) {
         }
       }
       mem_.write(block + kOffState + offsetof(MixerState, enabled), &on, 4);
-      block_ = block, old_ = chain, pid_ = mem_.pid(), target_ = target, targetMisses_ = 0;
+      block_ = block, old_ = chain, pid_ = mem_.pid(), blockBase_ = base_, target_ = target, targetMisses_ = 0;
       w_ = rpos, lastRpos_ = rpos, lastRposT_ = now, offAir_ = false, lastOffAirTicks_ = 0, gainDirty_ = false;
-      lastCalls_ = c1, lastTick_ = 0, behind_ = true, nextCheck_ = 0;
+      lastCalls_ = c1, lastTick_ = tickOk1 ? t1 : 0, baselineValid_ = c1Ok && tickOk1, behind_ = true, nextCheck_ = 0;
       statTicks_ = statHits_ = statUnder_ = statSil_ = statSw_ = 0;
       seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
       logSinkAsync(LogLevel::Info, "native: our mixer is still called by %#llx (it chained to us): staying behind it, station sound id %d",
@@ -409,11 +596,20 @@ bool NativeSink::install(double now) {
     }
   }
 
+  // A reused block that is not running: the slot must still hold `old` before we overwrite it.
+  if (mapper_.reused()) {
+    uint64_t curSlot = 0;
+    if (!mem_.read(slotVa, &curSlot, 8) || curSlot != old) {
+      logSinkAsync(LogLevel::Info, "native: slot 0 changed before our reused block was written: retrying");
+      nextTry_ = now + 3;
+      return false;
+    }
+  }
   std::vector<uint8_t> back(sizeof kMixer);
   MixerState st{};
   st.old = old;
-  st.mixer = kModuleBase + a_.mixer;
-  st.engine = kModuleBase + a_.engine;
+  st.mixer = base_ + a_.mixer;
+  st.engine = base_ + a_.engine;
   st.poolOff = uint32_t(a_.pool);
   st.tickOff = uint32_t(a_.tick);
   st.target = uint32_t(target);
@@ -438,17 +634,38 @@ bool NativeSink::install(double now) {
     }
   }
   // One live write: the game picks it up on its next call. No stop needed for 8 aligned bytes.
-  uint64_t now8 = 0;
-  if (!mem_.write(slotVa, &block, 8) || !mem_.read(slotVa, &now8, 8) || now8 != block) {
-    logSinkAsync(LogLevel::Info, "native: installing the mixer failed (slot holds %#llx)", (unsigned long long)now8);
-    sr::healthSnapshot().noteWarn(sr::Component::Mixer);
-    if (now8 == block) mem_.write(slotVa, &old, 8);
-    nextTry_ = now + 10;
+  // Read, compare, write narrows the race with another mod's hook; it is not an atomic CAS.
+  uint64_t curSlot = 0;
+  if (!mem_.read(slotVa, &curSlot, 8) || curSlot != old) {
+    const uint32_t off = 0;
+    const bool disOk = mem_.write(block + kOffState + offsetof(MixerState, enabled), &off, 4);
+    logSinkAsync(LogLevel::Info, "native: slot 0 changed (now %#llx) while the mixer was prepared: not installing (mixer %s)",
+         (unsigned long long)curSlot, disOk ? "disabled" : "disable FAILED");
+    nextTry_ = now + 3;
     return false;
   }
-  block_ = block, old_ = old, pid_ = mem_.pid(), target_ = target, targetMisses_ = 0;
+  // Published only when a readback shows our block. The failure path never writes slot 0 again: it
+  // holds `old` (nothing landed), or it is unreadable or another hook's (not ours to overwrite).
+  (void)mem_.write(slotVa, &block, 8);
+  uint64_t backSlot = 0;
+  const bool readOk = mem_.read(slotVa, &backSlot, 8);
+  if (!(readOk && backSlot == block)) {
+    const uint32_t off = 0;
+    const bool disOk = mem_.write(block + kOffState + offsetof(MixerState, enabled), &off, 4);  // pass-through, in case it is live
+    if (readOk && backSlot == old) {
+      logSinkAsync(LogLevel::Info, "native: installing the mixer failed: slot 0 still holds %#llx (not written): retrying (mixer %s)",
+           (unsigned long long)old, disOk ? "disabled" : "disable FAILED");
+    } else {
+      logSinkAsync(LogLevel::Info, "native: installing the mixer failed: slot 0 %s (%#llx): not overwritten: retrying (mixer %s)",
+           readOk ? "holds another hook" : "is unreadable", (unsigned long long)backSlot, disOk ? "disabled" : "disable FAILED");
+    }
+    sr::healthSnapshot().noteWarn(sr::Component::Mixer);
+    nextTry_ = now + 3;
+    return false;
+  }
+  block_ = block, old_ = old, pid_ = mem_.pid(), blockBase_ = base_, target_ = target, targetMisses_ = 0;
   w_ = 0, lastRpos_ = 0, lastRposT_ = now, offAir_ = false, lastOffAirTicks_ = 0, gainDirty_ = false;
-  lastCalls_ = 0, lastTick_ = 0, behind_ = false, nextCheck_ = 0;
+  lastCalls_ = 0, lastTick_ = 0, baselineValid_ = false, behind_ = false, nextCheck_ = 0;
   statTicks_ = statHits_ = statUnder_ = statSil_ = statSw_ = 0;  // a new block counts from 0
   seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
   logSinkAsync(LogLevel::Info, "native: mixer installed at %#llx (station sound id %d, chained to %#llx%s)", (unsigned long long)block, target,
@@ -563,23 +780,23 @@ void NativeSink::applyLiveLabel() {
     return;
   }
   wr_ = std::make_unique<WheelRefresh>(
-      mem_, WheelRefresh::Addrs{kModuleBase + a_.events, kModuleBase + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
+      mem_, WheelRefresh::Addrs{base_ + a_.events, base_ + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
       WheelRefresh::Mode(want));
 }
 
 void NativeSink::stepTakeover(double now) {
   if (!tk_) {
     TakeoverAddrs t;
-    t.mgrGlobal = kModuleBase + a_.mgr;
+    t.mgrGlobal = base_ + a_.mgr;
     t.count = uint32_t(a_.count), t.list = uint32_t(a_.list), t.wheel = uint32_t(a_.wheel);
     t.callbacks = uint32_t(a_.callbacks), t.asset = uint32_t(a_.asset);
-    t.currentTrack = kModuleBase + a_.currentTrack;
-    t.textVtable = kModuleBase + a_.textVtable;
+    t.currentTrack = base_ + a_.currentTrack;
+    t.textVtable = base_ + a_.textVtable;
     t.listDirty = uint32_t(a_.listDirty), t.reception = uint32_t(a_.reception);
-    t.text = {kModuleBase + a_.tCount, kModuleBase + a_.tBitmap, kModuleBase + a_.tPool, kModuleBase + a_.tStride};
+    t.text = {base_ + a_.tCount, base_ + a_.tBitmap, base_ + a_.tPool, base_ + a_.tStride};
     if (a_.vehVt && a_.vehEvict && a_.portVt && a_.portEvict && a_.evictSlot)
-      t.evict = {kModuleBase + a_.vehVt,   kModuleBase + a_.vehEvict, kModuleBase + a_.portVt,
-                 kModuleBase + a_.portEvict, uint32_t(a_.evictSlot),    uint32_t(a_.asset),
+      t.evict = {base_ + a_.vehVt,   base_ + a_.vehEvict, base_ + a_.portVt,
+                 base_ + a_.portEvict, uint32_t(a_.evictSlot),    uint32_t(a_.asset),
                  uint32_t(a_.reception),     {a_.vehChecks[0], a_.vehChecks[1], a_.vehChecks[2], a_.vehChecks[3]},
                  {a_.portChecks[0], a_.portChecks[1], a_.portChecks[2], a_.portChecks[3]}};
     if (songLineOn_) {
@@ -622,7 +839,7 @@ bool NativeSink::wheelCallbackOpen(uint64_t& mgr) {
   uint64_t arr = 0;
   uint32_t count = 0;
   mgr = 0;
-  if (!tk_ || !tk_->station() || !mem_.read(kModuleBase + a_.mgr, &mgr, 8) || !mgr ||
+  if (!tk_ || !tk_->station() || !mem_.read(base_ + a_.mgr, &mgr, 8) || !mgr ||
       !mem_.read(mgr + a_.callbacks + 0x14, &count, 4) || !count || count > 16 ||
       !mem_.read(mgr + a_.callbacks + 0x18, &arr, 8) || !arr)
     return false;
@@ -631,7 +848,7 @@ bool NativeSink::wheelCallbackOpen(uint64_t& mgr) {
   if (!mem_.read(arr, ent, 8 * size_t(n))) return false;
   for (uint32_t i = 0; i < n; ++i) {
     uint64_t vt = 0;
-    if (ent[i] && mem_.read(ent[i], &vt, 8) && vt == kModuleBase + a_.cbVtable) return true;
+    if (ent[i] && mem_.read(ent[i], &vt, 8) && vt == base_ + a_.cbVtable) return true;
   }
   return false;
 }
@@ -679,7 +896,7 @@ void NativeSink::pollInput(double now) {
     return;
   }
   uint32_t held = 0;
-  if (!mem_.read(kModuleBase + a_.pad0 + a_.padHeld, &held, 4)) return;  // failed read while open: no synthesized release
+  if (!mem_.read(base_ + a_.pad0 + a_.padHeld, &held, 4)) return;  // failed read while open: no synthesized release
   if (wr_) wr_->step(now, true, tk_ ? tk_->station() : 0, held);
   const TriggerGesture::Event e = gesture_.feed(int64_t(now * 1000), true, held);
   if (e == TriggerGesture::Event::None) return;
@@ -721,25 +938,43 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
 
 void NativeSink::uninstall() {
   if (!block_) return;
-  if (icon_ && mem_.attached() && mem_.pid() == pid_) icon_->restore();
+  // Game memory is written only while it is still the process and image we installed into.
+  const bool sameGame = mem_.attached() && mem_.pid() == pid_ && mem_.imageBase() == blockBase_ && GameMemory::isPlausibleImageBase(blockBase_);
+  if (icon_ && sameGame) icon_->restore();
   icon_.reset();
   if (settingsMenu_) {
-    if (mem_.attached() && mem_.pid() == pid_) settingsMenu_->remove(true);
+    if (sameGame) settingsMenu_->remove(true);
     settingsMenu_.reset();
   }
-  if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
+  if (tk_ && sameGame) tk_->undo(2.0, [this](double s) { sleepS(s); });
   tk_.reset();
-  if (mem_.attached() && mem_.pid() == pid_) {
-    const uint64_t slotVa = kModuleBase + a_.vt;
+  if (sameGame) {
+    const uint64_t slotVa = blockBase_ + a_.vt;
     uint64_t cur = 0;
     bool restored = false;
-    if (mem_.read(slotVa, &cur, 8) && cur == block_) restored = mem_.write(slotVa, &old_, 8);
+    bool liveOldBad = false;
+    if (mem_.read(slotVa, &cur, 8) && cur == block_) {
+      // Restore the chain the live mixer really calls (old_ can be stale after a rechain whose readback failed).
+      // Only a readable, non-self, non-block value is written back; otherwise slot 0 stays on our block.
+      uint64_t liveOld = 0;
+      const bool liveOldOk = mem_.read(block_ + kOffState + offsetof(MixerState, old), &liveOld, 8);
+      if (liveOldOk && liveOld != 0 && !(liveOld >= block_ && liveOld < block_ + kBlockSize)) {
+        old_ = liveOld;
+        restored = mem_.write(slotVa, &old_, 8);
+      } else {
+        liveOldBad = true;
+        logf("native: live MixerState.old could not be read (%s): slot 0 left in place, mixer disabled as a pass-through",
+             liveOldOk ? "invalid or self-referential value" : "unreadable");
+      }
+    }
     // Threads already inside the mixer finish first; then nothing new mixes even if the slot
     // couldn't be put back (another mod chained in front of us): pass-through only.
     sleepS(1);
     const uint32_t off = 0;
-    mem_.write(block_ + kOffState + offsetof(MixerState, enabled), &off, 4);
-    logf("native: mixer uninstalled %s, disabled; block kept at %#llx", restored ? "ok" : "(slot changed: left chained)",
+    const bool disOk = mem_.write(block_ + kOffState + offsetof(MixerState, enabled), &off, 4);
+    logf("native: mixer uninstalled %s, %s; block kept at %#llx",
+         restored ? "ok" : liveOldBad ? "(slot 0 left on our block)" : "(slot changed: left chained)",
+         disOk ? "disabled" : "disable FAILED",
          (unsigned long long)block_);
   }
   block_ = 0;
@@ -757,43 +992,40 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
 
 void NativeSink::step(double now) {
   sr::SinkTickScope beat;  // RAII: pulses the heartbeat counter on every completed iteration
-  // Health snapshot producer: one mutex lock + a scalar POD copy, never I/O.
-  const auto publishHealth = [this](uint32_t ticks, double playersPerTick, uint32_t underruns) {
-    sr::SinkNote n;
-    n.stationHash = hash_;
-    n.soundId = target_;
-    n.mixer = !block_ ? sr::MixerHealth::Off : behind_ ? sr::MixerHealth::Standby : sr::MixerHealth::Installed;
-    n.block = block_;
-    n.ticks5s = ticks;
-    n.playersPerTick = playersPerTick;
-    n.underruns5s = underruns;
-    sr::healthSnapshot().noteSink(n);
-  };
   if (!mem_.attached()) {
-    block_ = 0;
-    if (now >= nextTry_) {
-      nextTry_ = now + 3;
-      if (mem_.attach()) logSinkAsync(LogLevel::Info, "native: game attached");
-      publishHealth(0, 0.0, 0);
+    if (block_) {
+      // One immediate re-attach: the same process (and so our block) may still be there.
+      mem_.attach();
+      if (!mem_.attached() || mem_.pid() != pid_ || mem_.imageBase() != blockBase_) {
+        resetSessionHandles();
+        followGame();
+        return;
+      }
+      // Re-attached to the exact process and image: the live session carries on.
+    } else {
+      followGame();
+      if (now >= nextAttach_) {
+        nextAttach_ = now + 3;
+        if (mem_.attach()) logSinkAsync(LogLevel::Info, "native: game attached");
+      }
+      if (!mem_.attached()) return;
     }
-    return;
+  } else if (!block_ && now >= nextAttach_) {
+    // An attach from before may be stale (the game can have been replaced): look again every 3 s.
+    nextAttach_ = now + 3;
+    mem_.attach();
+    if (!mem_.attached()) {
+      followGame();
+      return;
+    }
   }
-  if (block_ && mem_.pid() != pid_) {  // a new game process: the old block went with the old one
+  followGame();
+  if (block_ && (mem_.pid() != pid_ || mem_.imageBase() != blockBase_)) {  // a new game process: the old block went with it
     logSinkAsync(LogLevel::Info, "native: game restarted");
-    block_ = 0;
-    publishHealth(0, 0.0, 0);
+    resetSessionHandles();
   }
   if (!block_) {
-    // A new game process (or no block yet): the old process died, so its hooks are gone
-    // with it; reset() without remove() (nothing left to undo in that process).
-    if (tk_) {  // a new block (or game) gets a new takeover; its saved state is in the block
-      tk_.reset();
-      std::lock_guard<std::mutex> l(textMu_);
-      if (hintCtrl_.resetSession()) ++textGen_;  // and a new hint session
-    }
-    icon_.reset();
-    settingsMenu_.reset();
-    settingsRetryAt_ = 0, settingsRefused_ = false, settingsRetryLogged_ = false;
+    // No block yet (or none left): install, at most every 3 s.
     if (now >= nextTry_) {
       nextTry_ = now + 3;
       if (!install(now)) mem_.attach();  // a closed game can keep "reading" zeros: look it up again
@@ -801,14 +1033,13 @@ void NativeSink::step(double now) {
     }
     return;
   }
-  const uint64_t slotVa = kModuleBase + a_.vt;
+  const uint64_t slotVa = base_ + a_.vt;
   if (now >= nextCheck_) {  // still ours? (another mod may hook again at game start)
     nextCheck_ = now + 1;
     uint64_t cur = 0;
     if (!mem_.read(slotVa, &cur, 8) || !cur) {
       logSinkAsync(LogLevel::Info, "native: game gone");
-      block_ = 0;
-      publishHealth(0, 0.0, 0);
+      resetSessionHandles();
       mem_.attach();
       return;
     }
@@ -845,21 +1076,74 @@ void NativeSink::step(double now) {
     // front only once it's proven to bypass us: the game's mixer ticks, our calls don't.
     uint32_t calls = 0, tick = 0;
     uint64_t eng = 0;
-    mem_.read(block_ + kOffState + offsetof(MixerState, calls), &calls, 4);
-    if (mem_.read(kModuleBase + a_.engine, &eng, 8) && eng) mem_.read(eng + a_.tick, &tick, 4);
+    const bool callsOk = mem_.read(block_ + kOffState + offsetof(MixerState, calls), &calls, 4);
+    const bool tickOk = mem_.read(base_ + a_.engine, &eng, 8) && eng && mem_.read(eng + a_.tick, &tick, 4);
     if (cur == block_) {
+      // Ours: the live MixerState.old is the chain the mixer really calls (an earlier rechain whose
+      // readback failed may have left old_ stale).
+      uint64_t liveOld = 0;
+      if (mem_.read(block_ + kOffState + offsetof(MixerState, old), &liveOld, 8) && liveOld) old_ = liveOld;
       behind_ = false;
-    } else if (calls != lastCalls_) {
+    } else if (baselineValid_ && callsOk && calls != lastCalls_) {
       if (!behind_) logSinkAsync(LogLevel::Info, "native: slot 0 now %#llx, which still calls our mixer: staying behind it", (unsigned long long)cur);
       behind_ = true;
-    } else if (tick != lastTick_) {
-      logSinkAsync(LogLevel::Info, "native: slot 0 replaced by %#llx, which bypasses us: chaining in front of it", (unsigned long long)cur);
-      mem_.write(block_ + kOffState + offsetof(MixerState, old), &cur, 8);
-      old_ = cur;
-      mem_.write(slotVa, &block_, 8);
-      behind_ = false;
+    } else if (baselineValid_ && callsOk && tickOk && calls == lastCalls_ && tick != lastTick_) {
+      const char* const refusedBefore = lastRechainWhy_;
+      if (!isValidChainTarget(cur, base_ + a_.gen, block_, true)) {
+        // isValidChainTarget logs the reason once; the warning follows the same change, not every check.
+        if (lastRechainWhy_ != refusedBefore) sr::healthSnapshot().noteWarn(sr::Component::Mixer);
+      } else {
+        // The slot must still hold cur right before we write it. MixerState.old goes first, then slot 0.
+        // old_ and behind_ are committed to what the slot really holds afterwards; a rollback is only
+        // claimed when it succeeded.
+        uint64_t cur2 = 0;
+        if (!mem_.read(slotVa, &cur2, 8) || cur2 != cur) {
+          // the slot changed under us: the next check looks again
+        } else if (!mem_.write(block_ + kOffState + offsetof(MixerState, old), &cur, 8)) {
+          sr::healthSnapshot().noteWarn(sr::Component::Mixer);
+        } else {
+          (void)mem_.write(slotVa, &block_, 8);
+          uint64_t after = 0;
+          const bool readOk = mem_.read(slotVa, &after, 8);
+          if (readOk && after == block_) {
+            logSinkAsync(LogLevel::Info, "native: slot 0 replaced by %#llx, which bypasses us: chaining in front of it",
+                 (unsigned long long)cur);
+            old_ = cur;
+            behind_ = false;
+            lastRechainWhy_ = nullptr;
+          } else if (readOk && after == cur) {
+            // Our slot write did not land: slot 0 still holds cur, so MixerState.old goes back.
+            const uint64_t oldFieldVa = block_ + kOffState + offsetof(MixerState, old);
+            uint64_t rbBack = 0;
+            const bool rbOk = mem_.write(oldFieldVa, &old_, 8) && mem_.read(oldFieldVa, &rbBack, 8) && rbBack == old_;
+            logSinkAsync(LogLevel::Info, "native: re-chaining in front of %#llx failed (slot 0 still holds it): MixerState.old %s",
+                 (unsigned long long)cur, rbOk ? "rolled back" : "rollback FAILED");
+            sr::healthSnapshot().noteWarn(sr::Component::Mixer);
+          } else if (readOk && after != cur && after != block_) {
+            // A third hook replaced slot 0 and may now chain to us. Dropping cur from MixerState.old
+            // would cut that chain, so it stays.
+            old_ = cur;
+            behind_ = true;
+            logSinkAsync(LogLevel::Info, "native: a third hook replaced slot 0 (now %#llx) during re-chaining: keeping %#llx in our chain",
+                 (unsigned long long)after, (unsigned long long)cur);
+            sr::healthSnapshot().noteWarn(sr::Component::Mixer);
+          } else {
+            // Slot 0 can't be read back: whether it holds our block is unknown. No rollback, no claim.
+            logSinkAsync(LogLevel::Info, "native: re-chaining in front of %#llx: slot 0 state unknown (not rolled back; checked again next step)",
+                 (unsigned long long)cur);
+            sr::healthSnapshot().noteWarn(sr::Component::Mixer);
+          }
+        }
+      }
     }
-    lastCalls_ = calls, lastTick_ = tick;
+    // The baseline is only ever a coherent pair (both reads good this second); otherwise it is dropped.
+    if (callsOk && tickOk) {
+      lastCalls_ = calls;
+      lastTick_ = tick;
+      baselineValid_ = true;
+    } else {
+      baselineValid_ = false;
+    }
   }
   if (takeover_) applyLiveLabel();  // a setLiveLabel change, on this (the sink) thread
   if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now), stepSettings(now);
@@ -941,8 +1225,7 @@ void NativeSink::step(double now) {
     if (got) leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
     if (got && !writeFrames(scratch_.data(), uint32_t(got))) {
       logSinkAsync(LogLevel::Info, "native: ring write failed");
-      block_ = 0;
-      publishHealth(0, 0.0, 0);
+      resetSessionHandles();
     }
   }
 }
@@ -985,9 +1268,9 @@ void NativeSink::stepIcon(double now) {
   if (!icon_) {
     icon_ = std::make_unique<StationIcon>(
         mem_,
-        StationIcon::Addrs{kModuleBase + a_.mgr, uint32_t(a_.ui), uint32_t(a_.uiCount), kModuleBase + a_.iconBuckets,
-                           kModuleBase + a_.iconCounts, kModuleBase + a_.iconPages, kModuleBase + a_.iconSlots,
-                           kModuleBase + a_.iconVt, block_ + kOffState},
+        StationIcon::Addrs{base_ + a_.mgr, uint32_t(a_.ui), uint32_t(a_.uiCount), base_ + a_.iconBuckets,
+                           base_ + a_.iconCounts, base_ + a_.iconPages, base_ + a_.iconSlots,
+                           base_ + a_.iconVt, block_ + kOffState},
         block_, hash_, std::string(kDataDir) + "/icon-orig.bin");
     iconGen_ = ~0ull, iconWhy_ = nullptr;
   }
@@ -1025,28 +1308,28 @@ void NativeSink::stepSettings(double now) {
   if (!settingsMenu_) {
     if (settingsRefused_ || now < settingsRetryAt_) return;
     SettingsAddrs sa;
-    sa.textLookup = kModuleBase + a_.setTextLookup;
+    sa.textLookup = base_ + a_.setTextLookup;
     sa.tabHashOff = a_.setTabHashOff;  // an offset inside the settings manager, not an RVA
-    sa.tabPopulate = kModuleBase + a_.setTabPopulate;
-    sa.tabEnumFn = kModuleBase + a_.setTabEnumFn;
-    sa.addRow = kModuleBase + a_.setAddRow;
-    sa.rowPool = kModuleBase + a_.setRowPool;
-    sa.commitRet = kModuleBase + a_.setCommitRet;
-    sa.rowVtable = kModuleBase + a_.setRowVtable;
-    sa.textObjectVtable = kModuleBase + a_.textVtable;
-    sa.attrGlobals[SR_ATTR_CATEGORY] = kModuleBase + a_.setAttrCategory;
-    sa.attrGlobals[SR_ATTR_SECTION] = kModuleBase + a_.setAttrSection;
-    sa.attrGlobals[SR_ATTR_TITLE] = kModuleBase + a_.setAttrTitle;
-    sa.attrGlobals[SR_ATTR_DESC] = kModuleBase + a_.setAttrDesc;
-    sa.attrGlobals[SR_ATTR_SORT] = kModuleBase + a_.setAttrSort;
-    sa.attrGlobals[SR_ATTR_WIDGET] = kModuleBase + a_.setAttrWidget;
-    sa.attrGlobals[SR_ATTR_UMIN] = kModuleBase + a_.setAttrUmin;
-    sa.attrGlobals[SR_ATTR_UMAX] = kModuleBase + a_.setAttrUmax;
-    sa.attrGlobals[SR_ATTR_USTEP] = kModuleBase + a_.setAttrUstep;
-    sa.attrGlobals[SR_ATTR_SMIN] = kModuleBase + a_.setAttrSmin;
-    sa.attrGlobals[SR_ATTR_SMAX] = kModuleBase + a_.setAttrSmax;
-    sa.attrGlobals[SR_ATTR_SSTEP] = kModuleBase + a_.setAttrSstep;
-    sa.attrGlobals[SR_ATTR_NOSAVE] = kModuleBase + a_.setAttrNosave;
+    sa.tabPopulate = base_ + a_.setTabPopulate;
+    sa.tabEnumFn = base_ + a_.setTabEnumFn;
+    sa.addRow = base_ + a_.setAddRow;
+    sa.rowPool = base_ + a_.setRowPool;
+    sa.commitRet = base_ + a_.setCommitRet;
+    sa.rowVtable = base_ + a_.setRowVtable;
+    sa.textObjectVtable = base_ + a_.textVtable;
+    sa.attrGlobals[SR_ATTR_CATEGORY] = base_ + a_.setAttrCategory;
+    sa.attrGlobals[SR_ATTR_SECTION] = base_ + a_.setAttrSection;
+    sa.attrGlobals[SR_ATTR_TITLE] = base_ + a_.setAttrTitle;
+    sa.attrGlobals[SR_ATTR_DESC] = base_ + a_.setAttrDesc;
+    sa.attrGlobals[SR_ATTR_SORT] = base_ + a_.setAttrSort;
+    sa.attrGlobals[SR_ATTR_WIDGET] = base_ + a_.setAttrWidget;
+    sa.attrGlobals[SR_ATTR_UMIN] = base_ + a_.setAttrUmin;
+    sa.attrGlobals[SR_ATTR_UMAX] = base_ + a_.setAttrUmax;
+    sa.attrGlobals[SR_ATTR_USTEP] = base_ + a_.setAttrUstep;
+    sa.attrGlobals[SR_ATTR_SMIN] = base_ + a_.setAttrSmin;
+    sa.attrGlobals[SR_ATTR_SMAX] = base_ + a_.setAttrSmax;
+    sa.attrGlobals[SR_ATTR_SSTEP] = base_ + a_.setAttrSstep;
+    sa.attrGlobals[SR_ATTR_NOSAVE] = base_ + a_.setAttrNosave;
     settingsMenu_ = std::make_unique<SettingsMenu>(mem_, block_, sa, initial, opts);
     settingsMenu_->install();
     if (settingsMenu_->status() == SettingsMenu::Status::Active) {
@@ -1092,13 +1375,163 @@ void NativeSink::stepSettings(double now) {
   }
 }
 
+// The attached game process and its image base. Runs every step: a new process (or a new image)
+// drops everything resolved for the old one. Returns true when the state changed.
+bool NativeSink::followGame() {
+  if (!mem_.attached()) {
+    if (wasAttached_) {
+      wasAttached_ = false;
+      sigPid_ = -1;
+      base_ = 0;
+      resetResolvedState();
+      return true;
+    }
+    return false;
+  }
+  const int curPid = mem_.pid();
+  const uint64_t curBase = mem_.imageBase();
+  if (curPid <= 0 || !GameMemory::isPlausibleImageBase(curBase)) {
+    if (sigPid_ != -1 || base_ != 0) {
+      sigPid_ = -1;
+      base_ = 0;
+      resetResolvedState();
+      return true;
+    }
+    return false;
+  }
+  wasAttached_ = true;
+  if (curPid != sigPid_ || curBase != base_) {
+    sigPid_ = curPid;
+    base_ = curBase;
+    resetResolvedState();
+    return true;
+  }
+  return false;
+}
+
+// Everything resolved from the signatures for the current process: re-derived before use.
+void NativeSink::resetResolvedState() {
+  resolved_ = false;
+  sigsOrigin_.clear();
+  sigsRefused_ = false;
+  sigsHaveChecks_ = false;
+  sigFirstMismatchT_ = -1.0;
+  sigRetryLogged_ = false;
+  sigs_ = SigValues{};
+  a_ = Addrs{};
+  gaps_.clear();
+  sharedGaps_ = 0;
+  candidateBlocks_.clear();
+  songLineAddrs_ = SongLineAddrs{};
+  songLineOn_ = songLineCfg_;
+  iconSigsOk_.store(false);
+  settingsSigsOk_.store(false);
+  nextTry_ = 0;
+  lastWhy_ = nullptr;
+  lastMapWhy_.clear();
+  lastRechainWhy_ = nullptr;
+  behind_ = false;
+  targetMisses_ = 0;
+  idleDeferLogged_ = false;
+  appliedLiveLabel_ = -1;
+  appliedIconOn_ = -1;
+}
+
+// The live block's session: the takeover, icon, settings, wheel and input state, and block_.
+// Nothing here writes to the game (each object's destructor is trivial), so it is safe when the
+// game is gone; the game's own undo happens in uninstall() while it is still the same process.
+void NativeSink::resetSessionHandles() {
+  block_ = 0, old_ = 0, pid_ = -1, blockBase_ = 0, target_ = -1;
+  behind_ = false, targetMisses_ = 0, baselineValid_ = false;
+  idleDeferLogged_ = false;
+  tk_.reset();
+  icon_.reset();
+  settingsMenu_.reset();
+  settingsRetryAt_ = 0, settingsRefused_ = false, settingsRetryLogged_ = false;
+  wr_.reset();
+  appliedLiveLabel_ = -1, appliedIconOn_ = -1;
+  wasOpen_ = false;
+  gesture_ = TriggerGesture{};
+  nextPoll_ = 0;
+  tkStatus_.store(StationTakeover::Status::Waiting);
+  {
+    std::lock_guard<std::mutex> l(textMu_);
+    if (hintCtrl_.resetSession()) ++textGen_;
+  }
+  publishHealth(0, 0.0, 0);
+}
+
+void NativeSink::publishHealth(uint32_t ticks, double playersPerTick, uint32_t underruns) {
+  sr::SinkNote n;
+  n.stationHash = hash_;
+  n.soundId = target_;
+  n.mixer = !block_ ? sr::MixerHealth::Off : behind_ ? sr::MixerHealth::Standby : sr::MixerHealth::Installed;
+  n.block = block_;
+  n.ticks5s = ticks;
+  n.playersPerTick = playersPerTick;
+  n.underruns5s = underruns;
+  sr::healthSnapshot().noteSink(n);
+}
+
+// Overflow-safe base_ + rva (also checks that the image base is plausible at all).
+bool NativeSink::addVa(uint64_t rva, uint64_t span, uint64_t& out) const {
+  constexpr uint64_t kUserSpaceEnd = 0x800000000000ull;  // the canonical lower half ends here
+  if (!GameMemory::isPlausibleImageBase(base_) || rva > kUserSpaceEnd - base_ || span > kUserSpaceEnd - (base_ + rva))
+    return false;
+  out = base_ + rva;
+  return true;
+}
+
+// The address is mapped with execute permission in the game (1 R, 2 W, 4 X from the kernel).
+bool NativeSink::isExecutableCode(uint64_t va) {
+  if (va == 0) return false;
+  const int p = kern_.protection(va, 1);
+  return p > 0 && (p & 4) != 0;
+}
+
+bool NativeSink::isCandidateBlock(uint64_t va) const {
+  for (const uint64_t b : candidateBlocks_)
+    if (va >= b && va - b < kBlockSize) return true;
+  return false;
+}
+
+void NativeSink::rejectChain(const char* why) {
+  if (!lastRechainWhy_ || std::strcmp(lastRechainWhy_, why)) logSinkAsync(LogLevel::Info, "native: not chaining to slot 0's target: %s", why);
+  lastRechainWhy_ = why;
+}
+
+// May our mixer chain to va (the slot 0 value it would call)? Refused: 0, our own block (a loop),
+// with rejectCandidates any block candidate (a stale or foreign mixer in one of our windows), and
+// anything the game doesn't map executable. genVa (GenerateFrame) is always fine.
+bool NativeSink::isValidChainTarget(uint64_t va, uint64_t genVa, uint64_t selfBlock, bool rejectCandidates) {
+  if (!va) {
+    rejectChain("zero");
+    return false;
+  }
+  if (selfBlock && va >= selfBlock && va - selfBlock < kBlockSize) {
+    rejectChain("our own block");
+    return false;
+  }
+  if (va == genVa) return true;
+  if (rejectCandidates && isCandidateBlock(va)) {
+    rejectChain("a block candidate");
+    return false;
+  }
+  if (!isExecutableCode(va)) {
+    rejectChain("not executable code");
+    return false;
+  }
+  return true;
+}
+
 bool NativeSink::prepare(PcmPipeline& pipe) {
   pipe_ = &pipe;
   scratch_.resize(size_t(kHighWater) * 2);
   seenFlushGen_ = pipe.flushGeneration();
-  // The table is chosen against the running game; before it's readable, install() decides later.
-  if (!chooseSigs()) return !sigsRefused_;
-  return resolve();
+  // The table is chosen against the running game; before it's readable (or while a mismatch is
+  // still inside its startup grace), install() decides later: no refusal and no timer here.
+  if (chooseSigs(-1.0)) return resolve(-1.0);
+  return !sigsRefused_;
 }
 
 bool NativeSink::start(PcmPipeline& pipe) {

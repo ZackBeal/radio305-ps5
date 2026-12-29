@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 #include "../platform/platform.hpp"
@@ -117,29 +119,83 @@ class Ps5GameMemory final : public GameMemory {
  public:
   explicit Ps5GameMemory(std::string titleId) : titleId_(std::move(titleId)) {}
   bool attach() override {
-    pid_ = findTitle(titleId_);
-    return pid_ > 0;
+    const pid_t found = findTitle(titleId_);
+    if (found <= 0) {
+      std::lock_guard<std::mutex> lk(idMu_);
+      pid_ = -1;
+      base_ = 0;
+      loggedPid_ = -1;
+      loggedBase_ = 0;
+      return false;
+    }
+    // Asked of the kernel on every attach (no caching). PS5 PIDs advance monotonically, so a
+    // reused PID is rare, and re-querying catches it whenever its load address differs.
+    uint64_t b = 0;
+    {
+      std::lock_guard<std::mutex> lk(kernelLock());
+      b = uint64_t(kernel_dynlib_mapbase_addr(found, 0));
+    }
+    if (!GameMemory::isPlausibleImageBase(b)) {
+      std::lock_guard<std::mutex> lk(idMu_);
+      pid_ = -1;
+      base_ = 0;
+      return false;
+    }
+    bool shouldLog = false;
+    {
+      std::lock_guard<std::mutex> lk(idMu_);
+      shouldLog = int(found) != loggedPid_ || b != loggedBase_;
+      if (shouldLog) {
+        loggedPid_ = int(found);
+        loggedBase_ = b;
+      }
+      pid_ = int(found);
+      base_ = b;
+    }
+    if (shouldLog) logf("game: pid %d, eboot loaded at %#llx", int(found), (unsigned long long)b);
+    return true;
   }
-  bool attached() const override { return pid_ > 0; }
-  int pid() const override { return int(pid_); }
+  bool attached() const override {
+    std::lock_guard<std::mutex> lk(idMu_);
+    return pid_ > 0 && base_ != 0;
+  }
+  int pid() const override {
+    std::lock_guard<std::mutex> lk(idMu_);
+    return pid_;
+  }
+  uint64_t imageBase() const override {
+    std::lock_guard<std::mutex> lk(idMu_);
+    return base_;
+  }
   bool read(uint64_t va, void* dst, size_t n) override {
     auto* d = static_cast<uint8_t*>(dst);
-    return paged(va, n, [&](uint64_t a, size_t off, size_t k) { return copyOut(pid_, a, d + off, k); });
+    return paged(va, n, [&](pid_t p, uint64_t a, size_t off, size_t k) { return copyOut(p, a, d + off, k); });
   }
   bool write(uint64_t va, const void* src, size_t n) override {
     auto* s = static_cast<const uint8_t*>(src);
-    return paged(va, n, [&](uint64_t a, size_t off, size_t k) { return copyIn(pid_, a, s + off, k); });
+    return paged(va, n, [&](pid_t p, uint64_t a, size_t off, size_t k) { return copyIn(p, a, s + off, k); });
   }
 
  private:
   template <typename F>
   bool paged(uint64_t va, size_t n, F&& op) {
-    if (pid_ <= 0) return false;
+    // One snapshot of the identity (pid and base together) for the whole range.
+    const auto [p, b] = [this] {
+      std::lock_guard<std::mutex> lk(idMu_);
+      return std::pair<int, uint64_t>(pid_, base_);
+    }();
+    if (p <= 0 || b == 0) return false;
     for (size_t off = 0; off < n;) {
       const uint64_t a = va + off;
       const size_t k = std::min<size_t>(n - off, 4096 - (a & 4095));
-      if (!op(a, off, k)) {
-        pid_ = -1;  // game exited (or address invalid): force re-attach
+      if (!op(pid_t(p), a, off, k)) {
+        // Game exited (or address invalid): force re-attach, but only if this is still the
+        // attachment we copied from, so an old failure can't clobber a newer attach().
+        std::lock_guard<std::mutex> lk(idMu_);
+        if (pid_ == p && base_ == b) {
+          pid_ = -1;
+          base_ = 0;
+        }
         return false;
       }
       off += k;
@@ -148,7 +204,11 @@ class Ps5GameMemory final : public GameMemory {
   }
 
   std::string titleId_;
-  pid_t pid_ = -1;
+  mutable std::mutex idMu_;  // guards pid_, base_ and the logged pair together
+  int pid_ = -1;
+  uint64_t base_ = 0;
+  int loggedPid_ = -1;      // attach() logs only when pid or base changes
+  uint64_t loggedBase_ = 0;
 };
 
 }  // namespace

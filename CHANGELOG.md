@@ -4,6 +4,16 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Fixed
+- **Dynamic eboot image base:** `GameMemory::imageBase()` follows relocated game processes on firmware 14.42+ instead of assuming 0x400000, across the mixer, station takeover, Thrillbilly EvictHook, and Pause > Settings > Audio (ported from PR #6 by @asierdeltoya).
+
+### Changed
+- **Foreign wave-player slot-0 hooks** are validated via execute-permission checks, supporting hooks in low memory as well as high memory, rejecting non-executable/unmapped pointers, and re-verifying the slot before publication.
+- **Bounded 15 s startup signature grace window** per game process, so early-boot games are not permanently rejected while still loading, without delaying hot-restarts.
+
+### Tested
+- Host test suites run at both 0x400000 and the relocated base 0x6234000; live FW 4.03 verification is pending before the v1.1.1 release.
+
 ## [1.1.0-alpha.1] - 2026-12-15
 
 Pre-release from the `alpha` branch, built on v1.0.6 (`main` and `dev`). The 1.0.5 and 1.0.6 entries are not written in this file yet; see their tags.

@@ -111,6 +111,7 @@ uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
   if (!emptyWindow(mem_, s.gap)) return fail("bootstrap gap not free", false);
   uint64_t old = 0;
   if (!mem_.read(s.slot, &old, 8) || !old || old == s.gap) return fail("wave player slot unreadable", true);
+  if (s.expectedSlot && old != s.expectedSlot) return fail("wave player slot changed (not the expected value)", true);
   const int p0 = kern_.protection(s.gap, sizeof kBoot);
   if (p0 < 0) return fail("bootstrap gap protection unreadable", true);
   logf("native: using bootstrap window %#llx (protection %d)", (unsigned long long)s.gap, p0);
@@ -136,8 +137,43 @@ uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
   }
 
   // 3. one live swap; the first audio call maps the block (flag 2)
+  // Before the write the bootstrap was never published to the slot, so undoing it is safe.
+  auto undoUnpublished = [&](const char* msg) {
+    mem_.write(s.gap, zero, sizeof zero);
+    kern_.setProtection(s.gap, sizeof kBoot, p0);
+    return fail(msg, true);
+  };
+  // Re-check right before the write: the slot may have changed since it was read above.
+  uint64_t curSlot = 0;
+  if (!mem_.read(s.slot, &curSlot, 8)) return undoUnpublished("wave player slot unreadable before the swap");
+  if (curSlot != old) return undoUnpublished("wave player slot changed before the swap");
+  // From here the slot may hold s.gap: the bootstrap is undone only once that is ruled out.
+  const bool wrote = mem_.write(s.slot, &s.gap, 8);
+  uint64_t after = 0;
+  const bool readOk = mem_.read(s.slot, &after, 8);
+  if (!wrote && readOk && after == old) return undoUnpublished("wave player slot write failed");
+  if (!wrote || !readOk || after != s.gap) {
+    if (readOk && after == s.gap) {
+      // Our value is in the slot although the write reported failure: put the old value back.
+      uint64_t back = 0;
+      const bool restoredWrite = mem_.write(s.slot, &old, 8) && mem_.read(s.slot, &back, 8) && back == old;
+      sleep(1);  // let a call that already read the slot finish
+      uint32_t f = 0;
+      const bool flagOk = mem_.read(s.gap + kBootFlag, &f, 4);
+      if (restoredWrite && flagOk && f != 1) {
+        mem_.write(s.gap, zero, sizeof zero);
+        kern_.setProtection(s.gap, sizeof kBoot, p0);
+      } else {
+        logf("native: bootstrap left in place (flag %u%s, slot %s)", f, flagOk ? "" : " unreadable",
+             restoredWrite ? "restored" : "not restored");
+      }
+      return fail("wave player slot write not confirmed", true);
+    }
+    // Unreadable, or another mod changed the slot (it may have chained to our bootstrap): leave it.
+    logf("native: wave player slot changed or unreadable after swap; leaving bootstrap in place");
+    return fail("wave player slot changed or unreadable after swap", true);
+  }
   const double t0 = now();
-  mem_.write(s.slot, &s.gap, 8);
   uint32_t flag = 0;
   while (now() - t0 < 5) {
     mem_.read(s.gap + kBootFlag, &flag, 4);
@@ -151,18 +187,21 @@ uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
 
   // 4. cleanup once nothing can be on the bootstrap any more
   sleep(1);
-  mem_.read(s.gap + kBootFlag, &flag, 4);
+  const bool flagOk = mem_.read(s.gap + kBootFlag, &flag, 4);
   uint64_t result = 0;
   uint32_t err = 0;
   mem_.read(s.gap + kBootResult, &result, 8);
   mem_.read(s.gap + kBootErr, &err, 4);
-  if (restored && flag != 1) {
+  if (restored && flagOk && flag != 1) {
     mem_.write(s.gap, zero, sizeof zero);
     kern_.setProtection(s.gap, sizeof kBoot, p0);
   } else {
-    logf("native: bootstrap left in place (flag %u, slot %s)", flag, restored ? "restored" : "changed by someone else");
+    logf("native: bootstrap left in place (flag %u%s, slot %s)", flag, flagOk ? "" : " unreadable",
+         restored ? "restored" : "changed by someone else");
   }
   if (flag == 0) return fail("no audio call reached the bootstrap in 5 s (game paused?)", true);
+  // Only flag 2 means boot.s finished; flag 1 is still initializing, and an unreadable flag is unknown.
+  if (!flagOk || flag != 2) return fail("bootstrap did not finish", true);
   logf("native: game's mmap returned %#llx (errno %u) after %.1f ms", (unsigned long long)result, err, took * 1000);
   if (result != block) return refused_ = true, fail("mmap in the game failed", false);
   if (!kern_.setProtection(block, s.size, 7) || kern_.protection(block, s.size) != 7)

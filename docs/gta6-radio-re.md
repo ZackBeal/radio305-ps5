@@ -1,6 +1,6 @@
 # GTA VI radio: reverse-engineering notes (phase 1)
 
-Game: PPSA38500 v01.002.001 (the eboot file on the PC, `$EBOOT`). Addresses are module-relative; the eboot loads at 0x400000. Every item marked **sig** is resolved by `src/game/gta6_signatures.hpp`: run `sigscan EBOOT resolve` after a game update.
+Game: PPSA38500 v01.002.001 (the eboot file on the PC, `$EBOOT`). Addresses are module-relative; the eboot loads at 0x400000 on FW 4.03, while newer firmwares (e.g. 14.42) relocate the eboot at each start and `NativeSink` queries `GameMemory::imageBase()` at runtime (note: `tools/radio-probe` still uses a fixed 0x400000 base for now). Every item marked **sig** is resolved by `src/game/gta6_signatures.hpp`: run `sigscan EBOOT resolve` after a game update.
 
 Where VI-Patch's source pointed at a place in the game, that was used as a lead only. Every fact here was checked in the executable itself, and no VI-Patch code is used.
 
