@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sr {
@@ -42,6 +43,14 @@ struct Segment {
   std::vector<uint8_t> bytes;
   bool exec = false, write = false;
 };
+// ELF program header metadata (fromElfFile only), for diag (PT_LOAD / PT_GNU_RELRO layout).
+struct ElfSegInfo {
+  uint32_t type = 0;
+  uint32_t flags = 0;
+  uint64_t va = 0;
+  uint64_t filesz = 0;
+  uint64_t memsz = 0;
+};
 class ImageView {
  public:
   // PT_LOAD segments of an ELF file (host side: the decrypted eboot). Its
@@ -64,6 +73,7 @@ class ImageView {
   // imports (symbol name, on the PS5 a NID such as "vSMAm3cxYTY#B#C" -> its GOT entry).
   uint64_t writableEnd() const { return rwEnd_; }
   const std::map<std::string, uint64_t>& imports() const { return imports_; }
+  const std::vector<ElfSegInfo>& elfSegments() const { return elfSegs_; }
 
  private:
   std::vector<Segment> segs_;
@@ -71,6 +81,7 @@ class ImageView {
   std::vector<uint64_t> relocSites_;  // sorted
   uint64_t rwEnd_ = 0;
   std::map<std::string, uint64_t> imports_;
+  std::vector<ElfSegInfo> elfSegs_;
 };
 
 struct Signature {
@@ -87,12 +98,19 @@ struct Signature {
   int insnEnd = 0;     // Rip: offset of the next instruction (disp is relative to it)
   int64_t addend = 0;  // added to the result (e.g. a field offset)
   bool inCode = true;  // scan executable segments (else data)
+  // Accept several copies of the pattern when every copy extracts the same value (inlined code).
+  // Ignored for Kind::Match, which always requires exactly one match.
+  bool allowAgree = false;
 };
 
 struct Resolved {
   uint64_t va = 0;      // module-relative
   size_t matches = 0;   // 1 when ok
-  bool conflict = false;  // alternatives disagreed
+  bool conflict = false;  // alternatives disagreed (or allowAgree extracts disagreed/failed)
+  // Alternatives that resolved uniquely and agreed on va (1 for a single resolved signature).
+  size_t altMatched = 0;
+  // Recorded matches as {matchRva, extractedVal} (for allowAgree all hits, else up to 2).
+  std::vector<std::pair<uint64_t, uint64_t>> hits;
   bool ok() const { return matches == 1 && !conflict; }
 };
 

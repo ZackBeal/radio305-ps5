@@ -63,6 +63,21 @@ const char* channelInputName(const std::string& name) {
   return "local";
 }
 
+// M2: every required core signature key must be present before a table may be chosen (a partial
+// external export can still match a few checks while missing the audio engine or sound id).
+bool hasRequiredKeys(const SigValues& v) {
+  static const char* const kKeys[] = {
+      "wave_player_vtable", "wave_player_generate", "wave_player.sound_id", "wave_player.channels",
+      "wave_player.buffers", "mixer",
+      "mixer.pool", "audio_engine", "audio_engine.tick", "radio_mgr",
+      "radio_mgr.count", "radio_mgr.list", "station.asset", "image.bss_end",
+      "import.sceKernelMprotect", "import.__error"};
+  uint64_t tmp = 0;
+  for (const char* k : kKeys)
+    if (!v.get(k, tmp)) return false;
+  return true;
+}
+
 }  // namespace
 
 void NativeSink::sleepS(double s) { mapper_.sleep(s); }
@@ -82,6 +97,12 @@ bool NativeSink::chooseSigs(double now) {
   std::string report;  // one entry per table that didn't match or has no checks (for the log)
   bool sawMismatch = false;
   for (const auto& t : tables_) {
+    // M6: a built-in table is only evaluated for its own Title ID; never fall through from one
+    // title's built-in to another title's built-in just because 75% of the checks matched.
+    if (t.builtin && !t.titleId.empty() && !attachedTitleId_.empty() && t.titleId != attachedTitleId_) {
+      report += " " + t.origin + " skipped (title id " + t.titleId + " != " + attachedTitleId_ + ");";
+      continue;
+    }
     const auto v = t.values.verify(mem_, base_);
     if (!mem_.attached()) {  // a late failed read detached the game: decide later, grace starts over
       sigFirstMismatchT_ = -1.0, sigRetryLogged_ = false;
@@ -93,16 +114,48 @@ bool NativeSink::chooseSigs(double now) {
     }
     if (v.kind == K::Match) {
       sigFirstMismatchT_ = -1.0, sigRetryLogged_ = false;
+      if (!hasRequiredKeys(t.values)) {  // M2: partial export that happens to match checks
+        logSinkAsync(LogLevel::Warn,
+                     "native: signatures: %s matched %d of %d live checks but is missing required signature values: skipping",
+                     t.origin.c_str(), v.matched, v.total);
+        report += " " + t.origin + " skipped (missing required signature values);";
+        continue;
+      }
       if (!report.empty()) logSinkAsync(LogLevel::Info, "native: signatures:%s", report.c_str());
       logSinkAsync(LogLevel::Info, "native: signatures: %s (%d of %d live checks match)", t.origin.c_str(), v.matched, v.total);
       sigs_ = t.values;
       sigsOrigin_ = t.origin;
       sigsHaveChecks_ = v.total > 0;
+      sigsAudited_ = t.audited;
       return true;
     }
     if (v.kind == K::NoChecks) {
-      if (allowUnchecked_ && !unchecked && t.values.size()) unchecked = &t;
-      if (!allowUnchecked_) report += " " + t.origin + " skipped (no live checks);";
+      if (t.builtin) {  // built-in without live checks is never accepted, even as the fallback
+        report += " " + t.origin + " skipped (built-in without live checks);";
+        continue;
+      }
+      if (!allowUnchecked_) {
+        report += " " + t.origin + " skipped (no live checks);";
+        continue;
+      }
+      if (!hasRequiredKeys(t.values)) {
+        logSinkAsync(LogLevel::Warn,
+                     "native: signatures: %s has no live checks and is missing required signature values: skipping",
+                     t.origin.c_str());
+        report += " " + t.origin + " skipped (missing required signature values);";
+        continue;
+      }
+      if (!attachedTitleId_.empty()) {  // M5: an unchecked table must name the running Title ID
+        const std::string mid = t.values.meta("title_id");
+        if (mid != attachedTitleId_) {
+          logSinkAsync(LogLevel::Warn,
+                       "native: signatures: %s skipped (title_id '%s' does not match attached title '%s')",
+                       t.origin.c_str(), mid.c_str(), attachedTitleId_.c_str());
+          report += " " + t.origin + " skipped (title_id '" + mid + "' != " + attachedTitleId_ + ");";
+          continue;
+        }
+      }
+      if (!unchecked && t.values.size()) unchecked = &t;
       continue;
     }
     sawMismatch = true;
@@ -129,11 +182,15 @@ bool NativeSink::chooseSigs(double now) {
     sigs_ = unchecked->values;
     sigsOrigin_ = unchecked->origin;
     sigsHaveChecks_ = false;
+    sigsAudited_ = unchecked->audited;
     return true;
   }
-  logSinkAsync(LogLevel::Info, "native: no signature table fits this game version: not installing (built for %s; a gta6-sigs.txt from "
-       "sigscan export adds another version)", builtinSigsName());
-  notify(std::string("Radio 305: this GTA VI version isn't supported (built for ") + builtinSigsName() + ")");
+  const std::string attached =
+      attachedTitleId_.empty() ? std::string() : " (attached title " + attachedTitleId_ + ")";
+  logSinkAsync(LogLevel::Info, "native: no signature table fits this game version%s: not installing (built for %s; a "
+       "gta6-sigs.txt from sigscan export adds another version)", attached.c_str(), builtinSigsName());
+  notify(std::string("Radio 305: this GTA VI version isn't supported") +
+         (attachedTitleId_.empty() ? std::string() : " (" + attachedTitleId_ + ")") + " (built for " + builtinSigsName() + ")");
   sigsRefused_ = true;
   return false;
 }
@@ -147,16 +204,37 @@ bool NativeSink::resolve(double now) {
   const struct {
     const char* n;
     uint64_t* v;
-  } need[] = {{"wave_player_vtable", &a_.vt}, {"wave_player_generate", &a_.gen}, {"mixer", &a_.mixer},
-              {"mixer.pool", &a_.pool},       {"audio_engine", &a_.engine},     {"audio_engine.tick", &a_.tick},
-              {"radio_mgr", &a_.mgr},         {"radio_mgr.count", &a_.count},   {"radio_mgr.list", &a_.list},
-              {"station.asset", &a_.asset},   {"image.bss_end", &a_.bssEnd},    {"import.sceKernelMprotect", &a_.gotMprot},
-              {"import.__error", &a_.gotErr}};
+  } need[] = {{"wave_player_vtable", &a_.vt}, {"wave_player_generate", &a_.gen}, {"wave_player.sound_id", &a_.soundId},
+              {"wave_player.channels", &a_.channels}, {"wave_player.buffers", &a_.buffers},
+              {"mixer", &a_.mixer},           {"mixer.pool", &a_.pool},        {"audio_engine", &a_.engine},
+              {"audio_engine.tick", &a_.tick}, {"radio_mgr", &a_.mgr},          {"radio_mgr.count", &a_.count},
+              {"radio_mgr.list", &a_.list},    {"station.asset", &a_.asset},    {"image.bss_end", &a_.bssEnd},
+              {"import.sceKernelMprotect", &a_.gotMprot}, {"import.__error", &a_.gotErr}};
   for (const auto& x : need)
     if (!sigs_.get(x.n, *x.v)) {
-      logSinkAsync(LogLevel::Info, "native: signature value '%s' missing (gta6-sigs.txt from sigscan export)", x.n);
+      if (!std::strcmp(x.n, "wave_player.sound_id"))
+        logSinkAsync(LogLevel::Info, "native: signature value 'wave_player.sound_id' missing (this build needs 0x34): not installing");
+      else
+        logSinkAsync(LogLevel::Info, "native: signature value '%s' missing (gta6-sigs.txt from sigscan export)", x.n);
       return false;
     }
+  // B2: the wave player's station sound id field offset is fixed for this game build.
+  if (a_.soundId != 0x34) {
+    logSinkAsync(LogLevel::Info, "native: wave_player.sound_id is %#llx, expected 0x34 for this game version: not installing",
+                 (unsigned long long)a_.soundId);
+    return false;
+  }
+  // The channel count (+0x78) and buffer id array (+0x8) are fixed by mixer.c's ABI as well.
+  if (a_.channels != 0x78) {
+    logSinkAsync(LogLevel::Info, "native: wave_player.channels is %#llx, expected 0x78 for this game version: not installing",
+                 (unsigned long long)a_.channels);
+    return false;
+  }
+  if (a_.buffers != 0x8) {
+    logSinkAsync(LogLevel::Info, "native: wave_player.buffers is %#llx, expected 0x8 for this game version: not installing",
+                 (unsigned long long)a_.buffers);
+    return false;
+  }
   // Module-relative values must stay in user space with room for their bytes (a wrapping or
   // escaping address would reach foreign memory). Struct offsets narrowed to uint32_t must fit.
   auto rvaOk = [this](uint64_t r) {
@@ -175,7 +253,21 @@ bool NativeSink::resolve(double now) {
       return false;
     }
   }
+  // Audited image facts: a table with live checks is treated as audited when the image's bss end,
+  // both libkernel GOT entries, the wave player vtable/GenerateFrame and station_current_track
+  // match the audited 01.002.001 values.
+  if (!sigsAudited_ && sigsHaveChecks_ && a_.bssEnd == kAuditedBssEnd && a_.gotMprot == kAuditedGotMprotect &&
+      a_.gotErr == kAuditedGotError && a_.vt == 0xA395598 && a_.gen == 0x6049F0) {
+    uint64_t currentTrack = 0;
+    if (sigs_.get("station_current_track", currentTrack) && currentTrack == 0x1B482B0) sigsAudited_ = true;
+  }
   if (takeover_) {
+    // M3: on an unaudited table the NoTrackHook (station_current_track patch) needs the export's
+    // dual-verification marker; otherwise disable it while keeping mixer/unlock/name active.
+    noTrackOn_ = sigsAudited_ || sigs_.meta("notrack_dual") == "1";
+    if (!noTrackOn_)
+      logSinkAsync(LogLevel::Info, "native: NoTrackHook disabled on unaudited table without meta.notrack_dual=1; "
+                   "keeping mixer/unlock/name active");
     const struct {
       const char* n;
       uint64_t* v;
@@ -186,13 +278,19 @@ bool NativeSink::resolve(double now) {
               {"pad.held", &a_.padHeld},               {"callback_vtable", &a_.cbVtable},
               {"radio_mgr.tuned", &a_.tuned},           {"text_object_vtable", &a_.textVtable},
               {"radio_mgr.list_dirty", &a_.listDirty}};
-    for (const auto& x : tk)
+    for (const auto& x : tk) {
       if (!sigs_.get(x.n, *x.v)) {
         logSinkAsync(LogLevel::Info, "native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
         return false;
       }
+    }
     // Required takeover addresses (required: out of range means refuse) and struct offsets.
-    for (const uint64_t r : {a_.currentTrack, a_.textVtable, a_.tCount, a_.tBitmap, a_.tPool, a_.tStride, a_.pad0, a_.cbVtable}) {
+    if (!rvaOk(a_.currentTrack)) {
+      logSinkAsync(LogLevel::Info, "native: takeover address %#llx is out of range: not installing",
+                   (unsigned long long)a_.currentTrack);
+      return false;
+    }
+    for (const uint64_t r : {a_.textVtable, a_.tCount, a_.tBitmap, a_.tPool, a_.tStride, a_.pad0, a_.cbVtable}) {
       if (!rvaOk(r)) {
         logSinkAsync(LogLevel::Info, "native: takeover address %#llx is out of range: not installing", (unsigned long long)r);
         return false;
@@ -300,6 +398,18 @@ bool NativeSink::resolve(double now) {
         logSinkAsync(LogLevel::Info, "native: icon signature values out of range: no album art on the wheel icon");
         iconOk = false;
       }
+      if (iconOk) {  // Q4: structural spacing guard for the icon_index tables
+        const bool spacingOk =
+            a_.iconCounts > a_.iconPages && a_.iconBuckets > a_.iconCounts &&
+            (a_.iconCounts - a_.iconPages) <= 0x10000 && (a_.iconBuckets - a_.iconCounts) <= 0x10000;
+        if (!spacingOk) {
+          logSinkAsync(LogLevel::Warn,
+                       "native: icon_index spacing invalid (pages %#llx, counts %#llx, buckets %#llx): no album art on the wheel icon",
+                       (unsigned long long)a_.iconPages, (unsigned long long)a_.iconCounts,
+                       (unsigned long long)a_.iconBuckets);
+          iconOk = false;
+        }
+      }
       iconSigsOk_.store(iconOk);
     }
     // The settings menu signatures are optional too, and always resolved, whatever the
@@ -337,6 +447,10 @@ bool NativeSink::resolve(double now) {
         logSinkAsync(LogLevel::Info, "native: settings signature values out of range: no Pause -> Settings menu");
         settingsOk = false;
       }
+      if (!sigsAudited_) {  // M7: never run the unverified wrapper/closure assumptions on an unaudited build
+        logSinkAsync(LogLevel::Info, "native: settings_menu is disabled on unaudited game builds");
+        settingsOk = false;
+      }
       settingsSigsOk_.store(settingsOk);
     }
     a_.events = 0;
@@ -366,6 +480,16 @@ bool NativeSink::resolve(double now) {
     logSinkAsync(LogLevel::Info, "native: block candidates do not fit the image: not installing");
     candidateBlocks_.clear();
     return false;
+  }
+  // Q5: every candidate must be safely inside rel32 reach of the image (not just the first).
+  for (const uint64_t b : candidateBlocks_) {
+    const int64_t rel = int64_t(b) - int64_t(base_);
+    if (rel <= -0x70000000LL || rel >= 0x70000000LL) {
+      logSinkAsync(LogLevel::Info, "native: block candidate %#llx is out of rel32 reach of the image base %#llx: not installing",
+                   (unsigned long long)b, (unsigned long long)base_);
+      candidateBlocks_.clear();
+      return false;
+    }
   }
   gaps_.clear();
   sharedGaps_ = 0;
@@ -585,7 +709,7 @@ bool NativeSink::install(double now) {
         }
       }
       mem_.write(block + kOffState + offsetof(MixerState, enabled), &on, 4);
-      block_ = block, old_ = chain, pid_ = mem_.pid(), blockBase_ = base_, target_ = target, targetMisses_ = 0;
+      block_ = block, old_ = chain, pid_ = sigPid_, blockBase_ = base_, target_ = target, targetMisses_ = 0;
       w_ = rpos, lastRpos_ = rpos, lastRposT_ = now, offAir_ = false, lastOffAirTicks_ = 0, gainDirty_ = false;
       lastCalls_ = c1, lastTick_ = tickOk1 ? t1 : 0, baselineValid_ = c1Ok && tickOk1, behind_ = true, nextCheck_ = 0;
       statTicks_ = statHits_ = statUnder_ = statSil_ = statSw_ = 0;
@@ -663,7 +787,7 @@ bool NativeSink::install(double now) {
     nextTry_ = now + 3;
     return false;
   }
-  block_ = block, old_ = old, pid_ = mem_.pid(), blockBase_ = base_, target_ = target, targetMisses_ = 0;
+  block_ = block, old_ = old, pid_ = sigPid_, blockBase_ = base_, target_ = target, targetMisses_ = 0;
   w_ = 0, lastRpos_ = 0, lastRposT_ = now, offAir_ = false, lastOffAirTicks_ = 0, gainDirty_ = false;
   lastCalls_ = 0, lastTick_ = 0, baselineValid_ = false, behind_ = false, nextCheck_ = 0;
   statTicks_ = statHits_ = statUnder_ = statSil_ = statSw_ = 0;  // a new block counts from 0
@@ -791,6 +915,7 @@ void NativeSink::stepTakeover(double now) {
     t.count = uint32_t(a_.count), t.list = uint32_t(a_.list), t.wheel = uint32_t(a_.wheel);
     t.callbacks = uint32_t(a_.callbacks), t.asset = uint32_t(a_.asset);
     t.currentTrack = base_ + a_.currentTrack;
+    t.enableNoTrack = noTrackOn_;
     t.textVtable = base_ + a_.textVtable;
     t.listDirty = uint32_t(a_.listDirty), t.reception = uint32_t(a_.reception);
     t.text = {base_ + a_.tCount, base_ + a_.tBitmap, base_ + a_.tPool, base_ + a_.tStride};
@@ -996,7 +1121,8 @@ void NativeSink::step(double now) {
     if (block_) {
       // One immediate re-attach: the same process (and so our block) may still be there.
       mem_.attach();
-      if (!mem_.attached() || mem_.pid() != pid_ || mem_.imageBase() != blockBase_) {
+      const auto id = mem_.identity();
+      if (!id.attached() || id.pid != pid_ || id.base != blockBase_ || id.titleId != attachedTitleId_) {
         resetSessionHandles();
         followGame();
         return;
@@ -1019,8 +1145,8 @@ void NativeSink::step(double now) {
       return;
     }
   }
-  followGame();
-  if (block_ && (mem_.pid() != pid_ || mem_.imageBase() != blockBase_)) {  // a new game process: the old block went with it
+  const bool identityChanged = followGame();
+  if (block_ && (identityChanged || mem_.pid() != pid_ || mem_.imageBase() != blockBase_)) {  // a new game process: the old block went with it
     logSinkAsync(LogLevel::Info, "native: game restarted");
     resetSessionHandles();
   }
@@ -1375,34 +1501,46 @@ void NativeSink::stepSettings(double now) {
   }
 }
 
-// The attached game process and its image base. Runs every step: a new process (or a new image)
-// drops everything resolved for the old one. Returns true when the state changed.
+// The attached game process, image base and title id (one snapshot per call, M8). Runs every
+// step: a new process, image or title drops everything resolved for the old session. Returns
+// true when the state changed.
 bool NativeSink::followGame() {
-  if (!mem_.attached()) {
-    if (wasAttached_) {
-      wasAttached_ = false;
-      sigPid_ = -1;
-      base_ = 0;
+  const auto id = mem_.identity();
+  if (!id.attached()) {
+    const bool had = wasAttached_ || sigPid_ != -1 || base_ != 0 || !attachedTitleId_.empty();
+    wasAttached_ = false;
+    sigPid_ = -1;
+    base_ = 0;
+    attachedTitleId_.clear();
+    sigsAudited_ = false;
+    noTrackOn_ = false;
+    if (had) {
       resetResolvedState();
       return true;
     }
     return false;
   }
-  const int curPid = mem_.pid();
-  const uint64_t curBase = mem_.imageBase();
-  if (curPid <= 0 || !GameMemory::isPlausibleImageBase(curBase)) {
-    if (sigPid_ != -1 || base_ != 0) {
-      sigPid_ = -1;
-      base_ = 0;
+  if (id.pid <= 0 || !GameMemory::isPlausibleImageBase(id.base)) {
+    const bool had = wasAttached_ || sigPid_ != -1 || base_ != 0 || !attachedTitleId_.empty();
+    wasAttached_ = false;
+    sigPid_ = -1;
+    base_ = 0;
+    attachedTitleId_.clear();
+    sigsAudited_ = false;
+    noTrackOn_ = false;
+    if (had) {
       resetResolvedState();
       return true;
     }
     return false;
   }
   wasAttached_ = true;
-  if (curPid != sigPid_ || curBase != base_) {
-    sigPid_ = curPid;
-    base_ = curBase;
+  if (id.pid != sigPid_ || id.base != base_ || id.titleId != attachedTitleId_) {
+    sigPid_ = id.pid;
+    base_ = id.base;
+    attachedTitleId_ = id.titleId;
+    sigsAudited_ = false;
+    noTrackOn_ = false;
     resetResolvedState();
     return true;
   }
@@ -1415,6 +1553,8 @@ void NativeSink::resetResolvedState() {
   sigsOrigin_.clear();
   sigsRefused_ = false;
   sigsHaveChecks_ = false;
+  sigsAudited_ = false;
+  noTrackOn_ = false;
   sigFirstMismatchT_ = -1.0;
   sigRetryLogged_ = false;
   sigs_ = SigValues{};

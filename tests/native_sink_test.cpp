@@ -55,21 +55,25 @@ class FakeKernel final : public GameKernel {
   };
   void mapRange(uint64_t start, uint64_t size, int p) { ranges.push_back({start, start + size, p}); }
   int protection(uint64_t va, size_t) override {
+    auto it = prot.find(va);  // an exact entry overrides a run
+    if (it != prot.end()) return it->second;
     for (const Range& r : ranges)
       if (r.start <= va && va < r.end) return r.prot;
-    auto it = prot.find(va);
-    return it == prot.end() ? -1 : it->second;
+    return -1;
   }
   bool setProtection(uint64_t va, size_t, int p) override {
     if (refuse) return false;
+    auto it = prot.find(va);
+    if (it != prot.end()) {
+      it->second = p;
+      return true;
+    }
     for (Range& r : ranges)
       if (r.start <= va && va < r.end) {
         r.prot = p;
         return true;
       }
-    if (!prot.count(va)) return false;
-    prot[va] = p;
-    return true;
+    return false;
   }
   uint64_t libkernelSymbol(const char* nid) override {
     if (noLibkernel) return 0;
@@ -184,7 +188,7 @@ static void setupGame(FakeGame& g, FakeKernel& k) {
   k.prot[b + 0xE802900] = 5;
   k.prot[0x1100000000ull] = 5;
   g.put<uint64_t>(b + VT, b + GEN);
-  g.put<uint64_t>(b + 0x200, b + GEN);  // stable fingerprint separate from the hooked slot
+  for (int i = 0; i < 8; ++i) g.put<uint64_t>(b + 0x200 + uint64_t(i) * 8, b + GEN);  // stable fingerprint separate from the hooked slot
   g.put<uint64_t>(b + GOT_MPROT, MPROT);
   g.put<uint64_t>(b + GOT_ERR, ERR);
   const uint64_t eng = 0x1100000000ull;
@@ -212,14 +216,18 @@ static void setupGame(FakeGame& g, FakeKernel& k) {
 }
 
 static const char kSigs[] =
-    "wave_player_vtable=0xa395598\nwave_player_generate=0x6049f0\nmixer=0xdd42b98\nmixer.pool=0x28\n"
+    "wave_player_vtable=0xa395598\nwave_player_generate=0x6049f0\nwave_player.sound_id=0x34\nwave_player.channels=0x78\nwave_player.buffers=0x8\nmixer=0xdd42b98\nmixer.pool=0x28\n"
     "audio_engine=0xe7bb860\naudio_engine.tick=0x1548\nradio_mgr=0xdcec6c0\nradio_mgr.count=0x840\n"
     "radio_mgr.list=0x40\nstation.asset=0x368\nimage.bss_end=0xe7c54e8\n"
     "import.sceKernelMprotect=0xa3ea9a8\nimport.__error=0xa3ea5f0\n# comment\nbad line\n";
 
+static const char kFixtureChecks[] =
+    "check.0x200=0x6049f0\ncheck.0x208=0x6049f0\ncheck.0x210=0x6049f0\ncheck.0x218=0x6049f0\n"
+    "check.0x220=0x6049f0\ncheck.0x228=0x6049f0\ncheck.0x230=0x6049f0\ncheck.0x238=0x6049f0\n";
+
 static SigValues sigs(const std::string& extra = {}, bool addFixtureCheck = true) {
   SigValues s;
-  CHECK(s.parse(std::string(kSigs) + extra + (addFixtureCheck ? "check.0x200=0x6049f0\n" : "")));
+  CHECK(s.parse(std::string(kSigs) + extra + (addFixtureCheck ? kFixtureChecks : "")));
   return s;
 }
 
@@ -231,12 +239,17 @@ static void tagBlock(FakeGame& g, uint64_t blk) {
     g.put<uint8_t>(blk + NativeSink::kOffTag + i, uint8_t(NativeSink::kTag[i]));
   g.put<uint64_t>(blk + NativeSink::kOffTag + 8, blk);
 }
-// The four check quads of a table (sigs() values): each slot's value, as RVAs from the image base.
-static void setChecks(FakeGame& g, uint64_t v100, uint64_t v108, uint64_t v110, uint64_t v118) {
+// The eight check slots of a table (sigs() values): each slot's value, as RVAs from the image base.
+static void setChecks(FakeGame& g, uint64_t v100, uint64_t v108, uint64_t v110, uint64_t v118,
+                      uint64_t v120, uint64_t v128, uint64_t v130, uint64_t v138) {
   g.put<uint64_t>(g.base + 0x100, g.base + v100);
   g.put<uint64_t>(g.base + 0x108, g.base + v108);
   g.put<uint64_t>(g.base + 0x110, g.base + v110);
   g.put<uint64_t>(g.base + 0x118, g.base + v118);
+  g.put<uint64_t>(g.base + 0x120, g.base + v120);
+  g.put<uint64_t>(g.base + 0x128, g.base + v128);
+  g.put<uint64_t>(g.base + 0x130, g.base + v130);
+  g.put<uint64_t>(g.base + 0x138, g.base + v138);
 }
 
 // A tagged block of ours from an earlier run, its mixer chained to GenerateFrame and a foreign hook in
@@ -1257,7 +1270,7 @@ int main() {
     FakeKernel k9;
     FakeGame g9(k9);
     g9.put<uint64_t>(B + VT, B + GEN);
-    g9.put<uint64_t>(B + 0x200, B + GEN);
+    for (int i = 0; i < 8; ++i) g9.put<uint64_t>(B + 0x200 + uint64_t(i) * 8, B + GEN);
     NativeSink s9(g9, k9, sigs());
     fakeTime(s9);
     PcmPipeline p9(48000, {48000, 2});
@@ -1268,13 +1281,21 @@ int main() {
   }
 
   // Signature tables: live checks decide which one drives the game.
-  const std::string good = "check.0x100=0x5000\ncheck.0x108=0x6000\ncheck.0x110=0x7000\ncheck.0x118=0x8000\n";
-  const std::string wrong = "check.0x100=0x9000\ncheck.0x108=0x6000\ncheck.0x110=0xa000\ncheck.0x118=0xb000\n";
+  const std::string good =
+      "check.0x100=0x5000\ncheck.0x108=0x6000\ncheck.0x110=0x7000\ncheck.0x118=0x8000\n"
+      "check.0x120=0x9000\ncheck.0x128=0xa000\ncheck.0x130=0xb000\ncheck.0x138=0xc000\n";
+  const std::string wrong =
+      "check.0x100=0x9000\ncheck.0x108=0x6000\ncheck.0x110=0xa000\ncheck.0x118=0xb000\n"
+      "check.0x120=0x9000\ncheck.0x128=0xd000\ncheck.0x130=0xe000\ncheck.0x138=0xf000\n";
   auto fingerprint = [](FakeGame& g, bool hooked) {
-    g.put<uint64_t>(B + 0x100, hooked ? 0x7777000ull : B + 0x5000);  // a mod hooked one slot
+    g.put<uint64_t>(B + 0x100, hooked ? 0x7777000ull : B + 0x5000);  // a mod hooked these slots
     g.put<uint64_t>(B + 0x108, B + 0x6000);
     g.put<uint64_t>(B + 0x110, B + 0x7000);
-    g.put<uint64_t>(B + 0x118, B + 0x8000);
+    g.put<uint64_t>(B + 0x118, hooked ? 0x7777000ull : B + 0x8000);
+    g.put<uint64_t>(B + 0x120, B + 0x9000);
+    g.put<uint64_t>(B + 0x128, B + 0xa000);
+    g.put<uint64_t>(B + 0x130, B + 0xb000);
+    g.put<uint64_t>(B + 0x138, B + 0xc000);
   };
   {  // parse: check lines are checks, not values; CRLF files work
     SigValues v;
@@ -1299,7 +1320,7 @@ int main() {
     CHECK(s21.installed());
     CHECK(s21.sigsOrigin() == "good");
   }
-  {  // 3 of 4 checks match (one slot hooked by a mod): still this version
+  {  // 6 of 8 checks match (two slots hooked by a mod): still this version
     FakeKernel k22;
     FakeGame g22(k22);
     setupGame(g22, k22);
@@ -1589,7 +1610,8 @@ int main() {
     sr2.step(8101.1);
     CHECK(sr2.installed());
     const uint64_t blkR = blockAt(gr.base), engR = 0x1100000000ull;
-    gr.put<uint64_t>(gr.base + VT, 0x1200000000ull);  // read/write, not executable
+    kr.prot[0x1200000000ull] = 3;  // mapped read/write, not executable
+    gr.put<uint64_t>(gr.base + VT, 0x1200000000ull);
     gr.put<uint32_t>(engR + TICK, gr.get<uint32_t>(engR + TICK) + 188);
     sr2.step(8102.2);
     CHECK(gr.get<uint64_t>(gr.base + VT) == 0x1200000000ull);
@@ -1601,6 +1623,7 @@ int main() {
     FakeKernel kx;
     FakeGame gx(kx);
     setupGame(gx, kx);
+    kx.prot[0x1200000000ull] = 3;  // mapped read/write, not executable
     const uint64_t blkX = blockAt(gx.base);
     kx.prot[blkX] = 7;
     tagBlock(gx, blkX);
@@ -1644,7 +1667,7 @@ int main() {
     FakeKernel kd;
     FakeGame gd(kd);
     setupGame(gd, kd);
-    setChecks(gd, 0x5000, 0x6000, 0x7000, 0x8000);  // session 1: the "good" table fits
+    setChecks(gd, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000);  // session 1: the "good" table fits
     NativeSink d1(gd, kd, tabs);
     fakeTime(d1);
     PcmPipeline dp1(48000, {48000, 2});
@@ -1656,7 +1679,7 @@ int main() {
     gd.pid_ = 101;  // the game restarts at base2
     gd.base = base2;
     setupGame(gd, kd);
-    setChecks(gd, 0x9000, 0x6000, 0xa000, 0xb000);  // session 2: the "wrong" table fits
+    setChecks(gd, 0x9000, 0x6000, 0xa000, 0xb000, 0x9000, 0xd000, 0xe000, 0xf000);  // session 2: the "wrong" table fits
     d1.step(9010);
     CHECK(d1.sigsOrigin() == "wrong" && d1.installed());
     d1.step(9013.1);
@@ -1675,7 +1698,7 @@ int main() {
     FakeKernel k;
     FakeGame g(k);
     setupGame(g, k);
-    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000);
+    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000);
     NativeSink s(g, k, std::vector<NativeSink::SigTable>{{"good", sigs(good, false)}, {"wrong", sigs(wrong, false)}});
     fakeTime(s);
     PcmPipeline p(48000, {48000, 2});
@@ -1685,7 +1708,7 @@ int main() {
     CHECK(s.installed() && s.sigsOrigin() == "good");
     s.uninstall();
     g.pid_ = 101;
-    setChecks(g, 0x9000, 0x6000, 0xa000, 0xb000);
+    setChecks(g, 0x9000, 0x6000, 0xa000, 0xb000, 0x9000, 0xd000, 0xe000, 0xf000);
     s.step(9110);
     CHECK(s.sigsOrigin() == "wrong" && s.installed());
     s.step(9113.1);
@@ -1723,7 +1746,7 @@ int main() {
     FakeKernel k;
     FakeGame g(k);
     setupGame(g, k);
-    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);  // a version we don't know
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300, 0xF400, 0xF500, 0xF600, 0xF700);  // a version we don't know
     NativeSink s(g, k, sigs(good, false));
     fakeTime(s);
     PcmPipeline p(48000, {48000, 2});
@@ -1734,7 +1757,7 @@ int main() {
     g.pid_ = 0;  // detached
     s.step(9317);
     CHECK(!s.sigsRefused());
-    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000);  // the build we know, back with the same PID and base
+    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000);  // the build we know, back with the same PID and base
     g.pid_ = 100;
     s.step(9318);
     s.step(9321.1);
@@ -1789,14 +1812,14 @@ int main() {
     FakeKernel k;
     FakeGame g(k);
     setupGame(g, k);
-    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300, 0xF400, 0xF500, 0xF600, 0xF700);
     NativeSink s(g, k, sigs(good, false));
     fakeTime(s);
     PcmPipeline p(48000, {48000, 2});
     CHECK(s.prepare(p));
     s.step(0.0);
     CHECK(!s.sigsRefused() && !s.installed());
-    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000);
+    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000);
     s.step(10.0);
     CHECK(s.installed() && s.sigsOrigin() == "test");
   }
@@ -1806,13 +1829,15 @@ int main() {
     FakeKernel k;
     FakeGame g(k);
     setupGame(g, k);
-    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300, 0xF400, 0xF500, 0xF600, 0xF700);
     NativeSink s(g, k, sigs(good, false));
     fakeTime(s);
     PcmPipeline p(48000, {48000, 2});
     CHECK(s.prepare(p));
     s.step(0.0);
-    for (uint64_t rva : {0x100ull, 0x108ull, 0x110ull, 0x118ull}) g.failReadOnce.insert(g.base + rva);
+    for (uint64_t rva :
+         {0x100ull, 0x108ull, 0x110ull, 0x118ull, 0x120ull, 0x128ull, 0x130ull, 0x138ull})
+      g.failReadOnce.insert(g.base + rva);
     s.step(5.0);
     CHECK(g.failReadOnce.empty());  // verify() read every check, so each injected failure was consumed
     CHECK(!s.sigsRefused());
@@ -1829,7 +1854,7 @@ int main() {
     FakeKernel k;
     FakeGame g(k);
     setupGame(g, k);
-    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300, 0xF400, 0xF500, 0xF600, 0xF700);
     NativeSink s(g, k, sigs(good, false));
     fakeTime(s);
     PcmPipeline p(48000, {48000, 2});
@@ -1855,7 +1880,7 @@ int main() {
     FakeKernel k;
     FakeGame g(k);
     setupGame(g, k);
-    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300);
+    setChecks(g, 0xF000, 0xF100, 0xF200, 0xF300, 0xF400, 0xF500, 0xF600, 0xF700);
     std::vector<NativeSink::SigTable> t;
     t.push_back({"wrong", sigs(wrong, false)});
     t.push_back({"unchecked", sigs("", false)});
@@ -1893,9 +1918,11 @@ int main() {
       songSigs += line;
     }
     // Session 1 (base B) has the short table's checks. The full table's own checks miss here: 8 of its
-    // 12 match (the shared takeover quads), below the 75% bar, so the short table is the one chosen.
-    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000);
-    const std::string fullChecks = "check.0x100=0x9000\ncheck.0x108=0x9100\ncheck.0x110=0x9200\ncheck.0x118=0x9300\n";
+    // 16 match (the shared takeover quads), below the 75% bar, so the short table is the one chosen.
+    setChecks(g, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000);
+    const std::string fullChecks =
+        "check.0x100=0x9000\ncheck.0x108=0x9100\ncheck.0x110=0x9200\ncheck.0x118=0x9300\n"
+        "check.0x120=0x9400\ncheck.0x128=0x9500\ncheck.0x130=0x9600\ncheck.0x138=0x9700\n";
     std::vector<NativeSink::SigTable> tabs = {{"full", sigs(tk + songSigs + fullChecks, false)},
                                               {"short", sigs(tk + good, false)}};
     NativeSink s(g, k, std::move(tabs));
@@ -1913,7 +1940,7 @@ int main() {
     g.base = base2;
     g.mem_.clear();
     setupGame(g, k);
-    setChecks(g, 0x9000, 0x9100, 0x9200, 0x9300);
+    setChecks(g, 0x9000, 0x9100, 0x9200, 0x9300, 0x9400, 0x9500, 0x9600, 0x9700);
     s.step(9610);
     s.step(9613.1);
     CHECK(s.sigsOrigin() == "full" && s.installed());
@@ -2213,6 +2240,7 @@ int main() {
 
   {  // (n) SigValues::verify(): a check whose RVA leaves user space (alone, or via base + va) is a Mismatch:
      // never a Match, and never Unreadable (it counts as readable and wrong, without a read).
+     // minChecks = 1 so these single-check tables reach the bounds guard, not the M1 check-count gate.
     FakeKernel kn;
     FakeGame gn(kn);
     for (const uint64_t va : {0x800000000000ull, 0x800000000000ull - B}) {
@@ -2221,14 +2249,14 @@ int main() {
       SigValues vn;
       CHECK(vn.parse(std::string(kSigs) + line));
       const int reads0 = gn.reads;
-      CHECK(vn.verify(gn, B).kind == SigValues::Verdict::Kind::Mismatch);
+      CHECK(vn.verify(gn, B, 1).kind == SigValues::Verdict::Kind::Mismatch);
       CHECK(gn.reads == reads0);  // the guard rejected it: no read at all, not a zero read from FakeGame
     }
     {  // control: a canonical check does read once, so the counter above is really wired to verify()
       SigValues vc;
       CHECK(vc.parse(std::string(kSigs) + "check.0x100=0x6049f0\n"));
       const int reads0 = gn.reads;
-      CHECK(vc.verify(gn, B).kind == SigValues::Verdict::Kind::Mismatch);
+      CHECK(vc.verify(gn, B, 1).kind == SigValues::Verdict::Kind::Mismatch);
       CHECK(gn.reads == reads0 + 1);
     }
     {  // the exact exclusive want bound: base + want == the end of user space is rejected without a read
@@ -2237,7 +2265,7 @@ int main() {
       SigValues vw;
       CHECK(vw.parse(std::string(kSigs) + line));
       const int reads0 = gn.reads;
-      CHECK(vw.verify(gn, B).kind == SigValues::Verdict::Kind::Mismatch);
+      CHECK(vw.verify(gn, B, 1).kind == SigValues::Verdict::Kind::Mismatch);
       CHECK(gn.reads == reads0);
     }
   }

@@ -86,6 +86,7 @@ struct Config {
   std::string soloistWs = "127.0.0.1:9090";  // Soloist's --ws API (empty = none, e.g. a PC bridge)
   bool music = true;
   bool spotify = true;  // Spotify input enabled, default on
+  std::string titleId;  // title_id= override, empty/auto matches known GTA VI Title IDs
   std::string sigs = "/data/radio305/gta6-sigs.txt";  // sigscan export of the game's addresses
   bool sigsUnchecked = false;
   HintMode wheelHint = HintMode::Auto;

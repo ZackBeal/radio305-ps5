@@ -60,6 +60,7 @@ struct TakeoverAddrs {  // absolute addresses (module base + signature value) an
   uint32_t listDirty = 0;  // radio_mgr.list_dirty (+0x978)
   uint32_t reception = 0;  // station.reception (+0x64C)
   uint64_t currentTrack = 0;  // station_current_track
+  bool enableNoTrack = true;  // false: never install the no-track hook (still checks for foreign hooks)
   uint64_t textVtable = 0;    // module base + text_object_vtable
   TextStoreAddrs text;
   EvictAddrs evict{};         // emitter vtable +0x20 reception hook

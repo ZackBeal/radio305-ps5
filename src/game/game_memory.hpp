@@ -7,11 +7,19 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace sr {
 
 class GameMemory {
  public:
+  struct Identity {
+    int pid = -1;
+    uint64_t base = 0;
+    std::string titleId;
+    bool attached() const { return pid > 0 && base != 0; }
+  };
+
   virtual ~GameMemory() = default;
   // (Re)locate the game process. Returns true if attached.
   virtual bool attach() = 0;
@@ -27,11 +35,33 @@ class GameMemory {
     return b != 0 && (b & 0x3FFFull) == 0 && b < 0x800000000000ull;
   }
   virtual uint64_t imageBase() const { return kUsualImageBase; }
+  // The matched game's title id (empty if unknown / not applicable).
+  virtual std::string titleId() const { return {}; }
+  // A snapshot of the attached process identity (pid, base, title id).
+  virtual Identity identity() const { return {pid(), imageBase(), titleId()}; }
 };
 
 inline constexpr const char* kGta6TitleId = "PPSA38500";  // GTA VI (the signatures are for v01.002.001)
+inline constexpr const char* kGta6TitleIds[] = {"PPSA38500", "PPSA01547"};
 
-// PS5: finds the eboot.bin process whose title id == titleId. nullptr off-console.
+// A PS5 title id: 4 uppercase letters followed by 5 digits (e.g. PPSA38500).
+inline bool isValidTitleIdFormat(const std::string& id) {
+  if (id.size() != 9) return false;
+  for (size_t i = 0; i < 4; i++)
+    if (id[i] < 'A' || id[i] > 'Z') return false;
+  for (size_t i = 4; i < 9; i++)
+    if (id[i] < '0' || id[i] > '9') return false;
+  return true;
+}
+
+inline bool isKnownGta6TitleId(const std::string& id) {
+  for (const char* known : kGta6TitleIds)
+    if (id == known) return true;
+  return false;
+}
+
+// PS5: finds the eboot.bin process whose title id is one of titleIds. nullptr off-console.
 std::unique_ptr<GameMemory> makePs5GameMemory(const std::string& titleId);
+std::unique_ptr<GameMemory> makePs5GameMemory(std::vector<std::string> titleIds);
 
 }  // namespace sr

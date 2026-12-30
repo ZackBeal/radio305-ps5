@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sstream>
 
+#include "game/game_memory.hpp"
 #include "platform/atomic_file.hpp"
 #include "platform/platform.hpp"
 
@@ -34,7 +35,7 @@ std::string trim(const std::string& s) {
 bool isKnownConfigKey(const std::string& key) {
   static const char* const keys[] = {
       "source", "sink", "wav", "title", "artist", "cover", "volume", "boost_db", "net_port", "net_bind",
-      "soloist_ws", "dns", "music", "spotify", "sigs", "sigs_unchecked", "wheel_hint", "wheel_icon",
+      "soloist_ws", "dns", "music", "spotify", "title_id", "sigs", "sigs_unchecked", "wheel_hint", "wheel_icon",
       "online_covers", "ca_bundle", "cover_source", "live_label", "song_line", "settings_menu", "health_tracks",
       "log_level", "radio_station",
       "dlna", "dlna_port", "dlna_name", "dlna_bind", "airplay", "airplay_port", "airplay_name", "airplay_bind",
@@ -179,6 +180,22 @@ bool Config::set(const std::string& key, const std::string& v) {
   else if (key == "dns") dns = v;
   else if (key == "music") parseBool(music, key, v);
   else if (key == "spotify") parseBool(spotify, key, v);
+  else if (key == "title_id") {
+    const std::string t = trim(v);
+    std::string lower = t;
+    for (char& ch : lower) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    if (t.empty() || lower == "auto") {
+      titleId.clear();
+    } else if (!isValidTitleIdFormat(t)) {
+      logWarn("config: ignoring invalid title_id='%s' (expected 4 uppercase letters + 5 digits, e.g. PPSA38500)",
+              v.c_str());
+    } else {
+      titleId = t;
+      if (!isKnownGta6TitleId(t))
+        logWarn("config: title_id=%s is outside the known GTA VI Title ID list; live vtable checks still apply",
+                t.c_str());
+    }
+  }
   else if (key == "sigs") sigs = v;
   else if (key == "sigs_unchecked") parseBool(sigsUnchecked, key, v);
   else if (key == "wheel_hint") {

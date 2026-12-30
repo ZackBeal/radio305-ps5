@@ -266,7 +266,13 @@ int main(int argc, char** argv) {
   sr::NativeSink* native = nullptr;
   if (cfg.sink == "native") {
     // Our mixer in the game for the audio, and our station takeover for everything you see.
-    gameMem = sr::makePs5GameMemory(sr::kGta6TitleId);
+    std::vector<std::string> titleIds;
+    if (!cfg.titleId.empty()) {
+      titleIds.push_back(cfg.titleId);
+    } else {
+      for (const char* id : sr::kGta6TitleIds) titleIds.push_back(id);
+    }
+    gameMem = sr::makePs5GameMemory(std::move(titleIds));
     if (!gameMem) {
       sr::logf("sink=native needs the PS5 build; use sink=tcp on host");
       return 1;
@@ -276,18 +282,21 @@ int main(int argc, char** argv) {
       sr::notify("Radio 305: no kernel access (load kstuff first)");
       return 1;
     }
-    // The console's own table first (another game version, or a newer export), then the
+    // The console's own table first (another game version, or a newer export), then every
     // built-in one; the sink uses the first whose live checks match the running game.
     std::vector<sr::NativeSink::SigTable> tables;
     {
       sr::SigValues file;
       if (!cfg.sigs.empty() && file.load(cfg.sigs)) {
         sr::logf("signatures: %s: %zu values, %zu live checks", cfg.sigs.c_str(), file.size(), file.checks());
-        tables.push_back({cfg.sigs, std::move(file)});
+        tables.push_back({cfg.sigs, std::move(file), "", false, false});
       }
-      sr::SigValues builtin;
-      if (builtin.parse(sr::builtinSigsText()))
-        tables.push_back({std::string("built-in ") + sr::builtinSigsName(), std::move(builtin)});
+      for (const auto& b : sr::builtinSigTables()) {
+        sr::SigValues builtin;
+        if (!b.text || !builtin.parse(b.text)) continue;
+        tables.push_back({std::string("built-in ") + (b.name ? b.name : ""), std::move(builtin),
+                          b.titleId ? b.titleId : "", true, b.audited});
+      }
     }
     auto ns = std::make_unique<sr::NativeSink>(*gameMem, *gameKernel, std::move(tables), cfg.sigsUnchecked);
     native = ns.get();

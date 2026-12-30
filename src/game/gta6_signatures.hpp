@@ -20,10 +20,10 @@ inline std::vector<Signature> signatures() {
   constexpr auto streamReady =
       "41 0F B7 76 ?? 66 81 FE FF 02 77 ?? 48 8B 15 ?? ?? ?? ?? 0F B7 F6 8B BC F2 ?? ?? ?? ?? F7 D7 F7 C7 FF 7F 00 00 75 ?? "
       "41 80 7E ?? 00 75 ?? EB ?? 8B BA ?? ?? ?? ?? 3B BC F2 ?? ?? ?? ?? 73 ??";
-  // Song native: the low bytes of the RIP displacement to the scale distinguish it from
-  // the otherwise identical artist native. Re-cut this pattern if the code/data spacing changes.
+  // Song native: the RIP displacement to the scale (previously pinned low bytes A0 21) is wild;
+  // the two inlined copies are accepted when their struct offsets agree (allowAgree).
   constexpr auto songMarker =
-      "48 8B 00 4C 89 FF FF 90 ?? ?? ?? ?? 41 8B 87 ?? ?? ?? ?? 48 85 C0 74 ?? C5 FB 59 05 A0 21 ?? ?? "
+      "48 8B 00 4C 89 FF FF 90 ?? ?? ?? ?? 41 8B 87 ?? ?? ?? ?? 48 85 C0 74 ?? C5 FB 59 05 ?? ?? ?? ?? "
       "49 8B 8F ?? ?? ?? ?? C4 E1 FB 2C D0 39 11 77 ?? BE 01 00 00 00";
   constexpr auto streamClock =
       "55 48 89 E5 41 57 41 56 53 50 C5 FB 10 87 ?? ?? ?? ?? C5 F1 57 C9 C5 F9 2E C1 72 ?? 48 8B 47 ?? "
@@ -133,9 +133,9 @@ inline std::vector<Signature> signatures() {
       {"track_info.ready_slot", streamReady, K::Imm8, 0x4},
       {"track_info.ready_flag", streamReady, K::Imm8, 0x2A},
       {"track_info.ready_entries", streamReady, K::Imm32, 0x39},
-      {"track_info.clock_slot", songMarker, K::Imm32, 0x8},
-      {"track_info.marker_count", songMarker, K::Imm32, 0xF},
-      {"track_info.markers", songMarker, K::Imm32, 0x23},
+      {"track_info.clock_slot", songMarker, K::Imm32, 0x8, 0, 0, true, true},
+      {"track_info.marker_count", songMarker, K::Imm32, 0xF, 0, 0, true, true},
+      {"track_info.markers", songMarker, K::Imm32, 0x23, 0, 0, true, true},
       {"track_info.stream_vtable",
        "48 8D 05 ?? ?? ?? ?? 48 89 FB 48 89 07 E8 ?? ?? ?? ?? 4C 8D B3 ?? ?? ?? ?? 4C 89 F7 E8 ?? ?? ?? ??",
        K::Rip, 3, 7},
@@ -167,8 +167,8 @@ inline std::vector<Signature> signatures() {
       {"radio_mgr.ui_count", "48 8B 3D ?? ?? ?? ?? 48 8B 41 08 0F B7 57 ?? 48 85 D2 74 ?? 8B 31 48 8B 4F ?? 39 31 74 ?? 48 83 C1 18", K::Imm8, 14, 0, 0, true},
       // Icon key -> asset row (game 0x2917FA0): buckets [tab + (key & 0xFFF)*8], u16 counts
       // [cnt + (key & 0xFFF)*2], pages [pages + page*8]  (01.002.001: 0xE379C10 / 0xE377C00 / 0xE376C00)
-      {"icon_index.buckets", "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 89 F9 48 8D 15 ?? ?? ?? ?? 81 E1 FF 0F 00 00 89 C8 48 8B 04 C2 48 85 C0 0F 84 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??", K::Rip, 18, 22, 0, true},
-      {"icon_index.counts", "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 89 F9 48 8D 15 ?? ?? ?? ?? 81 E1 FF 0F 00 00 89 C8 48 8B 04 C2 48 85 C0 0F 84 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??", K::Rip, 46, 50, 0, true},
+      {"icon_index.buckets", "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 89 F9 48 8D 15 ?? ?? ?? ?? 81 E1 FF 0F 00 00 89 C8 48 8B 04 C2 48 85 C0 0F 84 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??", K::Rip, 18, 22, 0, true, true},
+      {"icon_index.counts", "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 89 F9 48 8D 15 ?? ?? ?? ?? 81 E1 FF 0F 00 00 89 C8 48 8B 04 C2 48 85 C0 0F 84 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??", K::Rip, 46, 50, 0, true, true},
       // ...bzhi rcx,rax,41 ; cmp rcx,rdi ; jne ; mov rcx,rax ; lea rdx,[rip+pages] ; shr rax,49 ; shr rcx,41
       {"icon_index.pages", "C4 E2 F0 F5 C8 48 39 F9 0F 85 ?? ?? ?? ?? 48 89 C1 48 8D 15 ?? ?? ?? ?? 48 C1 E8 31 48 C1 E9 29", K::Rip, 20, 24, 0, true},
       // Row -> streaming slot [slots] + (u16 [row+6] << 4) {+0 texture, +0xC / +0xE in use}:
@@ -181,6 +181,11 @@ inline std::vector<Signature> signatures() {
       // loads it and takes the lock at +0x10 (test al,al ; je ; mov r15,[rip+mgr] ; mov byte [rip+..],1 ;
       // lea rdi,[r15+0x10])  (01.002.001: 0xE7688E0)
       {"script_events", "84 C0 0F 84 ?? ?? ?? ?? 4C 8B 3D ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 01 49 8D 7F 10", K::Rip, 11, 15, 0, true},
+      // Hash-anchored alternatives reaching the same global (01.002.001: 0x2fadc65, 0x51ca6d9,
+      // 0x524db24), each strict 1-match.
+      {"script_events", "BE B9 DF E5 7E 48 8B 3D ?? ?? ?? ?? 48 89 02 31 C0 89 42 08 89 42 10 E8", K::Rip, 8, 12, 0, true},
+      {"script_events", "48 8B 3D ?? ?? ?? ?? BE A2 BD 53 A0 48 C7 02 92 90 95 17", K::Rip, 3, 7, 0, true},
+      {"script_events", "48 8B 3D ?? ?? ?? ?? B8 EC 98 82 A2 48 8D 55 ?? BE B9 DF", K::Rip, 3, 7, 0, true},
       // Controllers: all four CPad::Update calls (lea rdi,[rip+pad_i] ; xor esi,esi ; call), then mov rdi,[rip+..]
       //   (01.002.001: pad 0 = 0xE063630, stride 0x5C0)
       {"pad0", "48 8D 3D ?? ?? ?? ?? 31 F6 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 31 F6 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 31 F6 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 31 F6 E8 ?? ?? ?? ?? 48 8B 3D", K::Rip, 3, 7, 0, true},
@@ -192,6 +197,9 @@ inline std::vector<Signature> signatures() {
       // Wave player: the 16-bit station sound id it plays, bounds-checked in GenerateFrame
       //   movzx ecx,word [rdi+id] ; cmp rcx,0xCC ; jbe   (01.002.001: +0x34; a station's id is station +0x8)
       {"wave_player.sound_id", "0F B7 4F ?? 48 81 F9 CC 00 00 00 0F 86", K::Imm8, 3, 0, 0, true},
+      // Wave player channel count (+0x78) and buffer id array (+0x8) in GenerateFrame:
+      {"wave_player.channels", "0F B7 4F ?? 89 C8 C1 E0 0B 8D 44 88 0F 83 E0 F0", K::Imm8, 3, 0, 0, true},
+      {"wave_player.buffers", "31 C0 C5 F8 57 C0 0F B7 54 47 ?? 48 81 FA FF FF 00 00 0F 84 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? C1 E2 0A 48 8B 49 ?? C5 FC 2B 04 11", K::Imm8, 10, 0, 0, true},
       // Mixer buffer pool: GenerateFrame zeroes channel buffer id at [[mixer]+pool] + id*0x400
       //   mov rcx,[rip+mixer] ; shl edx,10 ; mov rcx,[rcx+pool] ; vmovntps [rcx+rdx],ymm0
       //   (01.002.001: 0xDD42B98, +0x28; 256 floats per buffer)
@@ -203,6 +211,10 @@ inline std::vector<Signature> signatures() {
       //   (01.002.001: 0xE7BB860, tick +0x1548)
       {"audio_engine", "83 F8 FF 0F 84 B0 06 00 00 48 8B 0D ?? ?? ?? ?? 8B 89 ?? ?? ?? ?? 29 C1 3B 0D 1E 60", K::Rip, 12, 16, 0, true},
       {"audio_engine.tick", "83 F8 FF 0F 84 B0 06 00 00 48 8B 0D ?? ?? ?? ?? 8B 89 ?? ?? ?? ?? 29 C1 3B 0D 1E 60", K::Imm32, 18, 0, 0, true},
+      // Displacement-free alternatives: two other sites reach the same global / tick field.
+      {"audio_engine", streamReady, K::Rip, 0x0F, 0x13, 0, true},
+      {"audio_engine", streamClock, K::Rip, 0x2F, 0x33, 0, true},
+      {"audio_engine.tick", streamReady, K::Imm32, 0x32, 0, 0, true},
 
       // Pause -> Settings -> Audio menu injection (data + 2 chained hooks in our own block).
       // Text hash lookup function (esi = u32 hash -> returns text object* or NULL). (0x1F6B340)

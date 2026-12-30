@@ -13,6 +13,7 @@ namespace sr {
 bool SigValues::parse(const std::string& text) {
   v_.clear();
   checks_.clear();
+  meta_.clear();
   size_t p = 0;
   while (p < text.size()) {
     size_t e = text.find('\n', p);
@@ -22,10 +23,15 @@ bool SigValues::parse(const std::string& text) {
     if (!l.empty() && l.back() == '\r') l.pop_back();
     const size_t eq = l.find('=');
     if (eq == std::string::npos || !eq || l[0] == '#') continue;
+    const std::string name = l.substr(0, eq);
+    if (name.rfind("meta.", 0) == 0) {
+      // Arbitrary string metadata (never numeric-parsed, never counted in size()).
+      if (name.size() > 5) meta_[name.substr(5)] = l.substr(eq + 1);
+      continue;
+    }
     char* end = nullptr;
     const uint64_t v = std::strtoull(l.c_str() + eq + 1, &end, 0);
     if (end == l.c_str() + eq + 1) continue;
-    const std::string name = l.substr(0, eq);
     if (name.rfind("check.", 0) == 0) {
       char* vaEnd = nullptr;
       const uint64_t va = std::strtoull(name.c_str() + 6, &vaEnd, 0);
@@ -34,7 +40,7 @@ bool SigValues::parse(const std::string& text) {
     }
     v_[name] = v;
   }
-  return !v_.empty();
+  return !v_.empty() || !meta_.empty();
 }
 
 bool SigValues::load(const std::string& path) {
@@ -49,10 +55,19 @@ bool SigValues::get(const std::string& name, uint64_t& out) const {
   return true;
 }
 
-SigValues::Verdict SigValues::verify(GameMemory& mem, uint64_t base) const {
+std::string SigValues::meta(const std::string& key) const {
+  auto it = meta_.find(key);
+  return it == meta_.end() ? std::string() : it->second;
+}
+
+SigValues::Verdict SigValues::verify(GameMemory& mem, uint64_t base, int minChecks) const {
   Verdict r;
   r.total = int(checks_.size());
   if (checks_.empty()) return r;  // NoChecks
+  if (r.total < minChecks) {      // fewer checks than trusted: never a Match (M1)
+    r.kind = Verdict::Kind::Mismatch;
+    return r;
+  }
   int readable = 0;
   // The canonical lower half (matches NativeSink::addVa): an entry past it never matches.
   constexpr uint64_t kUserSpaceEnd = 0x800000000000ull;

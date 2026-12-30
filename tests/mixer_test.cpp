@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "game/mixer/mixer_bin.h"
 
@@ -46,11 +47,10 @@ uint64_t origGenerate(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
 
 struct Player {  // the fields the mixer reads: buffer ids +0x8, sound id +0x34, channel count +0x78
   uint8_t b[0x100] = {};
-  Player(uint16_t sound, uint16_t buf0, uint16_t buf1) {
+  Player(uint16_t sound, uint16_t buf0, uint16_t buf1, uint16_t channels = 2) {
     std::memcpy(b + 0x8, &buf0, 2), std::memcpy(b + 0xA, &buf1, 2);
     std::memcpy(b + 0x34, &sound, 2);
-    const uint16_t n = 2;
-    std::memcpy(b + 0x78, &n, 2);
+    std::memcpy(b + 0x78, &channels, 2);
   }
 };
 }  // namespace
@@ -173,6 +173,41 @@ int main() {
     slot[0xC] = 1, st->jobSeq = 3, st->enabled = 0;
     hook(other.b, 0, 0, 0, 0, 0);
     CHECK(st->jobDone == 2);
+  }
+
+  // 9. bounds hardening: implausible channel counts are ignored (no buffer writes, no ownership)
+  //    and out-of-range buffer ids skip only their channel.
+  st->enabled = 1;
+  st->jobDone = st->jobSeq;  // no pending copy job from section 8
+  {
+    const uint32_t switches = st->switches, rpos = st->rpos;
+    st->owner = 0;
+    setTick(++tick);
+    fill(0, 0.5f), fill(8, 0.75f), fill(9, 0.75f);
+    Player bad0(52, 8, 9, 0);
+    CHECK(hook(bad0.b, 0, 0, 0, 0, 0) == 7);
+    CHECK(st->owner == 0 && st->switches == switches && st->rpos == rpos);
+    CHECK(pool[0 * 256 + 3] == 0.5f && pool[8 * 256 + 5] == 0.75f && pool[9 * 256 + 5] == 0.75f);
+    for (uint16_t badN : {uint16_t(9), uint16_t(0x1234)}) {
+      Player bad(52, 8, 9, badN);
+      fill(0, 0.5f), fill(8, 0.75f), fill(9, 0.75f);
+      CHECK(hook(bad.b, 0, 0, 0, 0, 0) == 7);
+      CHECK(st->owner == 0 && st->switches == switches && st->rpos == rpos);
+      CHECK(pool[0 * 256 + 3] == 0.5f && pool[8 * 256 + 5] == 0.75f && pool[9 * 256 + 5] == 0.75f);
+    }
+    CHECK(g_origCalls == int(st->calls));
+  }
+  // out-of-range buffer id (0x2000 / 0x7FFF) and 0xFFFF: channel 1 is skipped, channel 0 still plays
+  for (uint16_t badId : {uint16_t(0x2000), uint16_t(0x7FFF), uint16_t(0xFFFF)}) {
+    st->owner = 0;
+    const uint32_t rp0 = st->rpos;
+    setTick(++tick);
+    st->wpos = rp0 + 512;
+    Player p(52, 10, badId, 2);
+    fill(10, 0.25f);
+    CHECK(hook(p.b, 0, 0, 0, 0, 0) == 7);
+    CHECK(st->owner == uint64_t(p.b) && st->rpos == rp0 + 256);
+    CHECK(buf(10, 7) == float(rp0 + 7));
   }
 
   munmap(mem, kSize);

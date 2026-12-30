@@ -34,6 +34,7 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "art/bc7.hpp"
@@ -56,7 +57,7 @@ int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
 
 namespace {
 
-constexpr uint64_t kBase = 0x400000;  // the eboot's load address (checked below)
+uint64_t gBase = 0;  // the running game's eboot load address (from GameMemory::imageBase())
 #define PROBE_DIR "/data/radio305/probe"
 constexpr const char* kDir = PROBE_DIR;
 FILE* g_log = nullptr;
@@ -89,7 +90,49 @@ void sleepS(double s) {
   while (now() < end && !quit()) usleep(50000);
 }
 
-std::map<std::string, uint64_t> g_sig;
+struct SigVerdict {
+  enum class Kind { Match, Mismatch, Unreadable, NoChecks };
+  Kind kind = Kind::NoChecks;
+  int total = 0, matched = 0;
+};
+
+// The loaded signature table (gta6-sigs.txt): named values plus the check.* live checks.
+// verify() reads only the check addresses, never any probe data; Match needs at least 8 live
+// checks and >= 3/4 of them agreeing (a mod may have hooked a slot or two).
+struct SigTable {
+  std::map<std::string, uint64_t> v;
+  std::vector<std::pair<uint64_t, uint64_t>> checks;  // RVA, expected module-relative value
+  size_t size() const { return v.size(); }
+  bool get(const std::string& name, uint64_t& out) const {
+    auto it = v.find(name);
+    if (it == v.end()) return false;
+    out = it->second;
+    return true;
+  }
+  SigVerdict verify(sr::GameMemory& mem, uint64_t base) const {
+    SigVerdict r;
+    r.total = int(checks.size());
+    if (checks.empty()) return r;
+    constexpr uint64_t kUserSpaceEnd = 0x800000000000ull;
+    int readable = 0;
+    for (const auto& [va, want] : checks) {
+      if (base >= kUserSpaceEnd || va > kUserSpaceEnd - base || 8 > kUserSpaceEnd - (base + va) ||
+          want >= kUserSpaceEnd - base) {
+        ++readable;
+        continue;
+      }
+      uint64_t got = 0;
+      if (!mem.read(base + va, &got, 8)) continue;
+      ++readable;
+      if (got == base + want) ++r.matched;
+    }
+    if (!readable) r.kind = SigVerdict::Kind::Unreadable;
+    else if (r.total < 8) r.kind = SigVerdict::Kind::Mismatch;
+    else r.kind = r.matched * 4 >= r.total * 3 ? SigVerdict::Kind::Match : SigVerdict::Kind::Mismatch;
+    return r;
+  }
+} gSigs;
+
 bool loadSigs() {
   FILE* f = std::fopen(PROBE_DIR "/gta6-sigs.txt", "r");
   if (!f) return false;
@@ -98,19 +141,45 @@ bool loadSigs() {
     char* eq = std::strchr(line, '=');
     if (!eq) continue;
     *eq = 0;
-    g_sig[line] = std::strtoull(eq + 1, nullptr, 0);
+    if (std::strncmp(line, "check.", 6) == 0) {
+      char* end = nullptr;
+      const uint64_t va = std::strtoull(line + 6, &end, 0);
+      char* vEnd = nullptr;
+      const uint64_t want = std::strtoull(eq + 1, &vEnd, 0);
+      if (end && end != line + 6 && !*end && va && vEnd && vEnd != eq + 1) gSigs.checks.emplace_back(va, want);
+      continue;
+    }
+    gSigs.v[line] = std::strtoull(eq + 1, nullptr, 0);
   }
   std::fclose(f);
-  return true;
+  return !gSigs.v.empty() || !gSigs.checks.empty();
 }
 bool need(const char* n, uint64_t& v) {
-  auto it = g_sig.find(n);
-  if (it == g_sig.end()) {
+  if (!gSigs.get(n, v)) {
     L("MISSING signature %s in gta6-sigs.txt", n);
     return false;
   }
-  v = it->second;
   return true;
+}
+
+// True only for the audited 01.002.001 table: the write modes and the raw 01.002.001 data
+// literals are proven only against this layout.
+bool isAuditedTable() {
+  uint64_t bssEnd = 0, mprotect = 0, err = 0;
+  return gSigs.get("image.bss_end", bssEnd) && bssEnd == 0xE7C54E8 &&
+         gSigs.get("import.sceKernelMprotect", mprotect) && mprotect == 0xA3EA9A8 &&
+         gSigs.get("import.__error", err) && err == 0xA3EA5F0;
+}
+
+// Same formula as NativeSink::blockFor: our block right after the image, from image.bss_end.
+uint64_t blockFor(uint64_t bssEnd) { return ((((bssEnd + 0x3FFF) & ~0x3FFFull) + 0x3FFFF) & ~0x3FFFFull) + 0x80000; }
+
+bool isWriteMode(const char* mode) {
+  static const char* const kWriteModes[] = {"icontest", "bssexec",    "bootmap", "mixnative", "nameupdate",
+                                            "nametest",  "nowplaying", "unlocktest", "hookprep"};
+  for (const char* m : kWriteModes)
+    if (!std::strcmp(mode, m)) return true;
+  return false;
 }
 
 template <class T>
@@ -142,23 +211,26 @@ void checks(sr::GameMemory& m) {
   // The vtable is data (readable). Its slot 0 must be GenerateFrame at the same base:
   // this checks the base, the relocations, and that this is the game version we scanned.
   uint64_t slot0 = 0;
-  rd(m, kBase + vt, slot0);
-  if (slot0 == kBase + gen) {
+  rd(m, gBase + vt, slot0);
+  if (slot0 == gBase + gen) {
     check(true, "wave player vtable slot 0 == GenerateFrame", "(%#llx)", (unsigned long long)slot0);
   } else {
     // Another mod (VI-Patch's radio) may already hook this slot: then it points outside
     // the game's code, into that mod's own block.
-    const bool hooked = slot0 >= kBase + 0x8F692DC && slot0 < kBase + 0x10000000;
+    const bool hooked = isAuditedTable() ? (slot0 >= gBase + 0x8F692DC && slot0 < gBase + 0x10000000)
+                                         : (slot0 >= gBase && slot0 < gBase + 0x10000000);
     check(hooked, "wave player vtable slot 0", "(%#llx: %s; GenerateFrame is %#llx)", (unsigned long long)slot0,
-          hooked ? "already hooked by another mod" : "unexpected", (unsigned long long)(kBase + gen));
+          hooked ? "already hooked by another mod" : "unexpected", (unsigned long long)(gBase + gen));
   }
   uint64_t tvt = 0, tslot = 0;
-  if (need("ui_texture_vtable", tvt))
-    check(rd(m, kBase + tvt, tslot) && tslot >= kBase && tslot < kBase + 0x8F692DC, "UI texture vtable slot 0 is code",
-          "(%#llx)", (unsigned long long)tslot);
+  if (need("ui_texture_vtable", tvt)) {
+    const bool inCode = rd(m, gBase + tvt, tslot) && tslot >= gBase &&
+                        (!isAuditedTable() || tslot < gBase + 0x8F692DC);
+    check(inCode, "UI texture vtable slot 0 is code", "(%#llx)", (unsigned long long)tslot);
+  }
 
   uint64_t mgr = 0;
-  check(rd(m, kBase + mgrG, mgr) && mgr, "radio manager pointer", "(%#llx)", (unsigned long long)mgr);
+  check(rd(m, gBase + mgrG, mgr) && mgr, "radio manager pointer", "(%#llx)", (unsigned long long)mgr);
   if (!mgr) return;
   uint32_t count = 0, wheel = 0;
   rd(m, mgr + oCount, count);
@@ -195,7 +267,7 @@ void checks(sr::GameMemory& m) {
 
   uint64_t eng = 0;
   uint32_t t0 = 0, t1 = 0;
-  const bool a = rd(m, kBase + ae, eng) && eng && rd(m, eng + oTick, t0);
+  const bool a = rd(m, gBase + ae, eng) && eng && rd(m, eng + oTick, t0);
   sleepS(2.0);
   const bool b = a && rd(m, eng + oTick, t1);
   const double rate = double(t1 - t0) / 2.0;
@@ -225,7 +297,7 @@ struct Cand {
 // list while the wheels open and close.
 void wheelTest(sr::GameMemory& m) {
   uint64_t mgrG = 0, oCb = 0, mgr = 0;
-  if (!need("radio_mgr", mgrG) || !need("radio_mgr.callbacks", oCb) || !rd(m, kBase + mgrG, mgr) || !mgr) return;
+  if (!need("radio_mgr", mgrG) || !need("radio_mgr.callbacks", oCb) || !rd(m, gBase + mgrG, mgr) || !mgr) return;
   auto sample = [&](const char* label) {
     struct {
       uint32_t cap, count;
@@ -233,7 +305,7 @@ void wheelTest(sr::GameMemory& m) {
     } l{};
     uint8_t tf[2] = {};
     rd(m, mgr + oCb + 0x10, l);
-    m.read(kBase + 0xADB71AC, tf, 2);  // time flags (bit 0x04 = slow time), no signature yet
+    if (isAuditedTable()) m.read(gBase + 0xADB71AC, tf, 2);  // 01.002.001 only: time flags (bit 0x04 = slow time)
     char line[600];
     int k = std::snprintf(line, sizeof line, "  %-18s callbacks cap %u count %u | timeflags %02x %02x |", label, l.cap,
                           l.count, tf[0], tf[1]);
@@ -248,7 +320,7 @@ void wheelTest(sr::GameMemory& m) {
         } e{};
         if (ent[i]) rd(m, ent[i], e);
         k += std::snprintf(line + k, sizeof line - size_t(k), " [vt %#llx kind %d thread %u fn %08x id %u]",
-                           (unsigned long long)(e.vt ? e.vt - kBase : 0), e.kind, e.thread, e.fn, e.id);
+                           (unsigned long long)(e.vt ? e.vt - gBase : 0), e.kind, e.thread, e.fn, e.id);
       }
     }
     L("%s", line);
@@ -310,7 +382,7 @@ void dumpObject(sr::GameMemory& m, const char* what, uint64_t obj) {
     L("  %s %#llx unreadable", what, (unsigned long long)obj);
     return;
   }
-  L("  %s %#llx (vtable %#llx)", what, (unsigned long long)obj, (unsigned long long)(f[0] >= kBase ? f[0] - kBase : f[0]));
+  L("  %s %#llx (vtable %#llx)", what, (unsigned long long)obj, (unsigned long long)(f[0] >= gBase ? f[0] - gBase : f[0]));
   for (int i = 0; i < 12; ++i) {
     const std::string sv = cstr(m, f[i]);
     L("    +%02x %016llx%s%s%s", i * 8, (unsigned long long)f[i], sv.empty() ? "" : "  -> \"", sv.c_str(), sv.empty() ? "" : "\"");
@@ -323,11 +395,14 @@ void textDump(sr::GameMemory& m) {
   if (!need("text_map.group_count", gc) || !need("text_map.groups", gg) || !need("text_map.mask", gm)) return;
   uint32_t groups = 0, mask = 0;
   uint64_t base = 0;
-  rd(m, kBase + gc, groups);
-  rd(m, kBase + gg, base);
-  rd(m, kBase + gm, mask);
+  rd(m, gBase + gc, groups);
+  rd(m, gBase + gg, base);
+  rd(m, gBase + gm, mask);
   L("text map: %u groups at %#llx, mask %08x", groups, (unsigned long long)base, mask);
-  hexdump(m, "textsys", kBase + 0xE76B200, 0x180);  // the lookup's globals (chunk index 0x318, tables 0x2F8, bits 0x208)
+  if (isAuditedTable())  // the lookup's globals (chunk index 0x318, tables 0x2F8, bits 0x208); 01.002.001 only
+    hexdump(m, "textsys", gBase + 0xE76B200, 0x180);
+  else
+    L("textsys globals: skipped (raw 0xE76B200 literal is 01.002.001 only; table not audited)");
   const struct {
     uint32_t hash;
     const char* what;
@@ -377,10 +452,10 @@ void textDump(sr::GameMemory& m) {
       need("text_store.stride", ss)) {
     uint32_t count = 0, stride = 0;
     uint64_t bitmap = 0, pool = 0;
-    rd(m, kBase + sc, count);
-    rd(m, kBase + sb, bitmap);
-    rd(m, kBase + sp, pool);
-    rd(m, kBase + ss, stride);
+    rd(m, gBase + sc, count);
+    rd(m, gBase + sb, bitmap);
+    rd(m, gBase + sp, pool);
+    rd(m, gBase + ss, stride);
     L("text stores: %u, bitmap %#llx, pool %#llx, stride %#x", count, (unsigned long long)bitmap,
       (unsigned long long)pool, stride);
     if (count && count < 0x400000 && bitmap && pool && stride && stride < 0x1000) {
@@ -413,7 +488,7 @@ void textDump(sr::GameMemory& m) {
               uint64_t f[2] = {};
               rd(m, obj, f);
               L("key %08x (%s): store %u -> text object %#llx (vtable %#llx) string %#llx \"%s\"", k.hash, k.what, idx,
-                (unsigned long long)obj, (unsigned long long)(f[0] >= kBase ? f[0] - kBase : f[0]),
+                (unsigned long long)obj, (unsigned long long)(f[0] >= gBase ? f[0] - gBase : f[0]),
                 (unsigned long long)f[1], cstr(m, f[1]).c_str());
               ++hits;
               done = true;
@@ -430,12 +505,23 @@ void textDump(sr::GameMemory& m) {
   // icon key -> row (game 0x2917FA0, read-only emulation) -> streaming slot [0xE76F230] + (u16 [row+6] << 4)
   // {+0 texture, +0xC / +0xE in use} -> texture -> [[tex+0x60]] grcTexture (+0x18 pixels, +0x38 dims).
   uint64_t mgrG = 0, mgr = 0;
-  if (need("radio_mgr", mgrG) && rd(m, kBase + mgrG, mgr) && mgr) {
+  if (need("radio_mgr", mgrG) && rd(m, gBase + mgrG, mgr) && mgr) {
     uint64_t tab = 0;
     uint16_t cnt = 0;
     rd(m, mgr + 0x8, tab);
     rd(m, mgr + 0x10, cnt);
     L("UI table %#llx, %u entries", (unsigned long long)tab, cnt);
+    uint64_t iconBuckets = 0, iconCounts = 0, iconPages = 0, iconSlots = 0;
+    bool haveIcons = gSigs.get("icon_index.buckets", iconBuckets) && gSigs.get("icon_index.counts", iconCounts) &&
+                     gSigs.get("icon_index.pages", iconPages) && gSigs.get("icon_slots", iconSlots);
+    if (!haveIcons && isAuditedTable()) {
+      // 01.002.001 literals: only for the audited table
+      iconBuckets = 0xE379C10;
+      iconCounts = 0xE377C00;
+      iconPages = 0xE376C00;
+      iconSlots = 0xE76F230;
+      haveIcons = true;
+    }
     for (uint16_t i = 0; tab && i < cnt && i < 64; ++i) {
       struct {
         uint32_t hash, textKey;
@@ -449,11 +535,15 @@ void textDump(sr::GameMemory& m) {
       L("  UI %2u: hash %08x text %08x icon key %016llx extra %016llx", i, e.hash, e.textKey,
         (unsigned long long)e.iconKey, (unsigned long long)e.extra);
       if (!e.iconKey) continue;
+      if (!haveIcons) {
+        L("    icon lookup skipped (icon_index/icon_slots signatures missing and table not audited)");
+        continue;
+      }
       const uint64_t key = e.iconKey;
       uint64_t bucket = 0;
       uint16_t n = 0;
-      rd(m, kBase + 0xE379C10 + (key & 0xFFF) * 8, bucket);
-      rd(m, kBase + 0xE377C00 + (key & 0xFFF) * 2, n);
+      rd(m, gBase + iconBuckets + (key & 0xFFF) * 8, bucket);
+      rd(m, gBase + iconCounts + (key & 0xFFF) * 2, n);
       uint64_t row = 0;
       for (uint16_t j = 0; bucket && j < n && j < 64; ++j) {
         uint64_t v = 0;
@@ -461,7 +551,7 @@ void textDump(sr::GameMemory& m) {
         if ((v & ((1ull << 41) - 1)) != (key >> 23)) continue;
         const uint64_t page = (v >> 41) & 0xFF, off = (v >> 49) * 8;
         uint64_t pg = 0, pgp = 0;
-        rd(m, kBase + 0xE376C00 + page * 8, pg);
+        rd(m, gBase + iconPages + page * 8, pg);
         if (pg) rd(m, pg, pgp);
         row = pgp ? pgp + off : 0;
         break;
@@ -471,7 +561,7 @@ void textDump(sr::GameMemory& m) {
       uint16_t slotIdx = 0;
       uint64_t slots = 0;
       rd(m, row + 6, slotIdx);
-      rd(m, kBase + 0xE76F230, slots);
+      rd(m, gBase + iconSlots, slots);
       const uint64_t slot = slots + (uint64_t(slotIdx) << 4);
       uint64_t tex = 0;
       uint8_t use[4] = {};
@@ -483,9 +573,15 @@ void textDump(sr::GameMemory& m) {
       if (!tex) continue;
       uint64_t tvt = 0, t60 = 0, grc = 0;
       rd(m, tex, tvt);
+      uint64_t iconTexVt = 0;
+      if (gSigs.get("icon_texture_vtable", iconTexVt) && tvt != gBase + iconTexVt) {
+        L("    texture vtable %#llx != icon_texture_vtable %#llx: skipping deeper read", (unsigned long long)(tvt - gBase),
+          (unsigned long long)iconTexVt);
+        continue;
+      }
       rd(m, tex + 0x60, t60);
       if (t60) rd(m, t60, grc);
-      L("    texture vtable %#llx, [tex+0x60] %#llx -> grcTexture %#llx", (unsigned long long)(tvt - kBase),
+      L("    texture vtable %#llx, [tex+0x60] %#llx -> grcTexture %#llx", (unsigned long long)(tvt - gBase),
         (unsigned long long)t60, (unsigned long long)grc);
       hexdump(m, "tex", tex, 0x80);
       uint64_t px = 0;
@@ -497,13 +593,18 @@ void textDump(sr::GameMemory& m) {
     }
   }
   // What VI-Patch captured for Custom's name (its own block; read only, for comparison)
-  uint64_t cap = 0;
-  uint32_t hits = 0;
-  rd(m, kBase + 0xE7C7180, cap);
-  rd(m, kBase + 0xE7C7188, hits);
-  L("another mod name capture: object %#llx, hits %u", (unsigned long long)cap, hits);
-  dumpObject(m, "captured text object", cap);
-  L("another mod label buffers: A \"%s\" B \"%s\"", cstr(m, kBase + 0xE7C6D80).c_str(), cstr(m, kBase + 0xE7C6E80).c_str());
+  if (isAuditedTable()) {
+    uint64_t cap = 0;
+    uint32_t hits = 0;
+    rd(m, gBase + 0xE7C7180, cap);
+    rd(m, gBase + 0xE7C7188, hits);
+    L("another mod name capture: object %#llx, hits %u", (unsigned long long)cap, hits);
+    dumpObject(m, "captured text object", cap);
+    L("another mod label buffers: A \"%s\" B \"%s\"", cstr(m, gBase + 0xE7C6D80).c_str(),
+      cstr(m, gBase + 0xE7C6E80).c_str());
+  } else {
+    L("another mod name capture: skipped (raw 0xE7C7180/0xE7C6D80 literals are 01.002.001 only; table not audited)");
+  }
 }
 
 // ---- icon write test (mode "icontest"): the FIRST write into the game ----
@@ -534,7 +635,7 @@ void bc7Solid(uint8_t out[16], uint8_t r, uint8_t g, uint8_t bl, uint8_t a) {
 void iconTest(sr::GameMemory& m, uint32_t stationHash) {
   uint64_t mgrG = 0, mgr = 0, tab = 0;
   uint16_t cnt = 0;
-  if (!need("radio_mgr", mgrG) || !rd(m, kBase + mgrG, mgr) || !mgr) return;
+  if (!need("radio_mgr", mgrG) || !rd(m, gBase + mgrG, mgr) || !mgr) return;
   rd(m, mgr + 0x8, tab);
   rd(m, mgr + 0x10, cnt);
   uint64_t key = 0;
@@ -547,13 +648,13 @@ void iconTest(sr::GameMemory& m, uint32_t stationHash) {
   // key -> row -> slot (same emulation as the text dump)
   uint64_t bucket = 0, row = 0;
   uint16_t n = 0;
-  rd(m, kBase + 0xE379C10 + (key & 0xFFF) * 8, bucket);
-  rd(m, kBase + 0xE377C00 + (key & 0xFFF) * 2, n);
+  rd(m, gBase + 0xE379C10 + (key & 0xFFF) * 8, bucket);
+  rd(m, gBase + 0xE377C00 + (key & 0xFFF) * 2, n);
   for (uint16_t j = 0; bucket && j < n && j < 64 && !row; ++j) {
     uint64_t v = 0, pg = 0, pgp = 0;
     rd(m, bucket + 8ull * j, v);
     if ((v & ((1ull << 41) - 1)) != (key >> 23)) continue;
-    rd(m, kBase + 0xE376C00 + ((v >> 41) & 0xFF) * 8, pg);
+    rd(m, gBase + 0xE376C00 + ((v >> 41) & 0xFF) * 8, pg);
     if (pg) rd(m, pg, pgp);
     if (pgp) row = pgp + (v >> 49) * 8;
   }
@@ -561,7 +662,7 @@ void iconTest(sr::GameMemory& m, uint32_t stationHash) {
   uint16_t slotIdx = 0;
   uint64_t slots = 0;
   rd(m, row + 6, slotIdx);
-  rd(m, kBase + 0xE76F230, slots);
+  rd(m, gBase + 0xE76F230, slots);
   const uint64_t slot = slots + (uint64_t(slotIdx) << 4);
   // Everything the write depends on, read again right before every write.
   struct State {
@@ -587,7 +688,7 @@ void iconTest(sr::GameMemory& m, uint32_t stationHash) {
   };
   const State s0 = state();
   L("icon test: station %08x key %016llx slot %u texture %#llx vtable %#llx size %#x pixels %#llx in use %u/%u", stationHash,
-    (unsigned long long)key, slotIdx, (unsigned long long)s0.tex, (unsigned long long)(s0.vt - kBase), s0.size,
+    (unsigned long long)key, slotIdx, (unsigned long long)s0.tex, (unsigned long long)(s0.vt - gBase), s0.size,
     (unsigned long long)s0.px, s0.use0, s0.use2);
   auto same = [&](const State& a) {
     return a.tex == s0.tex && a.px == s0.px && a.vt == s0.vt && a.size == s0.size && a.tiles == s0.tiles &&
@@ -595,7 +696,7 @@ void iconTest(sr::GameMemory& m, uint32_t stationHash) {
   };
   L("icon test: %u tiles of %#x, %#x bytes", s0.tiles, s0.size, s0.bytes);
   // Only a 256x256 icon (16 tiles of 64x64 = 64 KB, both size fields agreeing) is written.
-  if (!s0.tex || s0.vt != kBase + 0xA398C50 || s0.size != 0x1000 || s0.tiles != 16 || s0.bytes != 0x10000 || !s0.px ||
+  if (!s0.tex || s0.vt != gBase + 0xA398C50 || s0.size != 0x1000 || s0.tiles != 16 || s0.bytes != 0x10000 || !s0.px ||
       !s0.use0 || !s0.use2)
     return L("icon test: not a 256x256 streamed icon in use: no write");
   const size_t N = s0.bytes;
@@ -683,7 +784,7 @@ std::vector<uint64_t> textObjects(sr::GameMemory& m, uint32_t hash) {
     return out;
   uint32_t count = 0, stride = 0;
   uint64_t bitmap = 0, pool = 0;
-  rd(m, kBase + sc, count), rd(m, kBase + sb, bitmap), rd(m, kBase + sp, pool), rd(m, kBase + ss, stride);
+  rd(m, gBase + sc, count), rd(m, gBase + sb, bitmap), rd(m, gBase + sp, pool), rd(m, gBase + ss, stride);
   if (!count || count >= 0x400000 || !bitmap || !pool || !stride || stride >= 0x1000) return out;
   std::vector<uint8_t> bits((count + 7) / 8);
   m.read(bitmap, bits.data(), bits.size());
@@ -742,7 +843,7 @@ void findText(sr::GameMemory& m) {
     return;
   uint32_t count = 0, stride = 0;
   uint64_t bitmap = 0, pool = 0;
-  rd(m, kBase + sc, count), rd(m, kBase + sb, bitmap), rd(m, kBase + sp, pool), rd(m, kBase + ss, stride);
+  rd(m, gBase + sc, count), rd(m, gBase + sb, bitmap), rd(m, gBase + sp, pool), rd(m, gBase + ss, stride);
   if (!count || count >= 0x400000 || !bitmap || !pool || !stride || stride >= 0x1000) return L("findtext: text stores not plausible");
   std::vector<uint8_t> bits((count + 7) / 8);
   m.read(bitmap, bits.data(), bits.size());
@@ -787,7 +888,7 @@ void findText(sr::GameMemory& m) {
   // where are those hashes referenced?
   uint64_t mgrG = 0, oCount = 0, oList = 0, oAsset = 0, mgr = 0;
   if (!need("radio_mgr", mgrG) || !need("radio_mgr.count", oCount) || !need("radio_mgr.list", oList) ||
-      !need("station.asset", oAsset) || !rd(m, kBase + mgrG, mgr) || !mgr)
+      !need("station.asset", oAsset) || !rd(m, gBase + mgrG, mgr) || !mgr)
     return;
   uint32_t n = 0;
   rd(m, mgr + oCount, n);
@@ -846,7 +947,7 @@ void findHash(sr::GameMemory& m) {
   if (!need("text_store.pool", sp) || !need("text_store.stride", ss) || !need("image.bss_end", bssEnd)) return;
   uint64_t pool = 0, store = 0, table = 0, groupsPtr = 0;
   uint32_t stride = 0, gcount = 0;
-  rd(m, kBase + sp, pool), rd(m, kBase + ss, stride);
+  rd(m, gBase + sp, pool), rd(m, gBase + ss, stride);
   if (!pool || !stride || !rd(m, pool + uint64_t(want) * stride, store) || !store || !rd(m, store, table) || !table ||
       !rd(m, table, gcount) || !gcount || gcount > 4096 || !rd(m, table + 8, groupsPtr))
     return L("findhash: store %u not readable", want);
@@ -885,7 +986,7 @@ void findHash(sr::GameMemory& m) {
   const double t0 = now();
   for (uint64_t a = lo; a < hi && hits < 200 && !quit(); a += 0x10000) {
     const size_t n = size_t(std::min<uint64_t>(0x10000, hi - a));
-    if (!m.read(kBase + a, w.data(), n)) continue;
+    if (!m.read(gBase + a, w.data(), n)) continue;
     for (size_t i = 0; i < n / 4; ++i)
       for (const auto& f : found)
         if (w[i] == f.first) {
@@ -1019,13 +1120,13 @@ void trackInfo(sr::GameMemory& m) {
   };
   for (const auto& field : offsets)
     if (!need(field.name, field.value)) return;
-  if (!sr::loadTrackInfoAddrs(a, kBase, need)) return;
-  mgrGlobal += kBase;
-  text.count += kBase;
-  text.bitmap += kBase;
-  text.pool += kBase;
-  text.stride += kBase;
-  textVtable += kBase;
+  if (!sr::loadTrackInfoAddrs(a, gBase, need)) return;
+  mgrGlobal += gBase;
+  text.count += gBase;
+  text.bitmap += gBase;
+  text.pool += gBase;
+  text.stride += gBase;
+  textVtable += gBase;
 
   const auto lookupText = [&](uint32_t hash) {
     for (uint64_t obj : sr::findTextObjects(m, text, hash)) {
@@ -1157,7 +1258,7 @@ void streams(sr::GameMemory& m) {
   }
   uint64_t mgrG = 0, oCount = 0, oList = 0, oAsset = 0, oTuned = 0, mgr = 0;
   if (!need("radio_mgr", mgrG) || !need("radio_mgr.count", oCount) || !need("radio_mgr.list", oList) ||
-      !need("station.asset", oAsset) || !need("radio_mgr.tuned", oTuned) || !rd(m, kBase + mgrG, mgr) || !mgr)
+      !need("station.asset", oAsset) || !need("radio_mgr.tuned", oTuned) || !rd(m, gBase + mgrG, mgr) || !mgr)
     return;
   uint32_t n = 0;
   rd(m, mgr + oCount, n);
@@ -1206,13 +1307,18 @@ void noTrack(sr::GameMemory& m) {
     if (std::fscanf(f, "%15s", arg) != 1) std::strcpy(arg, "check");
     std::fclose(f);
   }
+  if (std::strcmp(arg, "check") != 0 && !isAuditedTable())
+    return L("notrack: \"%s\" writes game memory and is only allowed for the audited 01.002.001 table; "
+             "only \"check\" (read only) is allowed",
+             arg);
   const int pid = m.pid();
-  const uint64_t B = kBase + 0xE880000, kStub = B + 0x38000;
-  uint64_t fnRva = 0, mgrG = 0, oCount = 0, oList = 0, oAsset = 0, mgr = 0;
-  if (!need("station_current_track", fnRva) || !need("radio_mgr", mgrG) || !need("radio_mgr.count", oCount) ||
-      !need("radio_mgr.list", oList) || !need("station.asset", oAsset) || !rd(m, kBase + mgrG, mgr) || !mgr)
+  uint64_t bssEnd = 0, fnRva = 0, mgrG = 0, oCount = 0, oList = 0, oAsset = 0, mgr = 0;
+  if (!need("image.bss_end", bssEnd) || !need("station_current_track", fnRva) || !need("radio_mgr", mgrG) ||
+      !need("radio_mgr.count", oCount) || !need("radio_mgr.list", oList) || !need("station.asset", oAsset) ||
+      !rd(m, gBase + mgrG, mgr) || !mgr)
     return;
-  const uint64_t fn = kBase + fnRva;
+  const uint64_t B = gBase + blockFor(bssEnd), kStub = B + 0x38000;
+  const uint64_t fn = gBase + fnRva;
   uint32_t n = 0;
   rd(m, mgr + oCount, n);
   uint64_t st = 0;
@@ -1297,7 +1403,7 @@ void findPtr(sr::GameMemory& m) {
   const struct {
     const char* name;
     uint64_t s, e;
-  } regs[] = {{"eboot data+bss", kBase + 0x9ECC000, kBase + bssEnd}, {"UI heap", 0xF000000000ull, 0xF000D00000ull}};
+  } regs[] = {{"eboot data+bss", gBase + 0x9ECC000, gBase + bssEnd}, {"UI heap", 0xF000000000ull, 0xF000D00000ull}};
   std::vector<uint64_t> q(0x10000 / 8);
   int hits = 0;
   for (const auto& r : regs) {
@@ -1308,7 +1414,7 @@ void findPtr(sr::GameMemory& m) {
         if (q[i] >= lo && q[i] < hi) {
           const uint64_t at = a + i * 8;
           L("findptr: %#llx -> %#llx (%s%s%#llx)", (unsigned long long)at, (unsigned long long)q[i], r.name,
-            r.s == kBase + 0x9ECC000 ? ", module-relative " : " ", (unsigned long long)(r.s == kBase + 0x9ECC000 ? at - kBase : at));
+            r.s == gBase + 0x9ECC000 ? ", module-relative " : " ", (unsigned long long)(r.s == gBase + 0x9ECC000 ? at - gBase : at));
           ++hits;
         }
     }
@@ -1357,10 +1463,10 @@ void nowPlaying(sr::GameMemory& m) {
 // Our text goes into our block (made by bootMap if this game session has none yet); the hidden
 // station's text object(s) get their string pointer pointed at it. Kept until the game restarts.
 void nameTest(sr::GameMemory& m) {
-  uint64_t vt = 0;
-  if (!need("text_object_vtable", vt)) return;
+  uint64_t vt = 0, bssEnd = 0;
+  if (!need("text_object_vtable", vt) || !need("image.bss_end", bssEnd)) return;
   const int pid = m.pid();
-  const uint64_t B = kBase + 0xE880000, kText = B + 0x30000;
+  const uint64_t B = gBase + blockFor(bssEnd), kText = B + 0x30000;
   if (kernel_get_vmem_protection(pid, intptr_t(B), 0x1000) != 7) {
     L("nametest: no block in this game session yet: making it (bootmap)");
     bootMap(m);
@@ -1376,8 +1482,8 @@ void nameTest(sr::GameMemory& m) {
     uint64_t f[2] = {};
     rd(m, o, f);
     L("nametest: text object %#llx (vtable %#llx) string %#llx \"%s\"", (unsigned long long)o,
-      (unsigned long long)(f[0] >= kBase ? f[0] - kBase : f[0]), (unsigned long long)f[1], cstr(m, f[1]).c_str());
-    if (f[0] != kBase + vt) {
+      (unsigned long long)(f[0] >= gBase ? f[0] - gBase : f[0]), (unsigned long long)f[1], cstr(m, f[1]).c_str());
+    if (f[0] != gBase + vt) {
       L("nametest: unexpected vtable: skipped");
       continue;
     }
@@ -1400,7 +1506,9 @@ void nameTest(sr::GameMemory& m) {
 // After nametest (the station's string pointer already at our text): rewrites only our own text
 // every 5 s for 30 s. The user keeps the wheel open on the station and watches.
 void nameUpdate(sr::GameMemory& m) {
-  const uint64_t kText = kBase + 0xE880000 + 0x30000;
+  uint64_t bssEnd = 0;
+  if (!need("image.bss_end", bssEnd)) return L("nameupdate: no image.bss_end signature");
+  const uint64_t kText = gBase + blockFor(bssEnd) + 0x30000;
   const auto objs = textObjects(m, 0xFD094486u);
   uint64_t p = 0;
   if (objs.empty() || !rd(m, objs[0] + 8, p) || p != kText) return L("nameupdate: the station's name isn't ours (run nametest first)");
@@ -1428,7 +1536,7 @@ void unlockTest(sr::GameMemory& m) {
     return;
   uint64_t mgr = 0;
   uint32_t count = 0, wheel = 0;
-  rd(m, kBase + mgrG, mgr);
+  rd(m, gBase + mgrG, mgr);
   if (mgr) rd(m, mgr + oCount, count), rd(m, mgr + oWheel, wheel);
   if (!mgr || !count || count > 512 || !wheel || wheel >= count) return L("unlocktest: radio manager not plausible");
   std::vector<uint64_t> list(count);
@@ -1503,7 +1611,7 @@ void stationDump(sr::GameMemory& m) {
     return;
   uint64_t mgr = 0;
   uint32_t count = 0, wheel = 0;
-  rd(m, kBase + mgrG, mgr);
+  rd(m, gBase + mgrG, mgr);
   if (mgr) rd(m, mgr + oCount, count), rd(m, mgr + oWheel, wheel);
   L("stationdump: mgr %#llx, %u stations, %u on the wheel", (unsigned long long)mgr, count, wheel);
   if (!mgr || !count || count > 512) return;
@@ -1560,18 +1668,18 @@ void stationDump(sr::GameMemory& m) {
 // user is tuned to for 15 s. Then the slot is put back (only if it still holds ours) and the
 // mixer disabled; the block stays for the next run.
 void mixNative(sr::GameMemory& m) {
-  uint64_t vt = 0, gen = 0, mixG = 0, pool = 0, engG = 0, tickOff = 0, mgrG = 0, oTuned = 0;
+  uint64_t vt = 0, gen = 0, mixG = 0, pool = 0, engG = 0, tickOff = 0, mgrG = 0, oTuned = 0, bssEnd = 0;
   if (!need("wave_player_vtable", vt) || !need("wave_player_generate", gen) || !need("mixer", mixG) ||
       !need("mixer.pool", pool) || !need("audio_engine", engG) || !need("audio_engine.tick", tickOff) ||
-      !need("radio_mgr", mgrG) || !need("radio_mgr.tuned", oTuned))
+      !need("radio_mgr", mgrG) || !need("radio_mgr.tuned", oTuned) || !need("image.bss_end", bssEnd))
     return;
   const int pid = m.pid();
-  const uint64_t slotVa = kBase + vt, block = kBase + 0xE880000, size = 0x40000;
+  const uint64_t slotVa = gBase + vt, block = gBase + blockFor(bssEnd), size = 0x40000;
   const uint64_t kState = 0x1000, kRing = 0x4000, kRingFrames = 16384;
   const int prot = kernel_get_vmem_protection(pid, intptr_t(block), size);
   uint64_t old = 0, mgr = 0;
   rd(m, slotVa, old);
-  rd(m, kBase + mgrG, mgr);
+  rd(m, gBase + mgrG, mgr);
   // The tuned station object's u16 sound id is at +8.
   uint64_t stObj = 0;
   uint16_t sid = 0;
@@ -1579,10 +1687,10 @@ void mixNative(sr::GameMemory& m) {
   if (mgr) rd(m, mgr + oTuned, stObj), rd(m, mgr + 0x1008, on);
   if (stObj) rd(m, stObj + 8, sid);
   const uint32_t tuned = sid;
-  const bool oldOk = old == kBase + gen || (old >= kBase + 0x8F692DC && old < kBase + 0x10000000 && old != block);
+  const bool oldOk = old == gBase + gen || (old >= gBase + 0x8F692DC && old < gBase + 0x10000000 && old != block);
   L("mixnative: block %#llx protection %d; slot 0 holds %#llx (%s); tuned station %#llx sound id %u, radio on %u",
     (unsigned long long)block, prot, (unsigned long long)old,
-    old == kBase + gen ? "GenerateFrame" : oldOk ? "another mod's hook: chained" : "UNEXPECTED",
+    old == gBase + gen ? "GenerateFrame" : oldOk ? "another mod's hook: chained" : "UNEXPECTED",
     (unsigned long long)stObj, tuned, on);
   if (prot != 7) return L("mixnative: no RWX block at %#llx (run bootmap first): nothing done", (unsigned long long)block);
   if (!oldOk) return L("mixnative: nothing done");
@@ -1596,7 +1704,7 @@ void mixNative(sr::GameMemory& m) {
     uint32_t calls, hits, ticks, under, enabled;
   } st{};
   static_assert(offsetof(St, gain) == 0x30 && offsetof(St, enabled) == 0x44, "layout = mixer.c");
-  st.old = old, st.mixer = kBase + mixG, st.engine = kBase + engG;
+  st.old = old, st.mixer = gBase + mixG, st.engine = gBase + engG;
   st.poolOff = uint32_t(pool), st.tickOff = uint32_t(tickOff), st.target = target;
   st.gain = 0.5f / 32768.0f;
   st.enabled = 1;
@@ -1717,14 +1825,18 @@ int probeDelay() {
 // leaves its own): the next step (the mixer) reuses it.
 void bootMap(sr::GameMemory& m) {
   const int pid = m.pid();
-  const uint64_t G = kBase + 0xE7C5D00;   // bss gap (proven by bssexec, 2026-12-09)
-  const uint64_t B = kBase + 0xE880000;   // our block: after the image, clear of VI-Patch's 0xE800000..0xE840000
+  uint64_t bssEnd = 0, gotMprotectRva = 0, gotErrorRva = 0;
+  if (!need("image.bss_end", bssEnd) || !need("import.sceKernelMprotect", gotMprotectRva) ||
+      !need("import.__error", gotErrorRva))
+    return;
+  const uint64_t G = gBase + (((bssEnd + 0xFF) & ~0xFFull) + 0x800);  // bss gap (proven by bssexec, 2026-12-09)
+  const uint64_t B = gBase + blockFor(bssEnd);  // our block: after the image, clear of VI-Patch's 0xE800000..0xE840000
   const uint64_t kSize = 0x40000;
-  // GOT slots of two libkernel imports in this eboot (01.002.001), to cross-check the lookup
-  const uint64_t kGotMprotect = kBase + 0xA3EA9A8, kGotError = kBase + 0xA3EA5F0;
+  // GOT slots of two libkernel imports in this eboot, to cross-check the lookup
+  const uint64_t kGotMprotect = gBase + gotMprotectRva, kGotError = gBase + gotErrorRva;
   uint64_t vt = 0, gen = 0;
   if (!need("wave_player_vtable", vt) || !need("wave_player_generate", gen) || pid <= 0) return;
-  const uint64_t slot = kBase + vt;
+  const uint64_t slot = gBase + vt;
 
   // 1. libkernel in the game, through the kernel's module list (read only)
   uint32_t h = 0;
@@ -1760,10 +1872,10 @@ void bootMap(sr::GameMemory& m) {
   uint64_t old = 0;
   rd(m, slot, old);
   const bool clear = m.read(G, cur, sizeof cur) && !std::memcmp(cur, zero, sizeof cur);
-  const bool oldOk = old == kBase + gen || (old >= kBase && old < kBase + 0x10000000);
+  const bool oldOk = old == gBase + gen || (old >= gBase && old < gBase + 0x10000000);
   const int pb = kernel_get_vmem_protection(pid, intptr_t(B), 0x1000);
   L("bootmap: gap %s; slot 0 holds %#llx%s; block range %#llx protection query %d", clear ? "all zeros" : "NOT free",
-    (unsigned long long)old, old == kBase + gen ? " (GenerateFrame)" : "", (unsigned long long)B, pb);
+    (unsigned long long)old, old == gBase + gen ? " (GenerateFrame)" : "", (unsigned long long)B, pb);
   if (!clear || !oldOk) return L("bootmap: nothing done");
   if (pb > 0) return L("bootmap: something is already mapped at %#llx: nothing done", (unsigned long long)B);
 
@@ -1906,7 +2018,7 @@ void settingsProbe(sr::GameMemory& m) {
       (unsigned long long)0x20000000ULL);
     return;
   }
-  const uint64_t poolGlobalVa = kBase + poolRva;
+  const uint64_t poolGlobalVa = gBase + poolRva;
   L("settingsprobe: pool global %#llx duration %d s", (unsigned long long)poolGlobalVa, duration_sec);
   if (delay_sec > 0) {
     L("settingsprobe: waiting %d s before polling", delay_sec);
@@ -2050,18 +2162,56 @@ int main() {
     L("no " PROBE_DIR "/gta6-sigs.txt (sigscan EBOOT export)");
     return 1;
   }
-  L("%zu signature values loaded", g_sig.size());
-  auto mem = sr::makePs5GameMemory("PPSA38500");
+  L("%zu signature values loaded, %zu live checks", gSigs.size(), gSigs.checks.size());
+  std::vector<std::string> titleIds;
+  for (const char* id : sr::kGta6TitleIds) titleIds.emplace_back(id);
+  auto mem = sr::makePs5GameMemory(titleIds);
   if (!mem || !mem->attach()) {
     L("GTA VI is not running");
     toast("Radio probe: start GTA VI first");
     return 1;
+  }
+  gBase = mem->imageBase();
+  const std::string titleId = mem->titleId();
+  const int pid = mem->pid();
+  if (!sr::GameMemory::isPlausibleImageBase(gBase)) {
+    L("GTA VI image base %#llx is not plausible (title %s, pid %d): refusing", (unsigned long long)gBase,
+      titleId.empty() ? "(unknown)" : titleId.c_str(), pid);
+    if (g_log) std::fclose(g_log);
+    return 1;
+  }
+  L("game: title %s, pid %d, eboot base %#llx", titleId.empty() ? "(unknown)" : titleId.c_str(), pid,
+    (unsigned long long)gBase);
+  {
+    // Verify the table against live game data before running any probe mode (reads only the
+    // check.* addresses; a mismatch, unreadable game or < 8 checks runs nothing).
+    const SigVerdict verdict = gSigs.verify(*mem, gBase);
+    if (verdict.kind != SigVerdict::Kind::Match) {
+      const char* why = verdict.kind == SigVerdict::Kind::NoChecks ? "no live checks in the table"
+                        : verdict.kind == SigVerdict::Kind::Unreadable ? "game memory unreadable"
+                                                                       : "live checks do not match (or fewer than 8 checks)";
+      L("signature verification FAILED for title %s pid %d base %#llx: %d of %d live checks match (%s); "
+        "no probe mode run",
+        titleId.empty() ? "(unknown)" : titleId.c_str(), pid, (unsigned long long)gBase, verdict.matched, verdict.total,
+        why);
+      if (g_log) std::fclose(g_log);
+      return 1;
+    }
+    L("signature verification OK: %d of %d live checks match; audited 01.002.001 table %s", verdict.matched,
+      verdict.total, isAuditedTable() ? "yes" : "no");
   }
   char mode[32] = "";
   if (FILE* f = std::fopen(PROBE_DIR "/probe-mode.txt", "r")) {
     if (!std::fgets(mode, sizeof mode, f)) mode[0] = 0;
     std::fclose(f);
     mode[std::strcspn(mode, "\r\n")] = 0;
+  }
+  if (!isAuditedTable() && isWriteMode(mode)) {
+    L("mode \"%s\" writes game memory and is only allowed with the audited 01.002.001 table "
+      "(image.bss_end/import.sceKernelMprotect/import.__error mismatch): refused; read-only modes only",
+      mode);
+    if (g_log) std::fclose(g_log);
+    return 1;
   }
   if (!std::strcmp(mode, "streams")) {
     streams(*mem);
@@ -2192,17 +2342,16 @@ int main() {
       }
       toast("Radio probe exec test running (10 s)");
     }
-    uint64_t vt = 0, gen = 0;
+    uint64_t vt = 0, gen = 0, bssEnd = 0;
     const int pid = mem->pid();
-    const uint64_t G = kBase + 0xE7C5D00, slotVa = kBase + 0;
-    (void)slotVa;
-    if (need("wave_player_vtable", vt) && need("wave_player_generate", gen) && pid > 0) {
-      const uint64_t slot = kBase + vt;
+    if (need("wave_player_vtable", vt) && need("wave_player_generate", gen) && need("image.bss_end", bssEnd) && pid > 0) {
+      const uint64_t G = gBase + (((bssEnd + 0xFF) & ~0xFFull) + 0x800);
+      const uint64_t slot = gBase + vt;
       uint8_t z[0x40] = {}, cur[0x40] = {};
       uint64_t old = 0;
       rd(*mem, slot, old);
       const bool clear = mem->read(G, cur, sizeof cur) && !std::memcmp(cur, z, sizeof z);
-      const bool oldOk = old == kBase + gen || (old >= kBase && old < kBase + 0x10000000);
+      const bool oldOk = old == gBase + gen || (old >= gBase && old < gBase + 0x10000000);
       L("bssexec: gap %#llx %s; slot 0 holds %#llx", (unsigned long long)G, clear ? "is all zeros" : "NOT free", (unsigned long long)old);
       if (clear && oldOk) {
         const int p0 = kernel_get_vmem_protection(pid, intptr_t(G), 0x40);
@@ -2269,18 +2418,18 @@ int main() {
     if (need("wave_player_vtable", vt) && need("wave_player_generate", gen)) {
       // 1. read-only (RELRO) page: write slot 0 with the value it already holds
       uint64_t slot = 0, back = 0;
-      const bool r1 = rd(*mem, kBase + vt, slot);
-      const bool w = r1 && slot && mem->write(kBase + vt, &slot, 8);
-      const bool r2 = rd(*mem, kBase + vt, back);
+      const bool r1 = rd(*mem, gBase + vt, slot);
+      const bool w = r1 && slot && mem->write(gBase + vt, &slot, 8);
+      const bool r2 = rd(*mem, gBase + vt, back);
       L("hookprep 1: vtable slot 0 at %#llx holds %#llx (%s); same-value write %s; read back %#llx %s",
-        (unsigned long long)(kBase + vt), (unsigned long long)slot,
-        slot == kBase + gen ? "GenerateFrame" : "hooked by another mod", w ? "OK" : "FAILED", (unsigned long long)back,
+        (unsigned long long)(gBase + vt), (unsigned long long)slot,
+        slot == gBase + gen ? "GenerateFrame" : "hooked by another mod", w ? "OK" : "FAILED", (unsigned long long)back,
         r2 && back == slot ? "unchanged" : "CHANGED?!");
       // 2. execute-only code: read GenerateFrame's first bytes and compare with the eboot
       static const uint8_t want[24] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
                                        0x53, 0x48, 0x83, 0xe4, 0xe0, 0x48, 0x81, 0xec, 0xc0, 0x03, 0x00, 0x00};
       uint8_t code[24] = {};
-      const bool rc = mem->read(kBase + gen, code, sizeof code);
+      const bool rc = mem->read(gBase + gen, code, sizeof code);
       char hx[80];
       for (int i = 0; i < 24; ++i) std::snprintf(hx + 2 * i, 3, "%02x", code[i]);
       L("hookprep 2: code read at GenerateFrame %s: %s (%s)", rc ? "OK" : "FAILED", hx,
@@ -2291,10 +2440,20 @@ int main() {
     return 0;
   }
   if (!std::strcmp(mode, "texhdr")) {  // read only: AfroBank's icon texture object, in full
+    uint64_t slotsRva = 0;
+    if (!gSigs.get("icon_slots", slotsRva)) {
+      if (!isAuditedTable()) {
+        L("texhdr: skipped (no icon_slots signature and table is not the audited 01.002.001)");
+        L("done");
+        if (g_log) std::fclose(g_log);
+        return 0;
+      }
+      slotsRva = 0xE76F230;
+    }
     uint64_t mgrG = 0, mgr = 0;
-    if (need("radio_mgr", mgrG) && rd(*mem, kBase + mgrG, mgr) && mgr) {
+    if (need("radio_mgr", mgrG) && rd(*mem, gBase + mgrG, mgr) && mgr) {
       uint64_t slots = 0, tex = 0;
-      rd(*mem, kBase + 0xE76F230, slots);
+      rd(*mem, gBase + slotsRva, slots);
       for (uint16_t idx : {uint16_t(2936), uint16_t(2952), uint16_t(2928)}) {
         rd(*mem, slots + (uint64_t(idx) << 4), tex);
         L("slot %u texture %#llx", idx, (unsigned long long)tex);

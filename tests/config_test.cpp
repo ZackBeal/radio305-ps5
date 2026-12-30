@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "game/game_memory.hpp"
 #include "platform/log.hpp"
 
 using namespace sr;
@@ -82,7 +83,7 @@ Config loadHere() {
 // drifted from set()'s branches).
 const char* const kAllKeys[] = {
     "source", "sink", "wav", "title", "artist", "cover", "volume", "boost_db", "net_port", "net_bind",
-    "soloist_ws", "dns", "music", "spotify", "sigs", "sigs_unchecked", "wheel_hint", "wheel_icon",
+    "soloist_ws", "dns", "music", "spotify", "title_id", "sigs", "sigs_unchecked", "wheel_hint", "wheel_icon",
     "online_covers", "ca_bundle", "cover_source", "live_label", "song_line", "settings_menu",
     "radio_station", "dlna", "dlna_port", "dlna_name", "dlna_bind", "airplay", "airplay_port",
     "airplay_name", "airplay_bind", "airplay_boost_db", "radio_dir", "spotify_folder", "local_name",
@@ -105,6 +106,7 @@ const char* validValueFor(const char* key) {
   if (k == "dns") return "auto";
   if (k == "soloist_ws") return "127.0.0.1:9090";
   if (k == "radio_station") return "thrillbilly";
+  if (k == "title_id") return "PPSA38500";
   if (k == "music" || k == "spotify" || k == "sigs_unchecked" || k == "wheel_icon" ||
       k == "online_covers" || k == "song_line" || k == "settings_menu" || k == "dlna" || k == "airplay")
     return "1";
@@ -322,6 +324,44 @@ int main() {
     assert(fc.musicBoostDb == music0);
     fc.set("music_boost_db", "6");
     assert(fc.musicBoostDb == 6.0f);
+  }
+
+  // title_id: default empty, empty/"auto" (any case) leaves it empty, a valid
+  // known or unknown-valid Title ID is kept, malformed values are ignored.
+  {
+    Config tc;
+    assert(tc.titleId.empty());
+    assert(tc.set("title_id", "auto"));
+    assert(tc.titleId.empty());
+    assert(tc.set("title_id", "AUTO"));
+    assert(tc.titleId.empty());
+    assert(tc.set("title_id", "  Auto  "));
+    assert(tc.titleId.empty());
+    assert(tc.set("title_id", "   "));
+    assert(tc.titleId.empty());
+    assert(tc.set("title_id", "PPSA38500"));
+    assert(tc.titleId == "PPSA38500");
+    assert(tc.set("title_id", "PPSA01547"));
+    assert(tc.titleId == "PPSA01547");
+    assert(tc.set("title_id", "PPSA99999"));
+    assert(tc.titleId == "PPSA99999");
+    assert(tc.set("title_id", " auto "));
+    assert(tc.titleId.empty());
+    for (const char* bad : {"bad", "ppsa01547", "PPSA1234", "PPSA123456"}) {
+      Config ic;
+      assert(ic.set("title_id", bad));
+      assert(ic.titleId.empty());
+    }
+    // Helpers used by the parser.
+    assert(isValidTitleIdFormat("PPSA38500"));
+    assert(isValidTitleIdFormat("PPSA01547"));
+    assert(!isValidTitleIdFormat("bad"));
+    assert(!isValidTitleIdFormat("ppsa01547"));
+    assert(!isValidTitleIdFormat("PPSA1234"));
+    assert(!isValidTitleIdFormat("PPSA123456"));
+    assert(isKnownGta6TitleId("PPSA38500"));
+    assert(isKnownGta6TitleId("PPSA01547"));
+    assert(!isKnownGta6TitleId("PPSA99999"));
   }
 
   // Existing keys rewritten in place; comments, blank lines, unknown keys,

@@ -105,6 +105,7 @@ bool ImageView::fromElfFile(const std::string& path, ImageView& out, std::string
     std::memcpy(&va, ph + 16, 8);
     std::memcpy(&filesz, ph + 32, 8);
     std::memcpy(&memsz, ph + 40, 8);
+    out.elfSegs_.push_back({type, flags, va, filesz, memsz});
     if (type == 2) dynVa = va, dynSz = filesz;  // PT_DYNAMIC (inside a PT_LOAD)
     if (type == 1 && (flags & 2)) out.rwEnd_ = std::max(out.rwEnd_, va + memsz);  // bss end
     if (type != 1 || !filesz || filesz > (1ull << 31)) continue;  // PT_LOAD with contents
@@ -204,6 +205,33 @@ bool ImageView::write(uint64_t va, const void* src, size_t n) {
 }
 
 // ---- resolution ----
+namespace {
+
+// allowAgree stops collecting at this many hits (at or past it the pattern is ambiguous).
+constexpr size_t kAgreeLimit = 8;
+
+// Extracts the signature's value from the match at `at` (module-relative).
+bool extractAt(const ImageView& img, const Signature& sig, uint64_t at, uint64_t& out) {
+  using K = Signature::Kind;
+  if (sig.kind == K::Imm8) {
+    int8_t v = 0;
+    if (!img.read(at + uint64_t(sig.dispOffset), &v, 1)) return false;
+    out = uint64_t(int64_t(v) + sig.addend);
+    return true;
+  }
+  if (sig.kind == K::Rip || sig.kind == K::Imm32) {
+    int32_t v = 0;
+    if (!img.read(at + uint64_t(sig.dispOffset), &v, 4)) return false;
+    if (sig.kind == K::Rip) out = uint64_t(int64_t(at + uint64_t(sig.insnEnd)) + v + sig.addend);
+    else out = uint64_t(int64_t(v) + sig.addend);
+    return true;
+  }
+  out = uint64_t(int64_t(at) + sig.addend);
+  return true;
+}
+
+}  // namespace
+
 std::map<std::string, Resolved> resolveAll(const ImageView& img, const std::vector<Signature>& sigs) {
   std::map<std::string, Resolved> out;
   for (const auto& sig : sigs) {
@@ -213,37 +241,67 @@ std::map<std::string, Resolved> resolveAll(const ImageView& img, const std::vect
       out[sig.name] = r;
       continue;
     }
-    uint64_t at = 0;
+    // Kind::Match always stays strict (one match); allowAgree only applies to extracted values.
+    const bool agree = sig.allowAgree && sig.kind != Signature::Kind::Match;
+    const size_t limit = agree ? kAgreeLimit : 2;
+    std::vector<uint64_t> hitVas;
     for (const auto& s : img.segments()) {
       if (s.exec != sig.inCode) continue;
-      const auto hits = findAll(s.bytes.data(), s.bytes.size(), p, 2);
-      if (!hits.empty() && r.matches == 0) at = s.va + hits[0];
-      r.matches += hits.size();
+      if (hitVas.size() >= limit) break;
+      const auto hits = findAll(s.bytes.data(), s.bytes.size(), p, limit - hitVas.size());
+      for (size_t o : hits) hitVas.push_back(s.va + o);
     }
-    if (r.matches == 1 && sig.kind == Signature::Kind::Imm8) {
-      int8_t v = 0;
-      if (img.read(at + uint64_t(sig.dispOffset), &v, 1)) r.va = uint64_t(int64_t(v) + sig.addend);
-      else r.matches = 0;
-    } else if (r.matches == 1) {
-      if (sig.kind == Signature::Kind::Rip || sig.kind == Signature::Kind::Imm32) {
-        int32_t v = 0;
-        if (!img.read(at + uint64_t(sig.dispOffset), &v, 4))
-          r.matches = 0;
-        else if (sig.kind == Signature::Kind::Rip)
-          r.va = uint64_t(int64_t(at + uint64_t(sig.insnEnd)) + v + sig.addend);
-        else
-          r.va = uint64_t(int64_t(v) + sig.addend);
-      } else {
-        r.va = uint64_t(int64_t(at) + sig.addend);
+    for (uint64_t h : hitVas) {
+      uint64_t val = 0;
+      extractAt(img, sig, h, val);
+      r.hits.emplace_back(h, val);
+    }
+    if (agree) {
+      if (hitVas.size() >= kAgreeLimit) {
+        r.matches = hitVas.size();  // ambiguous
+      } else if (!hitVas.empty()) {
+        uint64_t val = 0;
+        bool allOk = true;
+        for (size_t i = 0; i < hitVas.size() && allOk; ++i) {
+          uint64_t v = 0;
+          if (!extractAt(img, sig, hitVas[i], v)) allOk = false;
+          else if (i == 0) val = v;
+          else if (v != val) allOk = false;
+        }
+        if (allOk) {
+          r.matches = 1;
+          r.va = val;
+        } else {
+          r.matches = hitVas.size();
+          r.conflict = true;
+        }
+      }
+    } else {
+      r.matches = hitVas.size();
+      if (r.matches == 1) {
+        uint64_t val = 0;
+        if (extractAt(img, sig, hitVas[0], val)) r.va = val;
+        else r.matches = 0;
       }
     }
     auto it = out.find(sig.name);
     if (it == out.end()) {
-      out[sig.name] = r;
-    } else if (r.matches == 1) {  // an alternative
+      if (r.ok()) r.altMatched = 1;
+      out[sig.name] = std::move(r);
+    } else if (r.ok()) {  // an alternative that resolved uniquely
       Resolved& prev = it->second;
-      if (prev.matches == 1 && prev.va != r.va) prev.conflict = true;
-      else if (prev.matches != 1) prev = r;
+      if (prev.conflict) {
+        // An earlier alternative already disagreed (e.g. allowAgree extracted different
+        // values): never let a later unique alternative clear that conflict. Export fails closed.
+      } else if (prev.matches != 1) {
+        // An earlier alternative was missing/ambiguous: replace it (clean diagnostics).
+        r.altMatched = 1;
+        prev = std::move(r);
+      } else if (prev.va != r.va) {
+        prev.conflict = true;
+      } else {
+        ++prev.altMatched;
+      }
     }
   }
   return out;

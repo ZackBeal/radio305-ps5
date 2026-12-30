@@ -136,6 +136,7 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 
   const u64 pool = *(const u64*)(mx + st.poolOff);
   if (!pool) return r;
   const u32 n = *(const u16*)(self + 0x78);
+  if (n == 0 || n > 8) return r;  /* shifted +0x78 or garbage: never claim/write */
   /* one player only (see the top) */
   u64 own = __atomic_load_n(&st.owner, __ATOMIC_ACQUIRE);
   if (own != a) {
@@ -144,7 +145,7 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 
       st.silenced++;  /* someone else's: silence, never a second copy or the station's own music */
       for (u32 ch = 0; ch < n && ch < 8; ++ch) {
         const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
-        if (id == 0xFFFF) continue;
+        if (id >= 0x2000) continue;  /* 0xFFFF none-sentinel and implausible ids: skip */
         volatile float* out = (volatile float*)(pool + ((u64)id << 10));
         for (u32 i = 0; i < 256; ++i) out[i] = 0.0f;
       }
@@ -183,7 +184,7 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64 
   }
   for (u32 ch = 0; ch < n && ch < 8; ++ch) {
     const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
-    if (id == 0xFFFF) continue;
+    if (id >= 0x2000) continue;  /* 0xFFFF none-sentinel and implausible ids: skip */
     volatile float* out = (volatile float*)(pool + ((u64)id << 10));
     if (n == 1) {
       for (u32 i = 0; i < 256; ++i) out[i] = (blk[i] + blk[256 + i]) * 0.5f;

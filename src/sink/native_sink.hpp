@@ -28,6 +28,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../audio/leveler.hpp"
@@ -82,6 +83,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
   struct SigTable {
     std::string origin;  // for the log
     SigValues values;
+    std::string titleId;  // built-in: the game Title ID this table is for (empty = any)
+    bool builtin = false;  // compiled-in table: never the unchecked fallback, checked against titleId
+    bool audited = false;  // audited against a live game session
+    SigTable() = default;
+    // origin and values stay first so existing 2-argument braces keep working.
+    SigTable(std::string o, SigValues v, std::string t = {}, bool b = false, bool a = false)
+        : origin(std::move(o)), values(std::move(v)), titleId(std::move(t)), builtin(b), audited(a) {}
   };
   NativeSink(GameMemory& mem, GameKernel& kern, std::vector<SigTable> tables, bool allowUnchecked = false)
       : mem_(mem), kern_(kern), mapper_(mem, kern), tables_(std::move(tables)), allowUnchecked_(allowUnchecked) {
@@ -92,6 +100,10 @@ class NativeSink final : public PcmSink, public MetadataSink {
   NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
       : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
   const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
+  bool sigsAudited() const { return sigsAudited_; }  // the chosen table (and image) passed the audited gates
+  bool noTrackEnabled() const { return noTrackOn_; }  // M3 gate result for the chosen table
+  bool iconSigsOk() const { return iconSigsOk_.load(); }
+  bool settingsSigsOk() const { return settingsSigsOk_.load(); }
   bool sigsRefused() const { return sigsRefused_; }  // no table fits the running game (already notified)
   ~NativeSink() override { stop(); }
 
@@ -226,7 +238,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
 
  private:
   struct Addrs {  // module-relative values from the signature table
-    uint64_t vt = 0, gen = 0, mixer = 0, pool = 0, engine = 0, tick = 0, mgr = 0, count = 0, list = 0, asset = 0;
+    uint64_t vt = 0, gen = 0, soundId = 0, channels = 0, buffers = 0, mixer = 0, pool = 0, engine = 0, tick = 0, mgr = 0,
+             count = 0, list = 0, asset = 0;
     uint64_t bssEnd = 0, gotMprot = 0, gotErr = 0;
     uint64_t wheel = 0, callbacks = 0, currentTrack = 0, tCount = 0, tBitmap = 0, tPool = 0, tStride = 0;  // takeover
     uint64_t tuned = 0, textVtable = 0;
@@ -274,6 +287,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   BlockMapper mapper_;
   int sigPid_ = -1;      // the game process the signature state was resolved for (-1 = none)
   uint64_t base_ = 0;    // its image base (0 = none); every game address is base_ + an RVA
+  std::string attachedTitleId_;  // the attached game's matched title id (M8)
   bool wasAttached_ = false;
   double nextAttach_ = 0;
   static constexpr double kSigStartupGraceS = 15.0;  // a signature mismatch is final only after this long
@@ -282,6 +296,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
   SigValues sigs_;           // the chosen table
   std::string sigsOrigin_;   // its origin; empty until chosen
   bool sigsHaveChecks_ = false;  // the chosen table carries live checks
+  bool sigsAudited_ = false;     // chosen table is audited (or the audited image facts matched)
+  bool noTrackOn_ = false;       // M3 gate: NoTrackHook allowed for this table
   bool sigsRefused_ = false; // no table fits this game: never install
   bool chooseSigs(double now);  // now < 0: from prepare(), no timer and no refusal on a mismatch
   Addrs a_;

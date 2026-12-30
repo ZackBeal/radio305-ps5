@@ -98,7 +98,7 @@ bool titleOfPid(pid_t pid, char out[16]) {
   return false;
 }
 
-pid_t findTitle(const std::string& titleId) {
+pid_t findTitle(const std::vector<std::string>& titleIds, std::string& matchedOut) {
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
   size_t sz = 0;
   if (sysctl(mib, 4, nullptr, &sz, nullptr, 0)) return -1;
@@ -110,22 +110,31 @@ pid_t findTitle(const std::string& titleId) {
     p += ki->ki_structsize;
     if (ki->ki_pid <= 0 || std::strncmp(ki->ki_comm, "eboot.bin", 9)) continue;
     char tid[16];
-    if (titleOfPid(ki->ki_pid, tid) && titleId == tid) return ki->ki_pid;
+    if (!titleOfPid(ki->ki_pid, tid)) continue;
+    for (const auto& want : titleIds) {
+      if (want == tid) {
+        matchedOut = tid;
+        return ki->ki_pid;
+      }
+    }
   }
   return -1;
 }
 
 class Ps5GameMemory final : public GameMemory {
  public:
-  explicit Ps5GameMemory(std::string titleId) : titleId_(std::move(titleId)) {}
+  explicit Ps5GameMemory(std::vector<std::string> titleIds) : targetTitleIds_(std::move(titleIds)) {}
   bool attach() override {
-    const pid_t found = findTitle(titleId_);
+    std::string matched;
+    const pid_t found = findTitle(targetTitleIds_, matched);
     if (found <= 0) {
       std::lock_guard<std::mutex> lk(idMu_);
       pid_ = -1;
       base_ = 0;
+      matchedTitleId_.clear();
       loggedPid_ = -1;
       loggedBase_ = 0;
+      loggedTitleId_.clear();
       return false;
     }
     // Asked of the kernel on every attach (no caching). PS5 PIDs advance monotonically, so a
@@ -139,20 +148,24 @@ class Ps5GameMemory final : public GameMemory {
       std::lock_guard<std::mutex> lk(idMu_);
       pid_ = -1;
       base_ = 0;
+      matchedTitleId_.clear();
       return false;
     }
     bool shouldLog = false;
     {
       std::lock_guard<std::mutex> lk(idMu_);
-      shouldLog = int(found) != loggedPid_ || b != loggedBase_;
+      shouldLog = int(found) != loggedPid_ || b != loggedBase_ || matched != loggedTitleId_;
       if (shouldLog) {
         loggedPid_ = int(found);
         loggedBase_ = b;
+        loggedTitleId_ = matched;
       }
       pid_ = int(found);
       base_ = b;
+      matchedTitleId_ = matched;
     }
-    if (shouldLog) logf("game: pid %d, eboot loaded at %#llx", int(found), (unsigned long long)b);
+    if (shouldLog)
+      logf("game: %s pid %d, eboot loaded at %#llx", matched.c_str(), int(found), (unsigned long long)b);
     return true;
   }
   bool attached() const override {
@@ -166,6 +179,14 @@ class Ps5GameMemory final : public GameMemory {
   uint64_t imageBase() const override {
     std::lock_guard<std::mutex> lk(idMu_);
     return base_;
+  }
+  std::string titleId() const override {
+    std::lock_guard<std::mutex> lk(idMu_);
+    return matchedTitleId_;
+  }
+  Identity identity() const override {
+    std::lock_guard<std::mutex> lk(idMu_);
+    return Identity{pid_, base_, matchedTitleId_};
   }
   bool read(uint64_t va, void* dst, size_t n) override {
     auto* d = static_cast<uint8_t*>(dst);
@@ -195,6 +216,7 @@ class Ps5GameMemory final : public GameMemory {
         if (pid_ == p && base_ == b) {
           pid_ = -1;
           base_ = 0;
+          matchedTitleId_.clear();
         }
         return false;
       }
@@ -203,18 +225,24 @@ class Ps5GameMemory final : public GameMemory {
     return true;
   }
 
-  std::string titleId_;
-  mutable std::mutex idMu_;  // guards pid_, base_ and the logged pair together
+  std::vector<std::string> targetTitleIds_;
+  mutable std::mutex idMu_;  // guards pid_, base_, the matched title id and the logged tuple together
   int pid_ = -1;
   uint64_t base_ = 0;
-  int loggedPid_ = -1;      // attach() logs only when pid or base changes
+  std::string matchedTitleId_;
+  int loggedPid_ = -1;      // attach() logs only when pid, base or title id changes
   uint64_t loggedBase_ = 0;
+  std::string loggedTitleId_;
 };
 
 }  // namespace
 
+std::unique_ptr<GameMemory> makePs5GameMemory(std::vector<std::string> titleIds) {
+  return std::make_unique<Ps5GameMemory>(std::move(titleIds));
+}
+
 std::unique_ptr<GameMemory> makePs5GameMemory(const std::string& titleId) {
-  return std::make_unique<Ps5GameMemory>(titleId);
+  return makePs5GameMemory(std::vector<std::string>{titleId});
 }
 
 }  // namespace sr
@@ -222,6 +250,7 @@ std::unique_ptr<GameMemory> makePs5GameMemory(const std::string& titleId) {
 #else
 
 namespace sr {
+std::unique_ptr<GameMemory> makePs5GameMemory(std::vector<std::string>) { return nullptr; }
 std::unique_ptr<GameMemory> makePs5GameMemory(const std::string&) { return nullptr; }
 }  // namespace sr
 

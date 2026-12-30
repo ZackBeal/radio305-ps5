@@ -29,12 +29,35 @@ if(SR_PS5)
   add_link_options(-Wl,--build-id=md5)
 endif()
 
-# The signature table of the game version this build supports, compiled in (src/game/sigs/;
-# a gta6-sigs.txt on the console still overrides it). Only addresses and live checks, no game code.
-set(SR_BUILTIN_SIGS_FILE PPSA38500-01.002.001.txt)
-set(SR_BUILTIN_SIGS_NAME "PPSA38500 01.002.001")
-file(READ ${CMAKE_SOURCE_DIR}/src/game/sigs/${SR_BUILTIN_SIGS_FILE} SR_BUILTIN_SIGS_TEXT)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/game/sigs/${SR_BUILTIN_SIGS_FILE})
+# The signature tables of the game versions this build supports, compiled in (src/game/sigs/;
+# a gta6-sigs.txt on the console still overrides them). Each entry: file|name|title_id|audited.
+# Only addresses and live checks, no game code.
+set(SR_BUILTIN_SIGS_ENTRIES
+  "PPSA38500-01.002.001.txt|PPSA38500 01.002.001|PPSA38500|ON"
+)
+set(SR_BUILTIN_SIGS_TABLE_INIT "")
+set(SR_BUILTIN_SIGS_FILES "")
+foreach(_entry IN LISTS SR_BUILTIN_SIGS_ENTRIES)
+  string(REPLACE "|" ";" _parts "${_entry}")
+  list(GET _parts 0 _file)
+  list(GET _parts 1 _name)
+  list(GET _parts 2 _title)
+  list(GET _parts 3 _audited)
+  file(READ ${CMAKE_SOURCE_DIR}/src/game/sigs/${_file} _text)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/game/sigs/${_file})
+  if(_audited)
+    set(_audited_cpp "true")
+  else()
+    set(_audited_cpp "false")
+  endif()
+  if(SR_BUILTIN_SIGS_FILES STREQUAL "")
+    set(SR_BUILTIN_SIGS_FILES "${_file}")
+  else()
+    set(SR_BUILTIN_SIGS_FILES "${SR_BUILTIN_SIGS_FILES}, ${_file}")
+  endif()
+  string(APPEND SR_BUILTIN_SIGS_TABLE_INIT
+    "    {\"${_name}\", \"${_title}\",\n     R\"SRSIGS(${_text})SRSIGS\", ${_audited_cpp}},\n")
+endforeach()
 configure_file(src/game/sigs/builtin_sigs.cpp.in ${CMAKE_BINARY_DIR}/generated/builtin_sigs.cpp @ONLY)
 set(SR_BUILTIN_SIGS_SRC ${CMAKE_BINARY_DIR}/generated/builtin_sigs.cpp)
 
@@ -172,16 +195,22 @@ target_link_libraries(net_source_test PRIVATE Threads::Threads)
 add_test(NAME net_source COMMAND net_source_test)
 set_tests_properties(net_source PROPERTIES TIMEOUT 30)
 
-set(SR_NATIVE_SINK_TEST_SOURCES tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
+set(SR_NATIVE_SINK_SOURCES src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
   src/game/station_takeover.cpp src/game/no_track.cpp src/game/evict_hook.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
   src/game/track_info.cpp src/game/song_line.cpp
   src/game/station_icon.cpp src/game/settings_menu.cpp src/game/radio_hint.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
   src/audio/pcm_pipeline.cpp src/platform/platform.cpp src/platform/atomic_file.cpp src/platform/redact.cpp
   src/health_snapshot.cpp)
+set(SR_NATIVE_SINK_TEST_SOURCES tests/native_sink_test.cpp ${SR_NATIVE_SINK_SOURCES})
 add_executable(native_sink_test ${SR_NATIVE_SINK_TEST_SOURCES})
 target_include_directories(native_sink_test PRIVATE src)
 target_link_libraries(native_sink_test PRIVATE Threads::Threads)
 add_test(NAME native_sink COMMAND native_sink_test)
+
+add_executable(multi_version_test tests/multi_version_test.cpp ${SR_NATIVE_SINK_SOURCES})
+target_include_directories(multi_version_test PRIVATE src)
+target_link_libraries(multi_version_test PRIVATE Threads::Threads)
+add_test(NAME multi_version COMMAND multi_version_test)
 
 add_executable(native_sink_moved_test ${SR_NATIVE_SINK_TEST_SOURCES})
 target_include_directories(native_sink_moved_test PRIVATE src)

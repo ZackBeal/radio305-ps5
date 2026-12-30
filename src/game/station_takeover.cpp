@@ -619,9 +619,10 @@ StationTakeover::Status StationTakeover::step(double now) {
   const Status status = stepStation(now);
   if (!songLine_) return status;
   songChanged_ = false;
-  if (status == Status::Active) songChanged_ = songLine_->step(now, st_, hook_);
-  else if (songLine_->ours()) {
-    hook_.suppress(st_, true);
+  if (status == Status::Active) {
+    if (a_.enableNoTrack) songChanged_ = songLine_->step(now, st_, hook_);
+  } else if (songLine_->ours()) {
+    if (a_.enableNoTrack) hook_.suppress(st_, true);
     songLine_->restore();
   }
   const bool showLine = status == Status::Active && songLine_->ours();
@@ -754,7 +755,26 @@ StationTakeover::Status StationTakeover::stepStation(double now) {
   st_ = g.station;
 
   // 1. Is someone else (VI-Patch) managing the radio's song line? Then the station is theirs.
-  const NoTrackHook::Entry e = hook_.entry();
+  //    With the no-track hook disabled we still watch the real entry for a foreign hook, and
+  //    clean up a leftover jump of ours from an earlier run in this game process (entry bytes
+  //    only: never the stub, and never install/suppress).
+  NoTrackHook::Entry e = (a_.currentTrack || a_.enableNoTrack) ? hook_.entry() : NoTrackHook::Entry::Original;
+  if (!a_.enableNoTrack) {
+    if (!a_.currentTrack) {
+      e = NoTrackHook::Entry::Original;  // nothing to inspect, and never hooked
+    } else if (e == NoTrackHook::Entry::Ours) {
+      std::string why;
+      if (hook_.remove(&why)) {
+        logf("takeover: removed a leftover no-track hook (no-track disabled)");
+        e = hook_.entry();
+      } else {
+        e = hook_.entry();
+        if (e != NoTrackHook::Entry::Foreign)
+          return wait("leftover no-track hook could not be removed: " + (why.empty() ? std::string("failed") : why)),
+                 Status::Waiting;
+      }
+    }
+  }
   if (e == NoTrackHook::Entry::Foreign) {
     if (!release(g))
       return wait("another mod took the station's song line: the unlock goes back once the radio wheel closes"),
@@ -804,9 +824,9 @@ StationTakeover::Status StationTakeover::stepStation(double now) {
     active_ = false;
     return Status::Waiting;
   }
-  // 4. no game song under our text
-  std::string why;
-  if (e != NoTrackHook::Entry::Ours || !active_) {
+  // 4. no game song under our text (never with the no-track hook disabled)
+  if (a_.enableNoTrack && (e != NoTrackHook::Entry::Ours || !active_)) {
+    std::string why;
     if (!hook_.install({g.station}, &why)) {
       logf("takeover: no-track hook: %s", why.c_str());
       return wait("no-track hook failed"), Status::Waiting;
@@ -895,7 +915,7 @@ void StationTakeover::undo(double wheelWaitS, const std::function<void(double)>&
   if (aside_ || !loaded_) return;
   const bool evictOk = evictRemove();
   if (songLine_) {
-    hook_.suppress(st_, true);
+    if (a_.enableNoTrack) hook_.suppress(st_, true);
     if (!songLine_->restore()) logf("takeover: song line restore incomplete; recovery state kept");
     songLayout_ = false;
   }
