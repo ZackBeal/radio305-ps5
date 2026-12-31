@@ -35,9 +35,13 @@ constexpr uint64_t B = GameMemory::kUsualImageBase;
 constexpr uint64_t VT = 0xA395598, GEN = 0x6049F0, MGR = 0xDCEC6C0, BSS_END = 0xE7C54E8;
 constexpr uint64_t GOT_MPROT = 0xA3EA9A8, GOT_ERR = 0xA3EA5F0;
 constexpr uint64_t ALT_MPROT = 0xA3EA9B0, ALT_ERR = 0xA3EA600;
+constexpr uint64_t VT_01547 = 0xA2F1688, GEN_01547 = 0x5CC5E0, MGR_01547 = 0xDC08A10, BSS_END_01547 = 0xE6E1DA8;
+constexpr uint64_t ENGINE_01547 = 0xE6D7F80;
+constexpr uint64_t GOT_MPROT_01547 = 0xA346AA0, GOT_ERR_01547 = 0xA3466E0;
 constexpr uint64_t MMAP = 0x800012970, MPROT = 0x800015000, ERR = 0x800002d80;
 constexpr uint64_t ENGINE = 0xE7BB860, TICK = 0x1548;
 const uint64_t BLK = B + NativeSink::blockFor(BSS_END);
+constexpr uint64_t kOccupiedGap = 0x5A5A5A5A5A5A5A5Aull;
 
 class FakeKernel final : public GameKernel {
  public:
@@ -89,7 +93,7 @@ class FakeGame final : public GameMemory {
     for (size_t i = 0; i < n; ++i) mem_[va + i] = s[i];
     ++writes;
     uint64_t v = 0;
-    if (va == base + VT && n == 8 && (std::memcpy(&v, src, 8), isGap(v))) {
+    if (va == base + waveVtable && n == 8 && (std::memcpy(&v, src, 8), isGap(v))) {
       bootGap = v;
       ++bootRuns;
       if (audioRuns) runBootstrap();
@@ -131,13 +135,19 @@ class FakeGame final : public GameMemory {
   }
   bool isGap(uint64_t v) const {
     for (int i = 0; i < NativeSink::kGapChoices; ++i)
-      if (v == base + NativeSink::gapFor(BSS_END, i)) return true;
+      if (v == base + NativeSink::gapFor(bssEnd, i)) return true;
+    const NativeSink::AuditedBuild* ab = NativeSink::auditedBuildForBss(bssEnd);
+    if (ab)
+      for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i)
+        if (ab->safeBssGaps[i] && v == base + ab->safeBssGaps[i]) return true;
     return false;
   }
   FakeKernel& k_;
   int pid_ = 100;
   int attachPid = 0;
   uint64_t base = B;
+  uint64_t bssEnd = BSS_END;
+  uint64_t waveVtable = VT, waveGenerate = GEN;
   std::string titleId_ = "PPSA38500";
   int writes = 0, bootRuns = 0;
   bool audioRuns = true;
@@ -182,6 +192,26 @@ static void setupGame(FakeGame& g, FakeKernel& k) {
   for (int i = 0; i < 8; ++i) g.put<uint8_t>(b + 0x1b482b0 + uint64_t(i), NoTrackHook::kOriginal[i]);
 }
 
+// PPSA01547 01.003.001 radio manager and audio engine state for NativeSink::step()'s install.
+static void setupRadio01547(FakeGame& g) {
+  const uint64_t b = g.base;
+  const uint64_t eng = 0x1100000000ull;
+  g.put<uint64_t>(b + ENGINE_01547, eng);
+  g.put<uint32_t>(eng + TICK, 1);
+  const uint64_t mgr = 0x1000000000ull, st0 = mgr + 0x2000, st1 = mgr + 0x3000,
+                 a0 = mgr + 0x4000, a1 = mgr + 0x5000;
+  g.put<uint64_t>(b + MGR_01547, mgr);
+  g.put<uint32_t>(mgr + 0x840, 2);
+  g.put<uint64_t>(mgr + 0x40, st0);
+  g.put<uint64_t>(mgr + 0x48, st1);
+  g.put<uint64_t>(st0 + 0x368, a0);
+  g.put<uint32_t>(a0 + 8, 0x12345678);
+  g.put<uint16_t>(st0 + 8, 13);
+  g.put<uint64_t>(st1 + 0x368, a1);
+  g.put<uint32_t>(a1 + 8, 0xFD094486u);
+  g.put<uint16_t>(st1 + 8, 52);
+}
+
 static std::string baseKeys(uint64_t mprotRva = GOT_MPROT, uint64_t errRva = GOT_ERR, bool withAudioEngine = true) {
   std::string s =
       "wave_player_vtable=0xa395598\nwave_player_generate=0x6049f0\nwave_player.sound_id=0x34\n"
@@ -195,6 +225,16 @@ static std::string baseKeys(uint64_t mprotRva = GOT_MPROT, uint64_t errRva = GOT
   std::snprintf(line, sizeof line, "import.sceKernelMprotect=0x%llx\nimport.__error=0x%llx\n",
                 (unsigned long long)mprotRva, (unsigned long long)errRva);
   return s + line;
+}
+
+static std::vector<NativeSink::SigTable> builtinSigTableList() {
+  std::vector<NativeSink::SigTable> tabs;
+  for (const auto& t : builtinSigTables()) {
+    SigValues v;
+    CHECK(v.parse(t.text ? t.text : ""));
+    tabs.push_back({t.name ? t.name : "", std::move(v), t.titleId ? t.titleId : "", true, t.audited});
+  }
+  return tabs;
 }
 
 static const char kChecks[] =
@@ -653,6 +693,577 @@ int main() {
     CHECK(s.sigsOrigin() == "built-in B");
     s.uninstall();
     CHECK(g.get<uint64_t>(g.base + VT) == g.base + GEN);
+  }
+
+  // (f) compiled-in signature tables: both game versions, metadata and check counts
+  {
+    const auto& tables = builtinSigTables();
+    CHECK(tables.size() >= 2);
+    CHECK(tables.front().name && std::string(tables.front().name) == "PPSA38500 01.002.001");
+    CHECK(tables.front().titleId && std::string(tables.front().titleId) == "PPSA38500");
+    CHECK(tables.front().audited);
+    bool saw38500 = false, saw01547 = false;
+    for (const auto& t : tables) {
+      const std::string name = t.name ? t.name : "";
+      const std::string title = t.titleId ? t.titleId : "";
+      if (name == "PPSA38500 01.002.001") {
+        saw38500 = true;
+        CHECK(title == "PPSA38500");
+        CHECK(t.audited);
+      } else if (name == "PPSA01547 01.003.001") {
+        saw01547 = true;
+        CHECK(title == "PPSA01547");
+        CHECK(t.audited);
+      } else {
+        continue;
+      }
+      SigValues v;
+      CHECK(v.parse(t.text ? t.text : ""));
+      CHECK(v.checks() >= size_t(SigValues::kMinVerifyChecks));
+      CHECK(v.meta("complete") == "1");
+      CHECK(v.meta("notrack_dual") == "1");
+      CHECK(v.meta("title_id") == title);
+    }
+    CHECK(saw38500 && saw01547);
+  }
+
+  // (g) PPSA01547 01.003.001 built-in (audited): live checks, audited gates, RELRO windows, and a
+  // live RELRO-window bootstrap when the shared .bss tail windows are occupied
+  {
+    const BuiltinSigTable* t01547 = nullptr;
+    for (const auto& t : builtinSigTables())
+      if (t.name && std::string(t.name) == "PPSA01547 01.003.001") t01547 = &t;
+    CHECK(t01547 != nullptr);
+    if (t01547) {
+      SigValues v;
+      CHECK(v.parse(t01547->text ? t01547->text : ""));
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA01547";
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        s.setTakeover(true);
+        s.setSettingsMenu(true);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p) && !s.sigsRefused());
+        CHECK(s.sigsOrigin() == "PPSA01547 01.003.001");
+        CHECK(s.sigsAudited());
+        CHECK(s.noTrackEnabled());
+        CHECK(s.iconSigsOk());
+        CHECK(s.settingsSigsOk());
+      }
+      // RELRO bootstrap windows: exact PPSA01547 padding addresses, inside its RELRO page range.
+      static constexpr uint64_t kPpsa01547Relro[NativeSink::kRelroGapChoices] = {
+          0xA349E00, 0xA34A000, 0xA34A600, 0xA34A800, 0xA34AE00, 0xA34B100, 0xA34B400, 0xA34B800};
+      uint64_t relro[NativeSink::kRelroGapChoices] = {};
+      for (int k = 0; k < NativeSink::kRelroGapChoices; ++k) {
+        const uint64_t w = NativeSink::gapFor(BSS_END_01547, NativeSink::kBssGapChoices + k);
+        relro[k] = w;
+        CHECK(w == kPpsa01547Relro[k]);
+        CHECK(w >= 0xA349B50 && w < 0xA34C000);
+        CHECK(w + 0x100 <= 0xA34C000);
+      }
+      for (int k = 0; k < NativeSink::kRelroGapChoices; ++k)
+        for (int j = k + 1; j < NativeSink::kRelroGapChoices; ++j)
+          CHECK(relro[k] + 0x100 <= relro[j] || relro[j] + 0x100 <= relro[k]);
+      // Safe .bss pocket windows: 4 for PPSA01547 inside 0xE6E2B00..0xE6E3000, 256-byte aligned
+      // and non-overlapping; none for PPSA38500.
+      static constexpr uint64_t kPpsa01547SafeBss[NativeSink::kSafeBssGapChoices] = {
+          0xE6E2C00, 0xE6E2D00, 0xE6E2E00, 0xE6E2B00};
+      {
+        const NativeSink::AuditedBuild* ab = NativeSink::auditedBuildForBss(BSS_END_01547);
+        CHECK(ab == &NativeSink::kAuditedBuilds[1]);
+        if (ab) {
+          for (int k = 0; k < NativeSink::kSafeBssGapChoices; ++k) {
+            const uint64_t w = ab->safeBssGaps[k];
+            CHECK(w == kPpsa01547SafeBss[k]);
+            CHECK(w >= 0xE6E2B00 && w + 0x100 <= 0xE6E3000);
+            CHECK((w & 0xFF) == 0);
+          }
+          for (int k = 0; k < NativeSink::kSafeBssGapChoices; ++k)
+            for (int j = k + 1; j < NativeSink::kSafeBssGapChoices; ++j)
+              CHECK(ab->safeBssGaps[k] + 0x100 <= ab->safeBssGaps[j] ||
+                    ab->safeBssGaps[j] + 0x100 <= ab->safeBssGaps[k]);
+        }
+        for (int k = 0; k < NativeSink::kSafeBssGapChoices; ++k)
+          CHECK(NativeSink::kAuditedBuilds[0].safeBssGaps[k] == 0);
+      }
+      // The PPSA38500 01.002.001 RELRO windows are unchanged.
+      for (int k = 0; k < NativeSink::kRelroGapChoices; ++k)
+        CHECK(NativeSink::gapFor(BSS_END, NativeSink::kBssGapChoices + k) ==
+              NativeSink::kAuditedBuilds[0].relroGaps[k]);
+
+      // Live bootstrap: all six .bss tail windows are occupied, so the first PPSA01547 RELRO
+      // window takes the bootstrap.
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA01547";
+        g.bssEnd = BSS_END_01547;
+        g.waveVtable = VT_01547;
+        g.waveGenerate = GEN_01547;
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        g.put<uint64_t>(g.base + GOT_MPROT_01547, MPROT);
+        g.put<uint64_t>(g.base + GOT_ERR_01547, ERR);
+        g.put<uint64_t>(g.base + g.waveVtable, g.base + g.waveGenerate);
+        for (int i = 0; i < NativeSink::kGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) k.prot[g.base + gap] = 3;
+        }
+        setupRadio01547(g);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) g.put<uint64_t>(g.base + gap, kOccupiedGap);
+        }
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p));
+        CHECK(s.sigsAudited());
+        s.step(10);
+        CHECK(g.bootRuns == 1);
+        CHECK(g.bootGap == g.base + 0xA349E00);
+        CHECK(s.installed());
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(g.get<uint64_t>(g.base + gap) == kOccupiedGap);
+          CHECK(!g.wroteIn(g.base + gap, g.base + gap + 0x100));
+        }
+      }
+
+      // Live bootstrap with zero-filled .bss tail windows: ps5-fg-ng PR #281 reserves
+      // 0xE6E2000..0xE6E4000 on PPSA01547 before writing non-zero bytes to 0xE6E2600, so the
+      // shared tail windows read as empty while they are not ours (skipBssTail). They must never be
+      // written or re-protected; the first RELRO window (0xA349E00) takes the bootstrap.
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA01547";
+        g.bssEnd = BSS_END_01547;
+        g.waveVtable = VT_01547;
+        g.waveGenerate = GEN_01547;
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        g.put<uint64_t>(g.base + GOT_MPROT_01547, MPROT);
+        g.put<uint64_t>(g.base + GOT_ERR_01547, ERR);
+        g.put<uint64_t>(g.base + g.waveVtable, g.base + g.waveGenerate);
+        for (int i = 0; i < NativeSink::kGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) k.prot[g.base + gap] = 3;
+        }
+        setupRadio01547(g);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) CHECK(g.get<uint64_t>(g.base + gap) == 0);  // zero-filled, not occupied
+        }
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p));
+        CHECK(s.sigsAudited());
+        s.step(10);
+        CHECK(s.installed());
+        CHECK(g.bootRuns == 1);
+        CHECK(g.bootGap == g.base + 0xA349E00);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          CHECK(!g.wroteIn(g.base + gap, g.base + gap + 0x100));
+          CHECK(k.prot[g.base + gap] == 3);
+        }
+      }
+
+      // Live bootstrap with ps5-fg-ng PR #281 occupying the whole RELRO tail
+      // (0xA349B50..0xA34C000) and the upper .bss pocket free, while the shared .bss tail windows
+      // are worst-case zero-filled too: the first safe .bss pocket window (0xE6E2C00) takes the
+      // bootstrap; the occupied RELRO windows and the shared tail windows are never touched.
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA01547";
+        g.bssEnd = BSS_END_01547;
+        g.waveVtable = VT_01547;
+        g.waveGenerate = GEN_01547;
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        g.put<uint64_t>(g.base + GOT_MPROT_01547, MPROT);
+        g.put<uint64_t>(g.base + GOT_ERR_01547, ERR);
+        g.put<uint64_t>(g.base + g.waveVtable, g.base + g.waveGenerate);
+        for (int i = 0; i < NativeSink::kGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) k.prot[g.base + gap] = 3;
+        }
+        const NativeSink::AuditedBuild* ab = NativeSink::auditedBuildForBss(g.bssEnd);
+        CHECK(ab != nullptr);
+        if (ab)
+          for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i)
+            if (ab->safeBssGaps[i]) k.prot[g.base + ab->safeBssGaps[i]] = 3;
+        setupRadio01547(g);
+        for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+          const uint64_t w = NativeSink::gapFor(g.bssEnd, NativeSink::kBssGapChoices + i);
+          CHECK(w != 0);
+          if (w) g.put<uint64_t>(g.base + w, kOccupiedGap);
+        }
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) CHECK(g.get<uint64_t>(g.base + gap) == 0);  // zero-filled, not occupied
+        }
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p));
+        CHECK(s.sigsAudited());
+        s.step(10);
+        CHECK(s.installed());
+        CHECK(g.bootRuns == 1);
+        CHECK(g.bootGap == g.base + 0xE6E2C00);
+        for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+          const uint64_t w = NativeSink::gapFor(g.bssEnd, NativeSink::kBssGapChoices + i);
+          if (w) {
+            CHECK(g.get<uint64_t>(g.base + w) == kOccupiedGap);
+            CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+          }
+        }
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          if (gap) {
+            CHECK(!g.wroteIn(g.base + gap, g.base + gap + 0x100));
+            CHECK(k.prot[g.base + gap] == 3);
+          }
+        }
+      }
+    }
+  }
+
+  // (h) cross-title isolation: PPSA01547 checks under title PPSA38500 never select PPSA01547
+  {
+    const BuiltinSigTable* t01547 = nullptr;
+    for (const auto& t : builtinSigTables())
+      if (t.name && std::string(t.name) == "PPSA01547 01.003.001") t01547 = &t;
+    CHECK(t01547 != nullptr);
+    if (t01547) {
+      SigValues v;
+      CHECK(v.parse(t01547->text ? t01547->text : ""));
+      FakeKernel k;
+      FakeGame g(k);
+      g.titleId_ = "PPSA38500";
+      for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+      NativeSink s(g, k, builtinSigTableList());
+      fakeTime(s);
+      PcmPipeline p(48000, {48000, 2});
+      s.prepare(p);
+      CHECK(s.sigsOrigin().empty());
+      CHECK(!s.noTrackEnabled());
+    }
+  }
+
+  // (i) synthetic unaudited PPSA01547 builds: no RELRO windows, and the RELRO gate in resolve()
+  // refuses them for a checked but unaudited table even with the real bss end.
+  {
+    const BuiltinSigTable* t01547 = nullptr;
+    for (const auto& t : builtinSigTables())
+      if (t.name && std::string(t.name) == "PPSA01547 01.003.001") t01547 = &t;
+    CHECK(t01547 != nullptr);
+    if (t01547) {
+      const std::string baseText = t01547->text ? t01547->text : "";
+      auto runCase = [&baseText](const char* from, const char* to, const char* from2, const char* to2,
+                                 uint64_t bssEnd, bool expectPrepare) {
+        std::string text = baseText;
+        auto replaceLine = [&text](const char* f, const char* r) {
+          const std::string needle = f;
+          const size_t at = text.find(needle);
+          CHECK(at != std::string::npos);
+          if (at != std::string::npos) text.replace(at, needle.size(), r);
+        };
+        replaceLine(from, to);
+        if (from2) replaceLine(from2, to2);
+        SigValues v;
+        CHECK(v.parse(text));
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA01547";
+        g.bssEnd = bssEnd;
+        g.waveVtable = VT_01547;
+        g.waveGenerate = GEN_01547;
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        uint64_t gotMprotRva = 0, gotErrRva = 0;
+        CHECK(v.get("import.sceKernelMprotect", gotMprotRva) && v.get("import.__error", gotErrRva));
+        g.put<uint64_t>(g.base + gotMprotRva, MPROT);
+        g.put<uint64_t>(g.base + gotErrRva, ERR);
+        g.put<uint64_t>(g.base + g.waveVtable, g.base + g.waveGenerate);
+        for (int i = 0; i < NativeSink::kGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(bssEnd, i);
+          if (gap) k.prot[g.base + gap] = 3;
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].safeBssGaps[i];
+          if (w) k.prot[g.base + w] = 3;
+        }
+        setupRadio01547(g);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) g.put<uint64_t>(g.base + gap, kOccupiedGap);
+        }
+        std::vector<NativeSink::SigTable> tabs;
+        tabs.push_back({"synthetic PPSA01547", std::move(v), "PPSA01547", false, false});
+        NativeSink s(g, k, std::move(tabs));
+        fakeTime(s);
+        s.setTakeover(true);
+        s.setSettingsMenu(true);  // the settings gate: !settingsSigsOk() also keeps the menu uninstalled
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p) == expectPrepare && !s.sigsRefused());
+        CHECK(s.sigsOrigin() == "synthetic PPSA01547");
+        CHECK(!s.sigsAudited());
+        CHECK(!s.settingsSigsOk());
+        s.step(10);
+        CHECK(!s.installed());
+        CHECK(g.bootRuns == 0);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(bssEnd, i);
+          CHECK(g.get<uint64_t>(g.base + gap) == kOccupiedGap);
+        }
+        for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].relroGaps[i];
+          CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].safeBssGaps[i];
+          CHECK(w != 0);
+          if (w) {
+            CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+            CHECK(k.prot[g.base + w] == 3);
+          }
+        }
+      };
+      // (i1) shifted bss end on a different 16 KiB page: not one of the audited builds, but the
+      // title-based skipBssTail check is scoped to PPSA01547's .bss page (0xE6E0000..0xE6E4000),
+      // so 0xE6E5000 leaves the six .bss tail windows as candidates (resolve() succeeds), while
+      // the RELRO windows and the safe .bss pocket windows are still denied (ab is null).
+      CHECK(NativeSink::gapFor(0xE6E5000, NativeSink::kBssGapChoices) == 0);
+      runCase("image.bss_end=0xe6e1da8", "image.bss_end=0xe6e5000", nullptr, nullptr, 0xE6E5000, true);
+
+      // (i1b) near-shift bss end (8 bytes off PPSA01547's audited 0xe6e1da8), built-in PPSA01547
+      // table with all live checks matching, and ZERO-FILLED .bss tail windows mapped RWX: the
+      // title id still fails the tail closed (skipBss), and ab is null so the safe .bss pocket
+      // windows and RELRO windows stay closed too: resolve() refuses with no writes at all.
+      {
+        std::string text = baseText;
+        const std::string needle = "image.bss_end=0xe6e1da8";
+        const size_t at = text.find(needle);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) text.replace(at, needle.size(), "image.bss_end=0xe6e1db0");
+        SigValues v;
+        CHECK(v.parse(text));
+        FakeKernel k;
+        FakeGame g(k);
+        constexpr uint64_t kNearBssEnd = 0xE6E1DB0;
+        g.titleId_ = "PPSA01547";
+        g.bssEnd = kNearBssEnd;
+        g.waveVtable = VT_01547;
+        g.waveGenerate = GEN_01547;
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        uint64_t gotMprotRva = 0, gotErrRva = 0;
+        CHECK(v.get("import.sceKernelMprotect", gotMprotRva) && v.get("import.__error", gotErrRva));
+        g.put<uint64_t>(g.base + gotMprotRva, MPROT);
+        g.put<uint64_t>(g.base + gotErrRva, ERR);
+        g.put<uint64_t>(g.base + g.waveVtable, g.base + g.waveGenerate);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(kNearBssEnd, i);
+          CHECK(gap != 0);
+          if (gap) {
+            CHECK(k.prot[g.base + gap] != 3);
+            k.prot[g.base + gap] = 3;  // mapped RWX and zero-filled: would look free if offered
+            CHECK(g.get<uint64_t>(g.base + gap) == 0);
+          }
+        }
+        for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].relroGaps[i];
+          if (w) k.prot[g.base + w] = 3;
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].safeBssGaps[i];
+          CHECK(w != 0);
+          if (w) k.prot[g.base + w] = 3;
+        }
+        setupRadio01547(g);
+        std::vector<NativeSink::SigTable> tabs;
+        tabs.push_back({"PPSA01547 shifted bss_end", std::move(v), "PPSA01547", true, true});
+        NativeSink s(g, k, std::move(tabs));
+        fakeTime(s);
+        s.setTakeover(true);
+        s.setSettingsMenu(true);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(!s.prepare(p) && !s.sigsRefused());
+        CHECK(s.sigsOrigin() == "PPSA01547 shifted bss_end");
+        CHECK(!s.sigsAudited());
+        CHECK(!s.settingsSigsOk());
+        s.step(10);
+        CHECK(!s.installed());
+        CHECK(g.bootRuns == 0);
+        CHECK(g.writes == 0);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(kNearBssEnd, i);
+          CHECK(gap != 0);
+          if (i == 0) CHECK(gap == 0xE6E2600);
+          if (i == 1) CHECK(gap == 0xE6E2400);
+          if (gap) {
+            CHECK(g.get<uint64_t>(g.base + gap) == 0);
+            CHECK(!g.wroteIn(g.base + gap, g.base + gap + 0x100));
+            CHECK(k.prot[g.base + gap] == 3);
+          }
+        }
+        for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].relroGaps[i];
+          if (w) CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].safeBssGaps[i];
+          CHECK(w != 0);
+          if (w) {
+            CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+            CHECK(k.prot[g.base + w] == 3);
+          }
+        }
+      }
+      // (i2) real bss end, shifted GOT entries: resolve()'s RELRO gate blocks the RELRO fallback and
+      // the PPSA01547 .bss tail is always skipped (skipBssTail), so gaps_ is empty: resolve() refuses.
+      runCase("import.sceKernelMprotect=0xa346aa0", "import.sceKernelMprotect=0xa346ab0",
+              "import.__error=0xa3466e0", "import.__error=0xa3466f0", BSS_END_01547, false);
+      // (i3) real bss end and real GOT entries, only station_current_track shifted: the core image
+      // facts match but the audited fact does not, so the RELRO fallback stays closed and the
+      // PPSA01547 .bss tail is never used: gaps_ is empty and resolve() refuses.
+      runCase("station_current_track=0xf9c0b0", "station_current_track=0xf9c0c0", nullptr, nullptr,
+              BSS_END_01547, false);
+
+      // (i4) built-in PPSA01547 01.003.001 (marked audited) with 4 of its 36 live checks corrupted:
+      // 32/36 still matches (>= 3/4) but not 100%, so the audited gates (audited, settings menu, RELRO
+      // fallback) stay off. Its six .bss tail windows are coincidentally zero-filled (inside
+      // ps5-fg-ng's reserved 0xE6E2000..0xE6E4000 space): skipBssTail must still exclude them, and
+      // with the RELRO fallback and the safe .bss pocket windows denied too gaps_ is empty, so
+      // resolve() refuses cleanly with no writes.
+      {
+        SigValues bv;
+        CHECK(bv.parse(baseText));
+        CHECK(bv.checks() >= size_t(SigValues::kMinVerifyChecks));
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA01547";
+        g.bssEnd = BSS_END_01547;
+        g.waveVtable = VT_01547;
+        g.waveGenerate = GEN_01547;
+        const auto& checks = bv.checkEntries();
+        for (size_t i = 0; i < checks.size(); ++i)
+          g.put<uint64_t>(g.base + checks[i].first, g.base + checks[i].second + (i < size_t(4) ? 1 : 0));
+        const SigValues::Verdict verdict = bv.verify(g, g.base);
+        CHECK(verdict.kind == SigValues::Verdict::Kind::Match);
+        CHECK(verdict.matched == verdict.total - 4 && verdict.matched < verdict.total);
+        g.put<uint64_t>(g.base + GOT_MPROT_01547, MPROT);
+        g.put<uint64_t>(g.base + GOT_ERR_01547, ERR);
+        g.put<uint64_t>(g.base + g.waveVtable, g.base + g.waveGenerate);
+        for (int i = 0; i < NativeSink::kGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) k.prot[g.base + gap] = 3;
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].safeBssGaps[i];
+          CHECK(w != 0);
+          if (w) k.prot[g.base + w] = 3;
+        }
+        setupRadio01547(g);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) CHECK(g.get<uint64_t>(g.base + gap) == 0);  // zero-filled, not occupied
+        }
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        s.setTakeover(true);
+        s.setSettingsMenu(true);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(!s.prepare(p) && !s.sigsRefused());
+        CHECK(s.sigsOrigin() == "PPSA01547 01.003.001");
+        CHECK(!s.sigsAudited());
+        CHECK(!s.settingsSigsOk());
+        s.step(10);
+        CHECK(!s.installed());
+        CHECK(g.bootRuns == 0);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) {
+            CHECK(g.get<uint64_t>(g.base + gap) == 0);
+            CHECK(!g.wroteIn(g.base + gap, g.base + gap + 0x100));
+            CHECK(k.prot[g.base + gap] == 3);
+          }
+        }
+        for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].relroGaps[i];
+          CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[1].safeBssGaps[i];
+          CHECK(w != 0);
+          if (w) {
+            CHECK(g.get<uint64_t>(g.base + w) == 0);
+            CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+            CHECK(k.prot[g.base + w] == 3);
+          }
+        }
+      }
+
+      // (i5) checked external unaudited table matching all eight core PPSA38500 facts (bss end, both
+      // libkernel GOT entries, wave vtable/GenerateFrame, audio engine, radio manager, mixer) plus
+      // 100% live checks, with no station_current_track: resolve() cannot promote it to audited, so
+      // the RELRO windows stay closed even though coreOk holds; with all six .bss tail windows
+      // occupied there is no free bootstrap window and nothing is written.
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        setupGame(g, k);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(BSS_END, i);
+          CHECK(gap != 0);
+          if (gap) g.put<uint64_t>(g.base + gap, kOccupiedGap);
+        }
+        SigValues v;
+        CHECK(v.parse(baseKeys() + kChecks));
+        std::vector<NativeSink::SigTable> tabs;
+        tabs.push_back({"external unaudited", std::move(v), "", false, false});
+        NativeSink s(g, k, std::move(tabs));
+        fakeTime(s);
+        s.setSettingsMenu(true);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p) && !s.sigsRefused());
+        CHECK(s.sigsOrigin() == "external unaudited");
+        CHECK(!s.sigsAudited());
+        CHECK(!s.settingsSigsOk());
+        s.step(10);
+        CHECK(!s.installed());
+        CHECK(g.bootRuns == 0);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(BSS_END, i);
+          CHECK(gap != 0);
+          if (gap) {
+            CHECK(g.get<uint64_t>(g.base + gap) == kOccupiedGap);
+            CHECK(!g.wroteIn(g.base + gap, g.base + gap + 0x100));
+          }
+        }
+        for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[0].relroGaps[i];
+          CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+          CHECK(g.get<uint64_t>(g.base + w) == 0);
+          CHECK(k.prot[g.base + w] == 3);
+        }
+      }
+    }
   }
 
   if (g_fail) return std::fprintf(stderr, "%d check(s) failed\n", g_fail), 1;

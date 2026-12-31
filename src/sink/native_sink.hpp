@@ -215,18 +215,55 @@ class NativeSink final : public PcmSink, public MetadataSink {
   // process parameters: zero fill no code, pointer, relocation or patch refers to). The mapper
   // still checks every byte live and skips the rest of the tail once one tail window is in use.
   static constexpr int kBssGapChoices = 6;
-  static constexpr int kGapChoices = kBssGapChoices + 8;
+  static constexpr int kRelroGapChoices = 8;
+  static constexpr int kGapChoices = kBssGapChoices + kRelroGapChoices;
+  // Safe .bss pocket windows beside another mod's reserved .bss area (PPSA01547: ps5-fg-ng
+  // PR #281 holds 0xE6E1DB0..0xE6E2928 and 0xE6E3000..0xE6E4000, leaving 0xE6E2B00..0xE6E2F00 free).
+  // Tried only for the compiled-in audited table matching the image, after the RELRO windows.
+  static constexpr int kSafeBssGapChoices = 4;
   static uint64_t gapFor(uint64_t bssEnd) { return gapFor(bssEnd, 0); }
-  static constexpr uint64_t kAuditedBssEnd = 0xE7C54E8;
-  static constexpr uint64_t kRelroFileEnd = 0xA3ED9E0, kRelroMapEnd = 0xA3F0000;
-  static constexpr uint64_t kAuditedGotMprotect = 0xA3EA9A8, kAuditedGotError = 0xA3EA5F0;
+  // Audited builds: the image facts a checked signature table must match to be treated as
+  // audited (title id, bss end, libkernel GOT entries, wave player vtable/GenerateFrame, audio
+  // engine, radio manager, mixer, station_current_track), and the RELRO tail windows for its
+  // bootstrap. skipBssTail: the .bss tail page lies inside another mod's reserved area (FGNG
+  // PR #281 reserves 0xE6E2000..0xE6E4000 on PPSA01547), so the shared tail windows are never
+  // used there; the RELRO windows and safeBssGaps are used instead.
+  struct AuditedBuild {
+    const char* titleId;
+    uint64_t bssEnd, relroFileEnd, relroMapEnd, gotMprot, gotErr, waveVtable, waveGenerate;
+    uint64_t audioEngine, radioMgr, mixer, currentTrack;
+    bool skipBssTail;
+    uint64_t relroGaps[kRelroGapChoices];
+    uint64_t safeBssGaps[kSafeBssGapChoices];
+  };
+  static constexpr AuditedBuild kAuditedBuilds[2] = {
+      // PPSA38500 01.002.001
+      {"PPSA38500", 0xE7C54E8, 0xA3ED9E0, 0xA3F0000, 0xA3EA9A8, 0xA3EA5F0, 0xA395598, 0x6049F0,
+       0xE7BB860, 0xDCEC6C0, 0xDD42B98, 0x1B482B0, false,
+       {0xA3EDC40, 0xA3EDE80, 0xA3EE450, 0xA3EE5C0, 0xA3EEC00, 0xA3EEEC0, 0xA3EF240, 0xA3EE040},
+       {0, 0, 0, 0}},
+      // PPSA01547 01.003.001
+      {"PPSA01547", 0xE6E1DA8, 0xA349B50, 0xA34C000, 0xA346AA0, 0xA3466E0, 0xA2F1688, 0x5CC5E0,
+       0xE6D7F80, 0xDC08A10, 0xDC5F198, 0xF9C0B0, true,
+       {0xA349E00, 0xA34A000, 0xA34A600, 0xA34A800, 0xA34AE00, 0xA34B100, 0xA34B400, 0xA34B800},
+       // The free upper .bss pocket 0xE6E2B00..0xE6E2F00 (middle-out safest order), all 256-byte aligned.
+       {0xE6E2C00, 0xE6E2D00, 0xE6E2E00, 0xE6E2B00}},
+  };
+  static const AuditedBuild* auditedBuildForBss(uint64_t bssEnd) {
+    for (const auto& ab : kAuditedBuilds)
+      if (ab.bssEnd == bssEnd) return &ab;
+    return nullptr;
+  }
+  // Back-compat aliases for the PPSA38500 01.002.001 build.
+  static constexpr uint64_t kAuditedBssEnd = kAuditedBuilds[0].bssEnd;
+  static constexpr uint64_t kRelroFileEnd = kAuditedBuilds[0].relroFileEnd, kRelroMapEnd = kAuditedBuilds[0].relroMapEnd;
+  static constexpr uint64_t kAuditedGotMprotect = kAuditedBuilds[0].gotMprot, kAuditedGotError = kAuditedBuilds[0].gotErr;
   static uint64_t gapFor(uint64_t bssEnd, int i) {
     static constexpr uint64_t kOff[kBssGapChoices] = {0x800, 0x600, 0xA00, 0x300, 0x1B00, 0x1D00};
-    static constexpr uint64_t kRelro[kGapChoices - kBssGapChoices] = {
-        0xA3EDC40, 0xA3EDE80, 0xA3EE450, 0xA3EE5C0, 0xA3EEC00, 0xA3EEEC0, 0xA3EF240, 0xA3EE040};
     if (i < 0 || i >= kGapChoices || bssEnd > UINT64_MAX - 0x4000) return 0;
     if (i < kBssGapChoices) return ((bssEnd + 0xFF) & ~0xFFull) + kOff[i];
-    return bssEnd == kAuditedBssEnd ? kRelro[i - kBssGapChoices] : 0;
+    const AuditedBuild* ab = auditedBuildForBss(bssEnd);
+    return ab ? ab->relroGaps[i - kBssGapChoices] : 0;
   }
   static uint64_t blockFor(uint64_t bssEnd) { return ((((bssEnd + 0x3FFF) & ~0x3FFFull) + 0x3FFFF) & ~0x3FFFFull) + 0x80000; }
   static constexpr int kBlockChoices = 4;
@@ -296,7 +333,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
   SigValues sigs_;           // the chosen table
   std::string sigsOrigin_;   // its origin; empty until chosen
   bool sigsHaveChecks_ = false;  // the chosen table carries live checks
+  bool sigsAllChecksMatched_ = false;  // every live check matched (100%, not just the 3/4 verdict)
   bool sigsAudited_ = false;     // chosen table is audited (or the audited image facts matched)
+  bool sigsBuiltinAudited_ = false;  // chosen table is a compiled-in audited table with all checks matched
   bool noTrackOn_ = false;       // M3 gate: NoTrackHook allowed for this table
   bool sigsRefused_ = false; // no table fits this game: never install
   bool chooseSigs(double now);  // now < 0: from prepare(), no timer and no refusal on a mismatch

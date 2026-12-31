@@ -1082,13 +1082,14 @@ int main() {
     CHECK(g5.bootRuns == 0);
     CHECK(g5.get<uint64_t>(B + VT) == B + GEN);
   }
-  {  // the first bootstrap window isn't free (another mod uses it): the first RELRO window instead
+  {  // the first bootstrap window isn't free (another mod uses it): the first RELRO window instead.
+     // The RELRO fallback is only for an audited table (station_current_track promotes it).
     FakeKernel k6;
     FakeGame g6(k6);
     setupGame(g6, k6);
     g6.put<uint32_t>(GAP + 0x40, 0xDEADBEEF);
     const uint64_t GAP_RELRO = B + NativeSink::gapFor(BSS_END, NativeSink::kBssGapChoices);
-    NativeSink s6(g6, k6, sigs());
+    NativeSink s6(g6, k6, sigs("station_current_track=0x1b482b0\n"));
     fakeTime(s6);
     PcmPipeline p6(48000, {48000, 2});
     CHECK(s6.prepare(p6));
@@ -1106,7 +1107,7 @@ int main() {
     for (int i = NativeSink::kBssGapChoices; i < NativeSink::kGapChoices; ++i)
       g26.put<uint32_t>(B + NativeSink::gapFor(BSS_END, i) + 0x40, 0x5EED0000u + unsigned(i));
     const uint64_t GAP1 = B + NativeSink::gapFor(BSS_END, 1);
-    NativeSink s26(g26, k26, sigs());
+    NativeSink s26(g26, k26, sigs("station_current_track=0x1b482b0\n"));
     fakeTime(s26);
     PcmPipeline p26(48000, {48000, 2});
     CHECK(s26.prepare(p26));

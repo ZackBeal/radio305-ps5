@@ -103,6 +103,16 @@ bool NativeSink::chooseSigs(double now) {
       report += " " + t.origin + " skipped (title id " + t.titleId + " != " + attachedTitleId_ + ");";
       continue;
     }
+    // A checked external table that names another Title ID is never used for this game.
+    if (!t.builtin && t.values.checks() > 0 && !attachedTitleId_.empty()) {
+      const std::string mid = t.values.meta("title_id");
+      if (!mid.empty() && mid != attachedTitleId_) {
+        logSinkAsync(LogLevel::Warn, "native: signatures: %s skipped (title_id '%s' does not match attached title '%s')",
+                     t.origin.c_str(), mid.c_str(), attachedTitleId_.c_str());
+        report += " " + t.origin + " skipped (title_id '" + mid + "' != " + attachedTitleId_ + ");";
+        continue;
+      }
+    }
     const auto v = t.values.verify(mem_, base_);
     if (!mem_.attached()) {  // a late failed read detached the game: decide later, grace starts over
       sigFirstMismatchT_ = -1.0, sigRetryLogged_ = false;
@@ -126,7 +136,9 @@ bool NativeSink::chooseSigs(double now) {
       sigs_ = t.values;
       sigsOrigin_ = t.origin;
       sigsHaveChecks_ = v.total > 0;
-      sigsAudited_ = t.audited;
+      sigsAllChecksMatched_ = v.total >= SigValues::kMinVerifyChecks && v.matched == v.total;
+      sigsAudited_ = t.audited && sigsAllChecksMatched_;
+      sigsBuiltinAudited_ = t.builtin && t.audited && sigsAllChecksMatched_;
       return true;
     }
     if (v.kind == K::NoChecks) {
@@ -182,7 +194,9 @@ bool NativeSink::chooseSigs(double now) {
     sigs_ = unchecked->values;
     sigsOrigin_ = unchecked->origin;
     sigsHaveChecks_ = false;
-    sigsAudited_ = unchecked->audited;
+    sigsAllChecksMatched_ = false;
+    sigsAudited_ = false;
+    sigsBuiltinAudited_ = false;
     return true;
   }
   const std::string attached =
@@ -253,14 +267,28 @@ bool NativeSink::resolve(double now) {
       return false;
     }
   }
-  // Audited image facts: a table with live checks is treated as audited when the image's bss end,
-  // both libkernel GOT entries, the wave player vtable/GenerateFrame and station_current_track
-  // match the audited 01.002.001 values.
-  if (!sigsAudited_ && sigsHaveChecks_ && a_.bssEnd == kAuditedBssEnd && a_.gotMprot == kAuditedGotMprotect &&
-      a_.gotErr == kAuditedGotError && a_.vt == 0xA395598 && a_.gen == 0x6049F0) {
-    uint64_t currentTrack = 0;
-    if (sigs_.get("station_current_track", currentTrack) && currentTrack == 0x1B482B0) sigsAudited_ = true;
-  }
+  // Audited image facts: a table with live checks is treated as audited only when every live
+  // check matched and the image's core RVAs, Title ID, bss end, both libkernel GOT entries, the
+  // wave player vtable/GenerateFrame, audio engine, radio manager and mixer match the values of
+  // an audited build (kAuditedBuilds). station_current_track must confirm it when the table was
+  // not already marked audited.
+  const AuditedBuild* ab = auditedBuildForBss(a_.bssEnd);
+  auto matchesAuditedCore = [this](const AuditedBuild& b) {
+    if (!sigsAllChecksMatched_) return false;
+    if (!attachedTitleId_.empty() && attachedTitleId_ != b.titleId) return false;
+    const std::string mid = sigs_.meta("title_id");
+    if (!mid.empty() && mid != b.titleId) return false;
+    return a_.bssEnd == b.bssEnd && a_.gotMprot == b.gotMprot && a_.gotErr == b.gotErr && a_.vt == b.waveVtable &&
+           a_.gen == b.waveGenerate && a_.engine == b.audioEngine && a_.mgr == b.radioMgr && a_.mixer == b.mixer;
+  };
+  uint64_t currentTrack = 0;
+  const bool hasTrack = sigs_.get("station_current_track", currentTrack);
+  const bool coreOk = ab && matchesAuditedCore(*ab);
+  const bool fullAuditedOk = coreOk && hasTrack && currentTrack == ab->currentTrack;
+  // Require 100% live checks and the core image facts. When the table carries station_current_track
+  // it must match the audited build (a mismatch demotes even a table marked audited); an older
+  // table without it keeps its checked/audited status from chooseSigs().
+  sigsAudited_ = fullAuditedOk || (coreOk && !hasTrack && sigsAudited_);
   if (takeover_) {
     // M3: on an unaudited table the NoTrackHook (station_current_track patch) needs the export's
     // dual-verification marker; otherwise disable it while keeping mixer/unlock/name active.
@@ -493,17 +521,49 @@ bool NativeSink::resolve(double now) {
   }
   gaps_.clear();
   sharedGaps_ = 0;
+  const bool relroAllowed = sigsAudited_ && coreOk && (!hasTrack || currentTrack == ab->currentTrack);
+  // Fail closed for any build with skipBssTail by title ID as well as by the exact audited build:
+  // when bss_end (or anything else) differs, ab is null and the tail would otherwise look free.
+  // Scoped to the same 16 KiB .bss page as the skipBssTail build, so a near-shift of bss_end
+  // (e.g. 0xE6E1DB0) still fails closed, while a completely different 16 KiB page is unaffected.
+  bool skipBss = ab && ab->skipBssTail;
+  if (!skipBss) {
+    const std::string metaTitle = sigs_.meta("title_id");
+    const uint64_t aPage = a_.bssEnd & ~0x3FFFull;
+    for (const auto& b : kAuditedBuilds) {
+      if (b.skipBssTail && (attachedTitleId_ == b.titleId || metaTitle == b.titleId) &&
+          aPage == (b.bssEnd & ~0x3FFFull)) {
+        skipBss = true;
+        break;
+      }
+    }
+  }
   for (int i = 0; i < kGapChoices; ++i) {
     const uint64_t gap = gapFor(a_.bssEnd, i);
     uint64_t gapVa = 0;
     if (!gap || !addVa(gap, 0x100, gapVa)) continue;
     const bool tail = i < kBssGapChoices;
-    if (!tail && (!sigsHaveChecks_ || a_.gotMprot != kAuditedGotMprotect || a_.gotErr != kAuditedGotError)) continue;
-    const uint64_t lo = tail ? a_.bssEnd : kRelroFileEnd;
-    const uint64_t hi = tail ? (a_.bssEnd + 0x3FFF) & ~0x3FFFull : kRelroMapEnd;
+    if (tail && skipBss) continue;
+    if (!tail && !relroAllowed) continue;
+    const uint64_t lo = tail ? a_.bssEnd : ab->relroFileEnd;
+    const uint64_t hi = tail ? (a_.bssEnd + 0x3FFF) & ~0x3FFFull : ab->relroMapEnd;
     if (gap < lo || gap + 0x100 > hi) continue;
     gaps_.push_back(gapVa);
     if (tail) ++sharedGaps_;
+  }
+  // Safe .bss pocket windows (PPSA01547: beside ps5-fg-ng PR #281's reserved .bss area), appended
+  // after the RELRO windows for the compiled-in audited table only (an external/synthetic table
+  // must never add them, even when it matches the image facts). Not counted as shared, so
+  // BlockMapper tries the RELRO windows first and emptyWindow() still zero-checks every byte live.
+  if (relroAllowed && sigsBuiltinAudited_ && ab) {
+    const uint64_t lo = a_.bssEnd, hi = (a_.bssEnd + 0x3FFF) & ~0x3FFFull;
+    for (int i = 0; i < kSafeBssGapChoices; ++i) {
+      const uint64_t gap = ab->safeBssGaps[i];
+      uint64_t gapVa = 0;
+      if (!gap || !addVa(gap, 0x100, gapVa)) continue;
+      if (gap < lo || gap + 0x100 > hi) continue;
+      gaps_.push_back(gapVa);
+    }
   }
   if (gaps_.empty()) {
     logSinkAsync(LogLevel::Info, "native: no room for a bootstrap window (bss end %#llx)", (unsigned long long)a_.bssEnd);
@@ -1512,7 +1572,9 @@ bool NativeSink::followGame() {
     sigPid_ = -1;
     base_ = 0;
     attachedTitleId_.clear();
+    sigsAllChecksMatched_ = false;
     sigsAudited_ = false;
+    sigsBuiltinAudited_ = false;
     noTrackOn_ = false;
     if (had) {
       resetResolvedState();
@@ -1526,7 +1588,9 @@ bool NativeSink::followGame() {
     sigPid_ = -1;
     base_ = 0;
     attachedTitleId_.clear();
+    sigsAllChecksMatched_ = false;
     sigsAudited_ = false;
+    sigsBuiltinAudited_ = false;
     noTrackOn_ = false;
     if (had) {
       resetResolvedState();
@@ -1539,7 +1603,9 @@ bool NativeSink::followGame() {
     sigPid_ = id.pid;
     base_ = id.base;
     attachedTitleId_ = id.titleId;
+    sigsAllChecksMatched_ = false;
     sigsAudited_ = false;
+    sigsBuiltinAudited_ = false;
     noTrackOn_ = false;
     resetResolvedState();
     return true;
@@ -1553,7 +1619,9 @@ void NativeSink::resetResolvedState() {
   sigsOrigin_.clear();
   sigsRefused_ = false;
   sigsHaveChecks_ = false;
+  sigsAllChecksMatched_ = false;
   sigsAudited_ = false;
+  sigsBuiltinAudited_ = false;
   noTrackOn_ = false;
   sigFirstMismatchT_ = -1.0;
   sigRetryLogged_ = false;
