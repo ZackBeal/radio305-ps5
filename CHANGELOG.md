@@ -2,17 +2,26 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Dates are the commit dates. 0.1.0 collects everything up to the first release, grouped by development stage.
 
-## [Unreleased]
+## [1.1.1-alpha.1] - 2026-12-31
 
-### Fixed
-- **Dynamic eboot image base:** `GameMemory::imageBase()` follows relocated game processes on firmware 14.42+ instead of assuming 0x400000, across the mixer, station takeover, Thrillbilly EvictHook, and Pause > Settings > Audio (ported from PR #6 by @asierdeltoya).
+Pre-release from the `alpha` branch, built on v1.1.0.
+
+### Added
+- **Built-in audited signature table for GTA VI PPSA01547 01.003.001** (95 signatures, 36 live checks), with full feature parity: audio mixer, station takeover, NoTrackHook, EvictHook, BC7 wheel album art, live wheel label refresh, and Pause > Settings > Audio with its 12 rows.
+- **Multi-Title-ID support** (PPSA38500 and PPSA01547, plus a validated `title_id=` override): atomic `(pid, base, titleId)` snapshots, multi-table selection, and fail-closed safety gates (at least 8 live checks, a `meta.title_id` check for `sigs_unchecked=1`, no cross-title fallback, and unaudited-build gating for the Settings menu and NoTrackHook).
+- **PPSA01547 bootstrap coexistence with `ps5-fg-ng`** (PR #281): RELRO tail windows plus safe `.bss` pocket windows when the shared `.bss` tail overlaps another mod's reserved area.
 
 ### Changed
 - **Foreign wave-player slot-0 hooks** are validated via execute-permission checks, supporting hooks in low memory as well as high memory, rejecting non-executable/unmapped pointers, and re-verifying the slot before publication.
 - **Bounded 15 s startup signature grace window** per game process, so early-boot games are not permanently rejected while still loading, without delaying hot-restarts.
+- WavePlayer ABI checks and `mixer.c` bounds guards; upgraded `sigscan` (`export --title`, `diag`, opt-in `allowAgree`) and hardened `radio-probe`.
+
+### Fixed
+- **Dynamic eboot image base:** `GameMemory::imageBase()` follows relocated game processes on firmware 14.42+ instead of assuming 0x400000, across the mixer, station takeover, Thrillbilly EvictHook, and Pause > Settings > Audio (ported from PR #6 by @asierdeltoya).
 
 ### Tested
-- Host test suites run at both 0x400000 and the relocated base 0x6234000; live FW 4.03 verification is pending before the v1.1.1 release.
+- Host CTest suite (58/58) run at both 0x400000 and relocated base 0x6234000.
+- Live-verified on PS5 firmware 4.03 with GTA VI PPSA01547 01.003.001 alongside `ps5-fg-ng` (PR #281): 36/36 live checks, safe `.bss` pocket bootstrap, 1.00 players/tick with 0 underruns and 0 failed kernel R/W, station takeover, BC7 wheel art, live label refresh, L2+R2 input switching, and Pause > Settings > Audio.
 
 ### Documentation
 - Rewrote `README.md` (landed after the v1.1.0 tag).

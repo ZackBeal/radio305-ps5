@@ -8,9 +8,9 @@
 
 Play Spotify through your own Soloist client, your music folders or USB drives, or anything cast from AirPlay or DLNA, on a custom GTA VI station named for Miami's area code.
 
-> **Tested with: PS5 firmware 4.03, GTA VI PPSA38500 01.002.001.** Other firmware or game versions may not work.
+> **Tested with: PS5 firmware 4.03, GTA VI PPSA38500 01.002.001 and PPSA01547 01.003.001.** Other firmware or game versions may not work.
 >
-> **Current release: v1.1.0.** It adds AirPlay 1, DLNA, an in-game Settings section, Triangle play/pause, progressive wheel hints, geofence eviction protection and Soloist hang supervision. See the [changelog](CHANGELOG.md).
+> **Pre-release: v1.1.1-alpha.1**, from the `alpha` branch. It adds built-in PPSA01547 01.003.001 support (with Pause > Settings > Audio and FGNG coexistence), multi-Title-ID selection and safety gates, and dynamic eboot base support (ASLR on firmware 14.42+). See the [changelog](CHANGELOG.md).
 
 ## What makes it different
 
@@ -29,7 +29,7 @@ Play Spotify through your own Soloist client, your music folders or USB drives, 
 
 ## Install
 
-**You need** a PS5 running homebrew, with **kstuff** and **elfldr** listening on port 9021 (Payload Manager and the usual autoloaders start elfldr), and GTA VI 01.002.001. Never let the console update its firmware. Local music, AirPlay and DLNA need nothing else.
+**You need** a PS5 running homebrew, with **kstuff** and **elfldr** listening on port 9021 (Payload Manager and the usual autoloaders start elfldr), and GTA VI PPSA38500 01.002.001 or PPSA01547 01.003.001. Never let the console update its firmware. Local music, AirPlay and DLNA need nothing else.
 
 ### 1. Get `radio305.elf`
 
