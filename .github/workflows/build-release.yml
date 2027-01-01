@@ -48,6 +48,11 @@ jobs:
           test -x ps5-payload-sdk/bin/prospero-clang
           echo "PS5_PAYLOAD_SDK=$PWD/ps5-payload-sdk" >> "$GITHUB_ENV"
 
+      - name: Rebuild the SDK's C runtime from a pinned commit (FW 14.23/14.40/14.42; SHA-256 checked)
+        env:
+          LLVM_CONFIG: /usr/bin/llvm-config-18
+        run: scripts/patch-sdk-crt.sh
+
       - name: Build PS5 payloads
         env:
           LLVM_CONFIG: /usr/bin/llvm-config-18
@@ -66,7 +71,10 @@ jobs:
           mbedtls_sha=$(sed -n 's/^SHA=//p' scripts/fetch-mbedtls.sh)
           ca_date=$(sed -n 's/^DATE=//p' scripts/fetch-ca-bundle.sh)
           ca_sha=$(sed -n 's/^SHA256=//p' scripts/fetch-ca-bundle.sh)
+          crt_rev=$(sed -n 's/^REV=//p' scripts/patch-sdk-crt.sh)
+          crt_sha=$(sed -n 's/^SHA=//p' scripts/patch-sdk-crt.sh)
           test -n "$mbedtls_version" && test -n "$mbedtls_sha" && test -n "$ca_date" && test -n "$ca_sha" || exit 1
+          test -n "$crt_rev" && test -n "$crt_sha" || exit 1
           {
             cat <<EOF
           SOURCE
@@ -80,6 +88,8 @@ jobs:
           PS5 payload SDK v0.50 source: https://github.com/ps5-payload-dev/sdk/tree/v0.50
           SDK binary zip: $SDK_URL
           SHA-256: $SDK_SHA256
+          Its C runtime (crt/) is rebuilt from: https://github.com/ps5-payload-dev/sdk/tree/$crt_rev
+          Source tarball SHA-256: $crt_sha
 
           Mbed TLS $mbedtls_version: https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$mbedtls_version/mbedtls-$mbedtls_version.tar.bz2
           SHA-256: $mbedtls_sha

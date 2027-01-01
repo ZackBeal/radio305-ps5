@@ -26,6 +26,8 @@ HTTPS for album art uses mbedTLS **3.6.8** (LTS), built from source as a static 
 
 Needs the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) **v0.50** and a complete system LLVM (including `ld.lld`). The CI downloads the SDK release zip and checks it against `2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2` (SHA-256); do the same if you fetch it yourself.
 
+v0.50 has no kernel offsets for firmware 14.23, 14.40 or 14.42, and payloads built with it do nothing there. The CI therefore rebuilds the SDK's C runtime from a pinned later commit with `scripts/patch-sdk-crt.sh` (the source tarball is checked against its SHA-256). Run it once on your own copy of the SDK if you need those firmwares; it overwrites the files in `$PS5_PAYLOAD_SDK/target/lib` that come from `crt/`.
+
 Export the SDK path so all three build scripts can see it:
 
 ```sh
