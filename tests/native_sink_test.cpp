@@ -3,7 +3,11 @@
 // NativeSink + BlockMapper against a fake game: the bootstrap's one-shot mmap, install with live
 // slot writes, ring feed, flush, other hooks (bypassing us or calling us), game restart, block
 // reuse, an orphaned mixer, uninstall, and the cases that must refuse.
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <chrono>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -55,6 +59,8 @@ class FakeKernel final : public GameKernel {
   };
   void mapRange(uint64_t start, uint64_t size, int p) { ranges.push_back({start, start + size, p}); }
   int protection(uint64_t va, size_t) override {
+    protectionLog.push_back(va);
+    if (hidden.count(va)) return -1;
     auto it = prot.find(va);  // an exact entry overrides a run
     if (it != prot.end()) return it->second;
     for (const Range& r : ranges)
@@ -62,19 +68,28 @@ class FakeKernel final : public GameKernel {
     return -1;
   }
   bool setProtection(uint64_t va, size_t, int p) override {
-    if (refuse) return false;
+    setLog.push_back(va);
+    lastError_ = 0;
+    if (refuse || refuseProt.count(va)) {
+      lastError_ = injectError;
+      return false;
+    }
+    if (silentProtect.count(va)) return true;  // reports success, leaves the protection as it was
     auto it = prot.find(va);
     if (it != prot.end()) {
       it->second = p;
+      if (unreadableAfterSet.count(va)) hidden.insert(va);
       return true;
     }
     for (Range& r : ranges)
       if (r.start <= va && va < r.end) {
         r.prot = p;
+        if (unreadableAfterSet.count(va)) hidden.insert(va);
         return true;
       }
     return false;
   }
+  int lastError() override { return lastError_; }
   uint64_t libkernelSymbol(const char* nid) override {
     if (noLibkernel) return 0;
     if (!std::strcmp(nid, "BPE9s9vQQXo")) return MMAP;
@@ -84,6 +99,13 @@ class FakeKernel final : public GameKernel {
   }
   std::map<uint64_t, int> prot;  // map entry start -> protection (the tests only ask exact starts)
   std::vector<Range> ranges;
+  std::set<uint64_t> refuseProt;          // setProtection fails for this address only
+  std::set<uint64_t> silentProtect;       // setProtection returns true without changing protection
+  std::set<uint64_t> unreadableAfterSet;  // protection reads back -1 after a successful setProtection
+  std::set<uint64_t> hidden;
+  std::vector<uint64_t> protectionLog, setLog;
+  int injectError = 0;  // lastError() when a setProtection is refused
+  int lastError_ = 0;
   bool refuse = false;
   bool noLibkernel = false;  // every libkernel lookup gives nothing (the game's imports can't be checked)
 };
@@ -100,7 +122,26 @@ class FakeGame final : public GameMemory {
   uint64_t imageBase() const override { return pid_ > 0 ? base : 0; }  // as Ps5GameMemory: none once detached
   bool read(uint64_t va, void* dst, size_t n) override {
     ++reads;
+    if (touchesCode(va, n)) {
+      ++codeReads;
+      if (codeMode != CodeMode::Ok) return failed();  // the game's code stays unreadable
+    }
     if (failReadOnce.erase(va)) return failed();  // an injected transient failure
+    auto* d = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) {
+      auto it = mem_.find(va + i);
+      d[i] = it == mem_.end() ? 0 : it->second;
+    }
+    return pid_ > 0;
+  }
+  bool probeCode(uint64_t va, void* dst, size_t n) override {
+    ++probes, ++codeProbes;  // probeCode is only ever called on game-code entries
+    if (codeMode == CodeMode::Refuse) return false;
+    if (codeMode == CodeMode::Stale) return true;  // success, buffer untouched (still 0xAA)
+    if (codeMode == CodeMode::Zero) {
+      std::memset(dst, 0, n);
+      return true;
+    }
     auto* d = static_cast<uint8_t*>(dst);
     for (size_t i = 0; i < n; ++i) {
       auto it = mem_.find(va + i);
@@ -110,6 +151,10 @@ class FakeGame final : public GameMemory {
   }
   bool write(uint64_t va, const void* src, size_t n) override {
     // An injected failure returns before anything is stored (production never writes a failed range).
+    if (touchesCode(va, n)) {
+      ++codeWrites;
+      if (codeMode != CodeMode::Ok) return failed();  // the game's code stays unwritable
+    }
     if (failWrite || failWriteOnce.erase(va)) return failed();
     const auto* s = static_cast<const uint8_t*>(src);
     writeLog_.push_back({va, n, ++writeStep_});
@@ -158,6 +203,17 @@ class FakeGame final : public GameMemory {
   int attachPid = 0;          // what attach() finds when detached (0: nothing to find)
   bool detachOnFail = false;  // an injected read/write failure detaches the game
   uint64_t base = B;          // this game's image base (relocatable)
+  // Code pages: on affected consoles mdbg can fail, leave a stale buffer or zero-fill even when
+  // it reports success; a physical read of such code can crash. CodeMode models each result.
+  enum class CodeMode { Ok, Refuse, Stale, Zero };
+  CodeMode codeMode = CodeMode::Ok;
+  std::set<uint64_t> codeAddrs;  // game-code entry addresses the probe/read audit watches
+  int probes = 0, codeProbes = 0, codeReads = 0, codeWrites = 0;
+  bool touchesCode(uint64_t va, size_t n) const {
+    for (uint64_t c : codeAddrs)
+      if (c >= va && c < va + n) return true;
+    return false;
+  }
   int writes = 0, bootRuns = 0;
   int reads = 0;  // every read() call, injected failures included
   std::vector<Write> writeLog_;
@@ -213,6 +269,8 @@ static void setupGame(FakeGame& g, FakeKernel& k) {
   }
   g.put<uint64_t>(b + 0xa350fa0 + 0x20, b + 0x1715b40);
   g.put<uint64_t>(b + 0xa350d40 + 0x20, b + 0x4514e80);
+  // station_current_track's real prologue (the code probe reads it; NoTrackHook matches it).
+  for (int i = 0; i < 8; ++i) g.put<uint8_t>(b + 0x1b482b0 + uint64_t(i), NoTrackHook::kOriginal[i]);
 }
 
 static const char kSigs[] =
@@ -265,6 +323,59 @@ static void reusedHookFixture(FakeGame& g, FakeKernel& k, uint64_t hook) {
   g.put<uint64_t>(g.base + VT, hook);
 }
 
+// Settings menu entries just past our block (within rel32 reach of the stub), fabricated like
+// tests/settings_menu_test.cpp's setupArena (never executed here: only install()'s checks and the
+// host-side poll run): the stock text_lookup prologue + E9, tab_populate as an E8 -> tab_enum_fn
+// framed by sub/add rsp,8, the row-pool header install parses (stride 0x90, cap 128, used 21,
+// room for 11 rows), nonzero attr hashes, and a full text vtable (slot 2 != 0 is the ready check).
+// Returns the settings.* signature lines appended to baseSigs.
+static const uint64_t kSettingsArena = BLK + 0x50000;
+static std::string settingsArenaSigs(FakeGame& g, const std::string& baseSigs) {
+  const uint64_t arena = kSettingsArena;
+  const uint8_t textHead[9] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x5F, 0x5D};
+  for (size_t i = 0; i < sizeof textHead; ++i) g.put<uint8_t>(arena + i, textHead[i]);
+  g.put<uint8_t>(arena + 9, 0xE9);
+  g.put<int32_t>(arena + 10, int32_t(int64_t(arena + 0x100) - int64_t(arena + 9 + 5)));
+  const uint8_t sub8[4] = {0x48, 0x83, 0xEC, 0x08};
+  for (size_t i = 0; i < sizeof sub8; ++i) g.put<uint8_t>(arena + 0x2FC + i, sub8[i]);
+  g.put<uint8_t>(arena + 0x300, 0xE8);
+  g.put<int32_t>(arena + 0x301, int32_t(int64_t(arena + 0x220) - int64_t(arena + 0x300 + 5)));
+  for (int i = 5; i < 8; ++i) g.put<uint8_t>(arena + 0x300 + uint64_t(i), 0x90);
+  const uint8_t add8ret[5] = {0x48, 0x83, 0xC4, 0x08, 0xC3};
+  for (size_t i = 0; i < sizeof add8ret; ++i) g.put<uint8_t>(arena + 0x308 + i, add8ret[i]);
+  g.put<uint64_t>(arena + 0xB000, arena + 0xB008);
+  g.put<uint64_t>(arena + 0xB008, arena + 0xC000);
+  g.put<uint32_t>(arena + 0xB008 + 8, 0x90);
+  g.put<uint32_t>(arena + 0xB008 + 0xC, 128);
+  g.put<uint32_t>(arena + 0xB008 + 0x10, 21);
+  const char* attrNames[13] = {"category", "section", "title", "desc", "sort", "widget", "umin",
+                               "umax", "ustep", "smin", "smax", "sstep", "nosave"};
+  for (int i = 0; i < 13; ++i)
+    g.put<uint32_t>(arena + 0xB100 + uint64_t(i) * 4, 0xA0000001u + uint32_t(i) * 0x1111u);
+  for (int i = 0; i < 8; ++i)
+    g.put<uint64_t>(B + 0xa3b7d20 + uint64_t(i) * 8, arena + 0xB200 + uint64_t(i) * 8);
+  std::string setSigs = baseSigs;
+  auto addSig = [&setSigs](const char* name, uint64_t va) {
+    char line[256];
+    std::snprintf(line, sizeof line, "settings.%s=0x%llx\n", name, (unsigned long long)(va - B));
+    setSigs += line;
+  };
+  addSig("text_lookup", arena);
+  addSig("tab_populate", arena + 0x300);
+  addSig("tab_enum_fn", arena + 0x220);
+  addSig("add_row", arena + 0x400);
+  addSig("row_pool", arena + 0xB000);
+  addSig("commit_ret", arena + 0xB400);
+  addSig("row_vtable", arena + 0xB300);
+  setSigs += "settings.tab_hash_off=0x22c\n";
+  for (int i = 0; i < 13; ++i) {
+    char name[64];
+    std::snprintf(name, sizeof name, "attr_%s", attrNames[i]);
+    addSig(name, arena + 0xB100 + uint64_t(i) * 4);
+  }
+  return setSigs;
+}
+
 // Fake time for the mapper (its 5 s wait and 1 s settle), so the test runs instantly.
 static double g_clock = 0;
 static void fakeTime(NativeSink& s) {
@@ -272,6 +383,10 @@ static void fakeTime(NativeSink& s) {
 }
 
 int main() {
+  // The BlockMapper cases read the log back, and other tests write ./.radio305/radio305.log too
+  // (ctest -j): run in a private directory (the log path is resolved on the first log call).
+  char dir[] = "./native_sink_test.XXXXXX";
+  CHECK(::mkdtemp(dir) && ::chdir(dir) == 0 && ::mkdir(".radio305", 0700) == 0);
   Config config;
   CHECK(config.netBind == "127.0.0.1" && !config.sigsUnchecked);
   CHECK(config.set("net_bind", "0.0.0.0") && config.set("sigs_unchecked", "1"));
@@ -671,53 +786,7 @@ int main() {
     FakeKernel ks;
     FakeGame gs(ks);
     setupGame(gs, ks);
-    // Fabricated like tests/settings_menu_test.cpp's setupArena (never executed here: only
-    // install()'s checks and the host-side poll run): the stock text_lookup prologue (its
-    // first 6 bytes) + E9, tab_populate as an E8 -> tab_enum_fn framed by sub/add rsp,8,
-    // the row-pool header install parses (stride 0x90, cap 128, used 21, room for 11 rows),
-    // nonzero attr hashes, and a full text vtable (slot 2 != 0 is the ready check).
-    const uint64_t arena = BLK + 0x50000;
-    const uint8_t textHead[9] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x5F, 0x5D};
-    for (size_t i = 0; i < sizeof textHead; ++i) gs.put<uint8_t>(arena + i, textHead[i]);
-    gs.put<uint8_t>(arena + 9, 0xE9);
-    gs.put<int32_t>(arena + 10, int32_t(int64_t(arena + 0x100) - int64_t(arena + 9 + 5)));
-    const uint8_t sub8[4] = {0x48, 0x83, 0xEC, 0x08};
-    for (size_t i = 0; i < sizeof sub8; ++i) gs.put<uint8_t>(arena + 0x2FC + i, sub8[i]);
-    gs.put<uint8_t>(arena + 0x300, 0xE8);
-    gs.put<int32_t>(arena + 0x301, int32_t(int64_t(arena + 0x220) - int64_t(arena + 0x300 + 5)));
-    for (int i = 5; i < 8; ++i) gs.put<uint8_t>(arena + 0x300 + uint64_t(i), 0x90);
-    const uint8_t add8ret[5] = {0x48, 0x83, 0xC4, 0x08, 0xC3};
-    for (size_t i = 0; i < sizeof add8ret; ++i) gs.put<uint8_t>(arena + 0x308 + i, add8ret[i]);
-    gs.put<uint64_t>(arena + 0xB000, arena + 0xB008);
-    gs.put<uint64_t>(arena + 0xB008, arena + 0xC000);
-    gs.put<uint32_t>(arena + 0xB008 + 8, 0x90);
-    gs.put<uint32_t>(arena + 0xB008 + 0xC, 128);
-    gs.put<uint32_t>(arena + 0xB008 + 0x10, 21);
-    const char* attrNames[13] = {"category", "section", "title", "desc", "sort", "widget", "umin",
-                                 "umax", "ustep", "smin", "smax", "sstep", "nosave"};
-    for (int i = 0; i < 13; ++i)
-      gs.put<uint32_t>(arena + 0xB100 + uint64_t(i) * 4, 0xA0000001u + uint32_t(i) * 0x1111u);
-    for (int i = 0; i < 8; ++i)
-      gs.put<uint64_t>(B + 0xa3b7d20 + uint64_t(i) * 8, arena + 0xB200 + uint64_t(i) * 8);
-    std::string setSigs = takeoverSigs + tunedSig + textVtableSig;
-    auto addSig = [&setSigs](const char* name, uint64_t va) {
-      char line[256];
-      std::snprintf(line, sizeof line, "settings.%s=0x%llx\n", name, (unsigned long long)(va - B));
-      setSigs += line;
-    };
-    addSig("text_lookup", arena);
-    addSig("tab_populate", arena + 0x300);
-    addSig("tab_enum_fn", arena + 0x220);
-    addSig("add_row", arena + 0x400);
-    addSig("row_pool", arena + 0xB000);
-    addSig("commit_ret", arena + 0xB400);
-    addSig("row_vtable", arena + 0xB300);
-    setSigs += "settings.tab_hash_off=0x22c\n";
-    for (int i = 0; i < 13; ++i) {
-      char name[64];
-      std::snprintf(name, sizeof name, "attr_%s", attrNames[i]);
-      addSig(name, arena + 0xB100 + uint64_t(i) * 4);
-    }
+    std::string setSigs = settingsArenaSigs(gs, takeoverSigs + tunedSig + textVtableSig);
     struct Seen {
       std::mutex m;
       std::condition_variable cv;
@@ -804,6 +873,102 @@ int main() {
       CHECK(seen->gains.size() == 1);
     }
     ss.stop();
+  }
+  {  // Code probe: unreadable game code (mdbg refuses, leaves the 0xAA prefill, or zero-fills)
+     // disables the song-line hook and the settings menu without detaching the game; the mixer,
+     // takeover unlock, geofence and uninstall keep working and never call read()/write() on the
+     // three code entries. CodeMode::Ok is the unchanged normal case.
+    const char* probeOff = "native: this console does not let the game's code be read: song-line hook and settings menu off";
+    const std::string logPath = std::string(kDataDir) + "/radio305.log";
+    auto logLen = [&logPath] {
+      std::string text;
+      return readFile(logPath, text) ? text.size() : size_t(0);
+    };
+    auto countSince = [&logPath](size_t from, const char* needle) {
+      std::string text;
+      if (!readFile(logPath, text)) return size_t(0);
+      if (from > text.size()) from = 0;
+      size_t n = 0;
+      for (size_t pos = text.find(needle, from); pos != std::string::npos;
+           pos = text.find(needle, pos + 1))
+        ++n;
+      return n;
+    };
+    const uint64_t mgr = 0x1000000000ull, hiddenAsset = mgr + 0x5000;
+    for (const auto cm : {FakeGame::CodeMode::Refuse, FakeGame::CodeMode::Stale, FakeGame::CodeMode::Zero}) {
+      FakeKernel kp;
+      FakeGame gp(kp);
+      setupGame(gp, kp);
+      const std::string setSigs = settingsArenaSigs(gp, takeoverSigs + tunedSig + textVtableSig);
+      gp.put<uint32_t>(mgr + 0x964, 1);  // one station on the wheel: the hidden station is off it
+      gp.codeMode = cm;
+      gp.detachOnFail = true;  // a read()/write() on game code would detach the fake game
+      gp.codeAddrs = {gp.base + 0x1b482b0, kSettingsArena, kSettingsArena + 0x300};
+      const size_t from = logLen();
+      NativeSink sp(gp, kp, sigs(setSigs));
+      fakeTime(sp);
+      sp.setTakeover(true);
+      sp.setSettingsConfig(  // without a config the menu never installs at all
+          {}, SettingsValues{}, [] { return SettingsValues{}; }, [](const SettingsValues&, uint32_t) {});
+      PcmPipeline pp(48000, {48000, 2});
+      CHECK(sp.prepare(pp));
+      CHECK(!sp.codeReadable());
+      CHECK(!sp.noTrackEnabled());
+      CHECK(!sp.settingsSigsOk());
+      CHECK(gp.attached());
+      sp.step(5500);
+      sp.step(5503.1);
+      CHECK(sp.installed());
+      sp.step(5504.5);
+      sp.step(5506.0);
+      CHECK(sp.takeoverStatus() == StationTakeover::Status::Waiting);
+      CHECK(gp.get<uint8_t>(hiddenAsset + 1) == 0x28);  // the hidden station's flags: unlocked
+      const uint64_t blk = blockAt(gp.base);
+      CHECK(gp.get<uint64_t>(gp.base + 0xa350fa0 + 0x20) == blk + EvictHook::kOffStub);
+      CHECK(gp.get<uint64_t>(gp.base + 0xa350d40 + 0x20) == blk + EvictHook::kOffStub + 0x10);
+      CHECK(gp.get<uint32_t>(blk + SR_OFF_SETTINGS_DATA + offsetof(SettingsShared, enabled)) == 0);
+      CHECK(gp.codeReads == 0 && gp.codeWrites == 0 && gp.probes > 0);
+      CHECK(gp.attached());
+      sp.uninstall();
+      CHECK(gp.get<uint64_t>(gp.base + VT) == gp.base + GEN);  // slot 0 restored
+      CHECK(gp.get<uint8_t>(hiddenAsset + 1) == 0);            // unlock undone
+      CHECK(gp.get<uint64_t>(gp.base + 0xa350fa0 + 0x20) == gp.base + 0x1715b40);
+      CHECK(gp.get<uint64_t>(gp.base + 0xa350d40 + 0x20) == gp.base + 0x4514e80);
+      CHECK(gp.codeReads == 0 && gp.codeWrites == 0);
+      CHECK(gp.attached());
+      flushSinkLogs(64);
+      CHECK(countSince(from, probeOff) == 1);
+    }
+    {  // the same fixture with readable code: the probe passes, hook and menu still enable, no refusal line
+      FakeKernel ko;
+      FakeGame go(ko);
+      setupGame(go, ko);
+      const std::string setSigs = settingsArenaSigs(go, takeoverSigs + tunedSig + textVtableSig);
+      go.put<uint32_t>(mgr + 0x964, 1);
+      go.codeAddrs = {go.base + 0x1b482b0, kSettingsArena, kSettingsArena + 0x300};
+      const size_t from = logLen();
+      NativeSink so(go, ko, sigs(setSigs));
+      fakeTime(so);
+      so.setTakeover(true);
+      so.setSettingsConfig(  // without a config the menu never installs at all
+          {}, SettingsValues{}, [] { return SettingsValues{}; }, [](const SettingsValues&, uint32_t) {});
+      PcmPipeline po(48000, {48000, 2});
+      CHECK(so.prepare(po));
+      CHECK(so.codeReadable() && so.noTrackEnabled() && so.settingsSigsOk());
+      so.step(5600);
+      so.step(5603.1);
+      CHECK(so.installed());
+      const uint64_t blk = blockAt(go.base);
+      so.step(5604.5);  // the settings menu installs on the step after the mixer
+      CHECK(go.get<uint32_t>(blk + SR_OFF_SETTINGS_DATA + offsetof(SettingsShared, enabled)) == 1);
+      so.step(5606.0);
+      CHECK(go.get<uint8_t>(hiddenAsset + 1) == 0x28);
+      so.uninstall();
+      CHECK(go.get<uint64_t>(go.base + VT) == go.base + GEN);
+      CHECK(go.get<uint8_t>(hiddenAsset + 1) == 0);
+      flushSinkLogs(64);
+      CHECK(countSince(from, probeOff) == 0);
+    }
   }
   // Something else is mapped at our address: never touched; the next slot instead, and a later
   // run finds our block there (by its tag), not the other mapping.
@@ -2236,6 +2401,94 @@ int main() {
       CHECK(mf.map(specM()) == 0 && mf.why() != nullptr);
       CHECK(gf.failReadOnce.empty());  // the injected failure was the post-restore flag read
       CHECK(!gapZero(gf) && kf.prot[GAP] == 7);
+    }
+  }
+
+  {  // Block protection diagnostics: always read back (even after a failed set), distinguish
+     // setter failure / unreadable protection / unexpected value, and keep the existing failure
+     // messages and retry flags, both at the end of mapAt and for the existing-block failures.
+    const auto finalSpec = [] {
+      BlockSpec s;
+      s.slot = B + VT;
+      s.gap = GAP;
+      s.blocks = {BLK};
+      s.size = NativeSink::kBlockSize;
+      s.gotMprotect = B + GOT_MPROT;
+      s.gotError = B + GOT_ERR;
+      return s;
+    };
+    const auto existingSpec = [](uint64_t blk) {
+      BlockSpec s;
+      s.blocks = {blk};
+      s.size = NativeSink::kBlockSize;
+      s.ours = [blk](uint64_t b) { return b == blk; };
+      return s;
+    };
+    const std::string logPath = std::string(kDataDir) + "/radio305.log";
+    auto logOffset = [&]() {
+      std::string text;
+      return readFile(logPath, text) ? text.size() : size_t(0);
+    };
+    auto logHasSince = [&](size_t from, const std::string& needle) {
+      std::string text;
+      if (!readFile(logPath, text)) return false;
+      if (from > text.size()) from = 0;
+      return text.find(needle, from) != std::string::npos;
+    };
+    auto countAt = [](const std::vector<uint64_t>& v, uint64_t va) {
+      size_t n = 0;
+      for (uint64_t x : v) n += x == va;
+      return n;
+    };
+    struct Case {
+      const char* name;
+      void (*arm)(FakeKernel&);
+      const char* whyFinal;
+      const char* whyExisting;
+      const char* setterPart;
+      const char* readbackPart;
+      int protAfter;
+    };
+    const Case cases[] = {
+        {"setter fails, read-back succeeds",
+         [](FakeKernel& k) { k.refuseProt.insert(BLK); k.injectError = 4097; },
+         "block protection change failed", "existing block: protection change failed",
+         "setProtection failed, SDK error 4097, ", "3 (setter failed), wanted 7", 3},
+        {"setter succeeds, read-back unreadable",
+         [](FakeKernel& k) { k.unreadableAfterSet.insert(BLK); },
+         "block protection change failed", "existing block is not RWX",
+         "setProtection succeeded, SDK error 0, ", "-1 (protection unreadable), wanted 7", 7},
+        {"setter succeeds, unexpected protection",
+         [](FakeKernel& k) { k.silentProtect.insert(BLK); },
+         "block protection change failed", "existing block is not RWX",
+         "setProtection succeeded, SDK error 0, ", "3 (unexpected protection), wanted 7", 3},
+    };
+    for (int existing = 0; existing < 2; ++existing) {
+      for (const Case& c : cases) {
+        FakeKernel kd;
+        FakeGame gd(kd);
+        setupGame(gd, kd);
+        if (existing) kd.prot[BLK] = 3;
+        c.arm(kd);
+        BlockMapper md(gd, kd);
+        md.setTime([] { return g_clock; }, [](double d) { g_clock += d; });
+        const size_t from = logOffset();
+        CHECK(md.map(existing ? existingSpec(BLK) : finalSpec()) == 0);
+        const char* why = existing ? c.whyExisting : c.whyFinal;
+        if (!md.why() || std::strcmp(md.why(), why))
+          std::fprintf(stderr, "  protection case: %s (%s)\n", c.name, existing ? "existing" : "block");
+        CHECK(md.why() && !std::strcmp(md.why(), why));
+        CHECK(!md.retryable() && !md.reused());
+        CHECK(gd.get<uint64_t>(B + VT) == B + GEN);
+        CHECK(kd.prot[BLK] == c.protAfter);
+        CHECK(countAt(kd.protectionLog, BLK) == 2);  // free/existing look + read-back after the set
+        char buf[400];
+        std::snprintf(buf, sizeof buf, "%s %#llx protection change failed: %sread back %s",
+                      existing ? "existing block" : "block", (unsigned long long)BLK,
+                      c.setterPart, c.readbackPart);
+        if (!logHasSince(from, buf)) std::fprintf(stderr, "  missing log: %s\n", buf);
+        CHECK(logHasSince(from, buf));
+      }
     }
   }
 

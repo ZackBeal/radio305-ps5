@@ -26,6 +26,9 @@ class GameMemory {
   virtual bool attached() const = 0;
   virtual bool read(uint64_t va, void* dst, size_t n) = 0;
   virtual bool write(uint64_t va, const void* src, size_t n) = 0;
+  // Probe a read of game code (execute-only on some consoles). The default is read(); PS5 uses
+  // mdbg only, never the physical pipe fallback, and a failed probe keeps the attachment.
+  virtual bool probeCode(uint64_t va, void* dst, size_t n) { return read(va, dst, n); }
   // The attached process (PS5 pid); -1 if none / not applicable.
   virtual int pid() const { return -1; }
 

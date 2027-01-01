@@ -78,6 +78,14 @@ bool copyIn(pid_t pid, uint64_t a, const void* s, size_t k) {
   if (kernel_proc_copyin(pid, s, static_cast<intptr_t>(a), k) == 0) return ++g_stats.fallback, true;
   return ++g_stats.failed, false;
 }
+// mdbg only: probing code must never fall back to the kernel pipe's physical read (which may
+// crash a console that refuses to read the game's execute-only code), and must not detach.
+bool probeOut(pid_t pid, uint64_t a, void* d, size_t k) {
+  std::lock_guard<std::mutex> lk(kernelLock());
+  statsTick();
+  if (mdbg_copyout(pid, static_cast<intptr_t>(a), d, k) == 0) return ++g_stats.mdbg, true;
+  return ++g_stats.failed, false;
+}
 
 // Same approach as VI-Patch's title_of_pid: scan app info for a "XXXX00000" title id.
 bool titleOfPid(pid_t pid, char out[16]) {
@@ -195,6 +203,22 @@ class Ps5GameMemory final : public GameMemory {
   bool write(uint64_t va, const void* src, size_t n) override {
     auto* s = static_cast<const uint8_t*>(src);
     return paged(va, n, [&](pid_t p, uint64_t a, size_t off, size_t k) { return copyIn(p, a, s + off, k); });
+  }
+  bool probeCode(uint64_t va, void* dst, size_t n) override {
+    // Snapshot the identity (pid and base together), like paged(), but a failed probe keeps it.
+    const auto [p, b] = [this] {
+      std::lock_guard<std::mutex> lk(idMu_);
+      return std::pair<int, uint64_t>(pid_, base_);
+    }();
+    if (p <= 0 || b == 0) return false;
+    auto* d = static_cast<uint8_t*>(dst);
+    for (size_t off = 0; off < n;) {
+      const uint64_t a = va + off;
+      const size_t k = std::min<size_t>(n - off, 4096 - (a & 4095));
+      if (!probeOut(pid_t(p), a, d + off, k)) return false;
+      off += k;
+    }
+    return true;
   }
 
  private:

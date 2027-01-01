@@ -18,6 +18,8 @@ class GameKernel {
   virtual int protection(uint64_t va, size_t n) = 0;
   // Sets the protection of the map entry (or entries) covering [va, va+n).
   virtual bool setProtection(uint64_t va, size_t n, int prot) = 0;
+  // SDK return code or errno of the last failed setProtection (0 if none / unknown).
+  virtual int lastError() { return 0; }
   // Address of a libkernel export in the game, by NID (e.g. "BPE9s9vQQXo" = mmap); 0 if none.
   virtual uint64_t libkernelSymbol(const char* nid) = 0;
 };

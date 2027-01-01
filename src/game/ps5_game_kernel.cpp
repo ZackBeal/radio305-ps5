@@ -8,6 +8,7 @@
 
 #ifdef SR_PS5
 #include "kernel_lock.hpp"
+#include <cerrno>
 #include <sys/types.h>
 
 #include <ps5/kernel.h>
@@ -29,7 +30,16 @@ class Ps5GameKernel final : public GameKernel {
   bool setProtection(uint64_t va, size_t n, int prot) override {
     const int pid = mem_.pid();
     std::lock_guard<std::mutex> lk(kernelLock());
-    return pid > 0 && kernel_set_vmem_protection(pid_t(pid), intptr_t(va), n, prot) == 0;
+    lastError_ = 0;
+    if (pid <= 0) return lastError_ = -1, false;
+    errno = 0;
+    const int rc = kernel_set_vmem_protection(pid_t(pid), intptr_t(va), n, prot);
+    if (rc != 0) lastError_ = errno != 0 ? errno : rc;
+    return rc == 0;
+  }
+  int lastError() override {
+    std::lock_guard<std::mutex> lk(kernelLock());
+    return lastError_;
   }
   uint64_t libkernelSymbol(const char* nid) override {
     const int pid = mem_.pid();
@@ -43,6 +53,7 @@ class Ps5GameKernel final : public GameKernel {
 
  private:
   GameMemory& mem_;
+  int lastError_ = 0;
 };
 
 }  // namespace

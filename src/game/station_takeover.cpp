@@ -923,7 +923,10 @@ void StationTakeover::undo(double wheelWaitS, const std::function<void(double)>&
   const bool textOk = restoreTexts(back);
   std::string why;
   const char* hook = "was not on";
-  if (hook_.entry() == NoTrackHook::Entry::Ours) hook = hook_.remove(&why) ? "removed" : "could not be removed: ";
+  // With neither an address nor the install enabled the hook code is never inspected (the code
+  // probe refused the console's execute-only code: currentTrack is 0 and enableNoTrack false).
+  if (a_.currentTrack || a_.enableNoTrack)
+    if (hook_.entry() == NoTrackHook::Entry::Ours) hook = hook_.remove(&why) ? "removed" : "could not be removed: ";
   logf("takeover: name text back on %d of %u object(s)%s; no-track hook %s%s", back, s_.nText,
        textOk ? "" : " (incomplete)", hook, why.c_str());
   bool unlockOk = true;

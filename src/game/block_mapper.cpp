@@ -16,7 +16,14 @@ namespace sr {
 
 namespace {
 
-bool emptyWindow(GameMemory& mem, uint64_t gap) {
+bool emptyWindow(GameMemory& mem, GameKernel& kern, uint64_t gap) {
+  // Never read a mapping known to lack read access: on consoles that enforce execute-only code,
+  // the physical fallback of such a read can crash them. (Unmapped: the read just fails.)
+  const int prot = kern.protection(gap, sizeof kBoot);
+  if (prot >= 0 && !(prot & 1)) {
+    logf("native: bootstrap window %#llx: not readable (protection %d): not used", (unsigned long long)gap, prot);
+    return false;
+  }
   uint8_t bytes[sizeof kBoot];
   if (!mem.read(gap, bytes, sizeof bytes)) {
     logf("native: bootstrap window %#llx: read failed", (unsigned long long)gap);
@@ -32,6 +39,32 @@ bool emptyWindow(GameMemory& mem, uint64_t gap) {
     return false;
   }
   return true;
+}
+
+void logProtectionFailure(const char* what, uint64_t va, bool setCalled, bool setOk, int err,
+                          int readBack) {
+  const char* kind = !setCalled  ? "setter not called"
+                     : !setOk    ? "setter failed"
+                     : readBack < 0 ? "protection unreadable"
+                                    : "unexpected protection";
+  if (setCalled)
+    logf("native: %s %#llx protection change failed: setProtection %s, SDK error %d, "
+         "read back %d (%s), wanted 7",
+         what, (unsigned long long)va, setOk ? "succeeded" : "failed", err, readBack, kind);
+  else
+    logf("native: %s %#llx protection change failed: setProtection not called, "
+         "read back %d (%s), wanted 7",
+         what, (unsigned long long)va, readBack, kind);
+}
+
+// Sets RWX and always reads the protection back, even when the setter failed.
+bool setRwx(GameKernel& kern, const char* what, uint64_t va, size_t n, bool& setOk) {
+  setOk = kern.setProtection(va, n, 7);
+  const int err = setOk ? 0 : kern.lastError();
+  const int readBack = kern.protection(va, n);
+  if (setOk && readBack == 7) return true;
+  logProtectionFailure(what, va, true, setOk, err, readBack);
+  return false;
 }
 
 }  // namespace
@@ -59,8 +92,18 @@ uint64_t BlockMapper::map(const BlockSpec& s) {
       logf("native: %#llx is already mapped by something else: not using it", (unsigned long long)b);
       continue;
     }
-    if (pb != 7 && !kern_.setProtection(b, s.size, 7)) return fail("existing block: protection change failed", false);
-    if (kern_.protection(b, s.size) != 7) return fail("existing block is not RWX", false);
+    if (pb != 7) {
+      bool setOk = false;
+      const bool ok = setRwx(kern_, "existing block", b, s.size, setOk);
+      if (!setOk) return fail("existing block: protection change failed", false);
+      if (!ok) return fail("existing block is not RWX", false);
+    } else {
+      const int readBack = kern_.protection(b, s.size);
+      if (readBack != 7) {
+        logProtectionFailure("existing block", b, false, false, 0, readBack);
+        return fail("existing block is not RWX", false);
+      }
+    }
     reused_ = true;
     return b;
   }
@@ -74,13 +117,13 @@ uint64_t BlockMapper::map(const BlockSpec& s) {
     size_t i = 0;
     while (i < shared && !t.gap) {  // the shared ones in order, until one is in use
       const uint64_t g = s.gaps[i++];
-      if (!emptyWindow(mem_, g)) break;
+      if (!emptyWindow(mem_, kern_, g)) break;
       t.gap = g;
     }
     for (size_t j = shared; j < s.gaps.size() && !t.gap; ++j)  // then the others
-      if (emptyWindow(mem_, s.gaps[j])) t.gap = s.gaps[j];
+      if (emptyWindow(mem_, kern_, s.gaps[j])) t.gap = s.gaps[j];
     for (; i < shared && !t.gap; ++i)  // the rest of the shared ones last
-      if (emptyWindow(mem_, s.gaps[i])) t.gap = s.gaps[i];
+      if (emptyWindow(mem_, kern_, s.gaps[i])) t.gap = s.gaps[i];
     if (!t.gap) return fail("no free bootstrap window", false);
   }
   for (uint64_t b : free) {
@@ -108,7 +151,7 @@ uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
 
   // 2. the gap and the slot
   uint8_t zero[sizeof kBoot] = {};
-  if (!emptyWindow(mem_, s.gap)) return fail("bootstrap gap not free", false);
+  if (!emptyWindow(mem_, kern_, s.gap)) return fail("bootstrap gap not free", false);
   uint64_t old = 0;
   if (!mem_.read(s.slot, &old, 8) || !old || old == s.gap) return fail("wave player slot unreadable", true);
   if (s.expectedSlot && old != s.expectedSlot) return fail("wave player slot changed (not the expected value)", true);
@@ -204,8 +247,8 @@ uint64_t BlockMapper::mapAt(const BlockSpec& s, uint64_t block) {
   if (!flagOk || flag != 2) return fail("bootstrap did not finish", true);
   logf("native: game's mmap returned %#llx (errno %u) after %.1f ms", (unsigned long long)result, err, took * 1000);
   if (result != block) return refused_ = true, fail("mmap in the game failed", false);
-  if (!kern_.setProtection(block, s.size, 7) || kern_.protection(block, s.size) != 7)
-    return fail("block protection change failed", false);
+  bool setOk = false;
+  if (!setRwx(kern_, "block", block, s.size, setOk)) return fail("block protection change failed", false);
   return block;
 }
 

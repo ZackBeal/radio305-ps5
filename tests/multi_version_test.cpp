@@ -78,6 +78,9 @@ class FakeGame final : public GameMemory {
   Identity identity() const override {
     return {pid_, pid_ > 0 ? base : 0, pid_ > 0 ? titleId_ : std::string()};
   }
+  // The code probe (station_current_track, the settings entries) finds real bytes in every test
+  // image; native_sink_test covers a console that refuses.
+  bool probeCode(uint64_t, void* dst, size_t n) override { return std::memset(dst, 0x90, n), true; }
   bool read(uint64_t va, void* dst, size_t n) override {
     auto* d = static_cast<uint8_t*>(dst);
     for (size_t i = 0; i < n; ++i) {
@@ -695,14 +698,22 @@ int main() {
     CHECK(g.get<uint64_t>(g.base + VT) == g.base + GEN);
   }
 
-  // (f) compiled-in signature tables: both game versions, metadata and check counts
+  // (f) compiled-in signature tables: all game versions, metadata, order and check counts
   {
     const auto& tables = builtinSigTables();
-    CHECK(tables.size() >= 2);
+    CHECK(tables.size() >= 3);
     CHECK(tables.front().name && std::string(tables.front().name) == "PPSA38500 01.002.001");
     CHECK(tables.front().titleId && std::string(tables.front().titleId) == "PPSA38500");
     CHECK(tables.front().audited);
-    bool saw38500 = false, saw01547 = false;
+    if (tables.size() >= 3) {
+      CHECK(tables[1].name && std::string(tables[1].name) == "PPSA01547 01.003.001");
+      CHECK(tables[1].titleId && std::string(tables[1].titleId) == "PPSA01547");
+      CHECK(tables[1].audited);
+      CHECK(tables[2].name && std::string(tables[2].name) == "PPSA38500 01.003.001");
+      CHECK(tables[2].titleId && std::string(tables[2].titleId) == "PPSA38500");
+      CHECK(tables[2].audited);
+    }
+    bool saw38500 = false, saw01547 = false, saw38500_1003 = false;
     for (const auto& t : tables) {
       const std::string name = t.name ? t.name : "";
       const std::string title = t.titleId ? t.titleId : "";
@@ -714,6 +725,10 @@ int main() {
         saw01547 = true;
         CHECK(title == "PPSA01547");
         CHECK(t.audited);
+      } else if (name == "PPSA38500 01.003.001") {
+        saw38500_1003 = true;
+        CHECK(title == "PPSA38500");
+        CHECK(t.audited);
       } else {
         continue;
       }
@@ -724,7 +739,7 @@ int main() {
       CHECK(v.meta("notrack_dual") == "1");
       CHECK(v.meta("title_id") == title);
     }
-    CHECK(saw38500 && saw01547);
+    CHECK(saw38500 && saw01547 && saw38500_1003);
   }
 
   // (g) PPSA01547 01.003.001 built-in (audited): live checks, audited gates, RELRO windows, and a
@@ -941,7 +956,198 @@ int main() {
     }
   }
 
+  // (g2) PPSA38500 01.003.001 (assumed identical to PPSA01547 01.003.001, experimental and not
+  // verified on that title): selects its own row by title, is audited, and gets the same RELRO
+  // and safe .bss pocket windows as PPSA01547; failing live checks stay unaudited with no tail
+  // windows and no install.
+  {
+    const BuiltinSigTable* t38500_1003 = nullptr;
+    for (const auto& t : builtinSigTables())
+      if (t.name && std::string(t.name) == "PPSA38500 01.003.001") t38500_1003 = &t;
+    CHECK(t38500_1003 != nullptr);
+    if (t38500_1003) {
+      SigValues v;
+      CHECK(v.parse(t38500_1003->text ? t38500_1003->text : ""));
+      // The audited row for this title is the third entry, with PPSA01547's windows; the
+      // bss-end-only lookup still finds PPSA01547 first.
+      const NativeSink::AuditedBuild* row38500 = NativeSink::auditedBuildForBss(BSS_END_01547, "PPSA38500");
+      CHECK(row38500 == &NativeSink::kAuditedBuilds[2]);
+      CHECK(NativeSink::auditedBuildForBss(BSS_END_01547, "PPSA01547") == &NativeSink::kAuditedBuilds[1]);
+      CHECK(NativeSink::auditedBuildForBss(BSS_END_01547) == &NativeSink::kAuditedBuilds[1]);
+      CHECK(NativeSink::auditedBuildForBss(BSS_END_01547, "") == &NativeSink::kAuditedBuilds[1]);
+      CHECK(NativeSink::auditedBuildForBss(BSS_END_01547, "PPSA99999") == &NativeSink::kAuditedBuilds[1]);
+      if (row38500) {
+        for (int k = 0; k < NativeSink::kRelroGapChoices; ++k)
+          CHECK(row38500->relroGaps[k] == NativeSink::kAuditedBuilds[1].relroGaps[k]);
+        for (int k = 0; k < NativeSink::kSafeBssGapChoices; ++k)
+          CHECK(row38500->safeBssGaps[k] == NativeSink::kAuditedBuilds[1].safeBssGaps[k]);
+      }
+      // Selected and audited with the 01.003 memory image under title PPSA38500.
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA38500";
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        s.setTakeover(true);
+        s.setSettingsMenu(true);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p) && !s.sigsRefused());
+        CHECK(s.sigsOrigin() == "PPSA38500 01.003.001");
+        CHECK(s.sigsAudited());
+        CHECK(s.noTrackEnabled());
+        CHECK(s.iconSigsOk());
+        CHECK(s.settingsSigsOk());
+      }
+      // Live bootstrap on PPSA38500 01.003.001: occupied .bss tail -> first RELRO window;
+      // occupied RELRO + zero-filled tail -> first safe .bss pocket window.
+      auto checkBootstrap = [&v](bool relroOccupied, uint64_t expectGap) {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA38500";
+        g.bssEnd = BSS_END_01547;
+        g.waveVtable = VT_01547;
+        g.waveGenerate = GEN_01547;
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        g.put<uint64_t>(g.base + GOT_MPROT_01547, MPROT);
+        g.put<uint64_t>(g.base + GOT_ERR_01547, ERR);
+        g.put<uint64_t>(g.base + g.waveVtable, g.base + g.waveGenerate);
+        for (int i = 0; i < NativeSink::kGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) k.prot[g.base + gap] = 3;
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[2].safeBssGaps[i];
+          if (w) k.prot[g.base + w] = 3;
+        }
+        setupRadio01547(g);
+        if (relroOccupied) {
+          for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+            const uint64_t w = NativeSink::gapFor(g.bssEnd, NativeSink::kBssGapChoices + i);
+            CHECK(w != 0);
+            if (w) g.put<uint64_t>(g.base + w, kOccupiedGap);
+          }
+        } else {
+          for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+            const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+            CHECK(gap != 0);
+            if (gap) g.put<uint64_t>(g.base + gap, kOccupiedGap);
+          }
+        }
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p));
+        CHECK(s.sigsAudited());
+        s.step(10);
+        CHECK(g.bootRuns == 1);
+        CHECK(g.bootGap == g.base + expectGap);
+        CHECK(s.installed());
+      };
+      checkBootstrap(false, 0xA349E00);
+      checkBootstrap(true, 0xE6E2C00);
+      // Some live checks failing: not audited, no tail/RELRO/safe windows, no install, no writes.
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA38500";
+        g.bssEnd = BSS_END_01547;
+        g.waveVtable = VT_01547;
+        g.waveGenerate = GEN_01547;
+        const auto& checks = v.checkEntries();
+        CHECK(checks.size() > size_t(8));
+        for (size_t i = 0; i < checks.size(); ++i)
+          g.put<uint64_t>(g.base + checks[i].first, g.base + checks[i].second + (i < size_t(4) ? 1 : 0));
+        const SigValues::Verdict verdict = v.verify(g, g.base);
+        CHECK(verdict.kind == SigValues::Verdict::Kind::Match);
+        CHECK(verdict.matched == verdict.total - 4 && verdict.matched < verdict.total);
+        g.put<uint64_t>(g.base + GOT_MPROT_01547, MPROT);
+        g.put<uint64_t>(g.base + GOT_ERR_01547, ERR);
+        g.put<uint64_t>(g.base + g.waveVtable, g.base + g.waveGenerate);
+        for (int i = 0; i < NativeSink::kGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) k.prot[g.base + gap] = 3;
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[2].safeBssGaps[i];
+          CHECK(w != 0);
+          if (w) k.prot[g.base + w] = 3;
+        }
+        setupRadio01547(g);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          CHECK(gap != 0);
+          if (gap) CHECK(g.get<uint64_t>(g.base + gap) == 0);  // zero-filled, not occupied
+        }
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        s.setTakeover(true);
+        s.setSettingsMenu(true);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(!s.prepare(p) && !s.sigsRefused());
+        CHECK(s.sigsOrigin() == "PPSA38500 01.003.001");
+        CHECK(!s.sigsAudited());
+        CHECK(s.noTrackEnabled());  // meta.notrack_dual=1 keeps the hook allowed; nothing installs
+        CHECK(!s.settingsSigsOk());
+        s.step(10);
+        CHECK(!s.installed());
+        CHECK(g.bootRuns == 0);
+        for (int i = 0; i < NativeSink::kBssGapChoices; ++i) {
+          const uint64_t gap = NativeSink::gapFor(g.bssEnd, i);
+          if (gap) {
+            CHECK(g.get<uint64_t>(g.base + gap) == 0);
+            CHECK(!g.wroteIn(g.base + gap, g.base + gap + 0x100));
+            CHECK(k.prot[g.base + gap] == 3);
+          }
+        }
+        for (int i = 0; i < NativeSink::kRelroGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[2].relroGaps[i];
+          CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+        }
+        for (int i = 0; i < NativeSink::kSafeBssGapChoices; ++i) {
+          const uint64_t w = NativeSink::kAuditedBuilds[2].safeBssGaps[i];
+          CHECK(w != 0);
+          if (w) {
+            CHECK(g.get<uint64_t>(g.base + w) == 0);
+            CHECK(!g.wroteIn(g.base + w, g.base + w + 0x100));
+            CHECK(k.prot[g.base + w] == 3);
+          }
+        }
+      }
+      // PPSA38500 01.002.001 still selects its own first row.
+      {
+        const BuiltinSigTable* t38500 = nullptr;
+        for (const auto& t : builtinSigTables())
+          if (t.name && std::string(t.name) == "PPSA38500 01.002.001") t38500 = &t;
+        CHECK(t38500 != nullptr);
+        if (t38500) {
+          SigValues v0;
+          CHECK(v0.parse(t38500->text ? t38500->text : ""));
+          FakeKernel k;
+          FakeGame g(k);
+          g.titleId_ = "PPSA38500";
+          for (const auto& c : v0.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+          NativeSink s(g, k, builtinSigTableList());
+          fakeTime(s);
+          s.setTakeover(true);
+          s.setSettingsMenu(true);
+          PcmPipeline p(48000, {48000, 2});
+          CHECK(s.prepare(p) && !s.sigsRefused());
+          CHECK(s.sigsOrigin() == "PPSA38500 01.002.001");
+          CHECK(s.sigsAudited());
+          CHECK(s.noTrackEnabled());
+          CHECK(s.settingsSigsOk());
+          CHECK(NativeSink::auditedBuildForBss(BSS_END, "PPSA38500") == &NativeSink::kAuditedBuilds[0]);
+        }
+      }
+    }
+  }
+
   // (h) cross-title isolation: PPSA01547 checks under title PPSA38500 never select PPSA01547
+  // (its checks/layout happen to be identical to PPSA38500 01.003.001's).
   {
     const BuiltinSigTable* t01547 = nullptr;
     for (const auto& t : builtinSigTables())
@@ -950,16 +1156,35 @@ int main() {
     if (t01547) {
       SigValues v;
       CHECK(v.parse(t01547->text ? t01547->text : ""));
-      FakeKernel k;
-      FakeGame g(k);
-      g.titleId_ = "PPSA38500";
-      for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
-      NativeSink s(g, k, builtinSigTableList());
-      fakeTime(s);
-      PcmPipeline p(48000, {48000, 2});
-      s.prepare(p);
-      CHECK(s.sigsOrigin().empty());
-      CHECK(!s.noTrackEnabled());
+      // Only the PPSA01547 table: skipped outright for title PPSA38500, nothing selected.
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA38500";
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        std::vector<NativeSink::SigTable> tabs;
+        tabs.push_back({"PPSA01547 01.003.001", v, "PPSA01547", true, true});
+        NativeSink s(g, k, std::move(tabs));
+        fakeTime(s);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(!s.prepare(p));
+        CHECK(s.sigsOrigin().empty());
+        CHECK(s.sigsRefused());
+        CHECK(!s.noTrackEnabled());
+      }
+      // All built-ins: the matching PPSA38500 01.003.001 table wins, never PPSA01547.
+      {
+        FakeKernel k;
+        FakeGame g(k);
+        g.titleId_ = "PPSA38500";
+        for (const auto& c : v.checkEntries()) g.put<uint64_t>(g.base + c.first, g.base + c.second);
+        NativeSink s(g, k, builtinSigTableList());
+        fakeTime(s);
+        PcmPipeline p(48000, {48000, 2});
+        CHECK(s.prepare(p));
+        CHECK(s.sigsOrigin() == "PPSA38500 01.003.001");
+        CHECK(s.sigsOrigin() != "PPSA01547 01.003.001");
+      }
     }
   }
 

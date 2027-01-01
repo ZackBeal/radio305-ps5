@@ -209,6 +209,20 @@ bool NativeSink::chooseSigs(double now) {
   return false;
 }
 
+// One game-code entry reads as real bytes, not a refused, stale or zero-filled buffer: on affected
+// firmware mdbg_copyout can report success without copying (the prefill stays) or fill zeros.
+bool NativeSink::probeCodeEntry(uint64_t va) {
+  uint8_t buf[8];
+  std::memset(buf, 0xAA, sizeof buf);
+  if (!mem_.probeCode(va, buf, sizeof buf)) return false;
+  bool allAA = true, allZero = true;
+  for (uint8_t b : buf) {
+    if (b != 0xAA) allAA = false;
+    if (b != 0x00) allZero = false;
+  }
+  return !allAA && !allZero;
+}
+
 // The module-relative values of the chosen table into a_, and the absolute addresses derived from
 // them (gaps, block candidates). Re-run after a game change; a finished resolve stays until then.
 bool NativeSink::resolve(double now) {
@@ -271,8 +285,9 @@ bool NativeSink::resolve(double now) {
   // check matched and the image's core RVAs, Title ID, bss end, both libkernel GOT entries, the
   // wave player vtable/GenerateFrame, audio engine, radio manager and mixer match the values of
   // an audited build (kAuditedBuilds). station_current_track must confirm it when the table was
-  // not already marked audited.
-  const AuditedBuild* ab = auditedBuildForBss(a_.bssEnd);
+  // not already marked audited. PPSA01547 01.003.001 and PPSA38500 01.003.001 share a bss end,
+  // so pick by the attached title id as well (falling back to the first bss-end match).
+  const AuditedBuild* ab = auditedBuildForBss(a_.bssEnd, attachedTitleId_);
   auto matchesAuditedCore = [this](const AuditedBuild& b) {
     if (!sigsAllChecksMatched_) return false;
     if (!attachedTitleId_.empty() && attachedTitleId_ != b.titleId) return false;
@@ -489,6 +504,25 @@ bool NativeSink::resolve(double now) {
       a_.events = 0;
     }
   }
+  // The code probe, once per game session, after the table's signatures are verified and before
+  // anything reads or writes game code (NoTrackHook's entry, SettingsMenu's two hooks). Only
+  // mdbg is tried (GameMemory::probeCode) and a failed probe keeps the attachment. On failure
+  // both code-hooking features stay off; the mixer, takeover, wheel text/icon/input continue.
+  if (takeover_ && !codeProbed_) {
+    codeProbed_ = true;
+    bool ok = true;
+    for (const uint64_t r : {a_.currentTrack, a_.setTextLookup, a_.setTabPopulate}) {
+      uint64_t va = 0;
+      if (ok && r && addVa(r, 8, va)) ok = probeCodeEntry(va);
+    }
+    codeReadable_ = ok;
+    if (!ok)
+      logSinkAsync(LogLevel::Info, "native: this console does not let the game's code be read: song-line hook and settings menu off");
+  }
+  if (!codeReadable_) {  // (a resolve that runs again sets both flags from the table once more)
+    noTrackOn_ = false;
+    settingsSigsOk_.store(false);
+  }
   // Each window must fit wholly inside its padding: the bss tail page after the bss end, or (only
   // for the audited image, cross-checked by its GOT entries and a checked signature file) the
   // RELRO segment's page padding.
@@ -593,6 +627,9 @@ int NativeSink::targetSoundId() {
 }
 
 bool NativeSink::isOurBlock(uint64_t b) {
+  // A block of ours is always readable; never read a mapping that isn't (see BlockMapper).
+  const int prot = kern_.protection(b, kBlockSize);
+  if (prot >= 0 && !(prot & 1)) return false;
   uint64_t tag[2] = {};
   if (mem_.read(b + kOffTag, tag, sizeof tag) && !std::memcmp(tag, kTag, 8) && tag[1] == b) return true;
   // Pre-tag legacy path: require full mixer-code byte-match AND state pointers; the
@@ -974,8 +1011,8 @@ void NativeSink::stepTakeover(double now) {
     t.mgrGlobal = base_ + a_.mgr;
     t.count = uint32_t(a_.count), t.list = uint32_t(a_.list), t.wheel = uint32_t(a_.wheel);
     t.callbacks = uint32_t(a_.callbacks), t.asset = uint32_t(a_.asset);
-    t.currentTrack = base_ + a_.currentTrack;
-    t.enableNoTrack = noTrackOn_;
+    t.currentTrack = codeReadable_ ? base_ + a_.currentTrack : 0;  // never inspect code when unreadable
+    t.enableNoTrack = noTrackOn_ && codeReadable_;
     t.textVtable = base_ + a_.textVtable;
     t.listDirty = uint32_t(a_.listDirty), t.reception = uint32_t(a_.reception);
     t.text = {base_ + a_.tCount, base_ + a_.tBitmap, base_ + a_.tPool, base_ + a_.tStride};
@@ -1481,7 +1518,7 @@ void NativeSink::stepSettings(double now) {
     settingsMenu_.reset();
     return;
   }
-  if (!settingsSigsOk_.load() || !block_) return;
+  if (!settingsSigsOk_.load() || !codeReadable_ || !block_) return;
   SettingsMenuOptions opts;
   SettingsValues initial;
   std::function<SettingsValues()> readLive;
@@ -1576,6 +1613,8 @@ bool NativeSink::followGame() {
     sigsAudited_ = false;
     sigsBuiltinAudited_ = false;
     noTrackOn_ = false;
+    codeProbed_ = false;
+    codeReadable_ = true;
     if (had) {
       resetResolvedState();
       return true;
@@ -1592,6 +1631,8 @@ bool NativeSink::followGame() {
     sigsAudited_ = false;
     sigsBuiltinAudited_ = false;
     noTrackOn_ = false;
+    codeProbed_ = false;
+    codeReadable_ = true;
     if (had) {
       resetResolvedState();
       return true;
@@ -1607,6 +1648,8 @@ bool NativeSink::followGame() {
     sigsAudited_ = false;
     sigsBuiltinAudited_ = false;
     noTrackOn_ = false;
+    codeProbed_ = false;
+    codeReadable_ = true;
     resetResolvedState();
     return true;
   }
@@ -1623,6 +1666,8 @@ void NativeSink::resetResolvedState() {
   sigsAudited_ = false;
   sigsBuiltinAudited_ = false;
   noTrackOn_ = false;
+  codeProbed_ = false;
+  codeReadable_ = true;
   sigFirstMismatchT_ = -1.0;
   sigRetryLogged_ = false;
   sigs_ = SigValues{};

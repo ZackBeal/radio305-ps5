@@ -102,6 +102,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
   bool sigsAudited() const { return sigsAudited_; }  // the chosen table (and image) passed the audited gates
   bool noTrackEnabled() const { return noTrackOn_; }  // M3 gate result for the chosen table
+  bool codeReadable() const { return codeReadable_; }  // the code probe (mdbg) could read game code this session
   bool iconSigsOk() const { return iconSigsOk_.load(); }
   bool settingsSigsOk() const { return settingsSigsOk_.load(); }
   bool sigsRefused() const { return sigsRefused_; }  // no table fits the running game (already notified)
@@ -236,7 +237,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
     uint64_t relroGaps[kRelroGapChoices];
     uint64_t safeBssGaps[kSafeBssGapChoices];
   };
-  static constexpr AuditedBuild kAuditedBuilds[2] = {
+  static constexpr AuditedBuild kAuditedBuilds[3] = {
       // PPSA38500 01.002.001
       {"PPSA38500", 0xE7C54E8, 0xA3ED9E0, 0xA3F0000, 0xA3EA9A8, 0xA3EA5F0, 0xA395598, 0x6049F0,
        0xE7BB860, 0xDCEC6C0, 0xDD42B98, 0x1B482B0, false,
@@ -248,12 +249,26 @@ class NativeSink final : public PcmSink, public MetadataSink {
        {0xA349E00, 0xA34A000, 0xA34A600, 0xA34A800, 0xA34AE00, 0xA34B100, 0xA34B400, 0xA34B800},
        // The free upper .bss pocket 0xE6E2B00..0xE6E2F00 (middle-out safest order), all 256-byte aligned.
        {0xE6E2C00, 0xE6E2D00, 0xE6E2E00, 0xE6E2B00}},
+      // PPSA38500 01.003.001: assumed identical to PPSA01547 01.003.001 (maintainer decision:
+      // shipped without verification on this title, experimental). NOT verified on PPSA38500.
+      {"PPSA38500", 0xE6E1DA8, 0xA349B50, 0xA34C000, 0xA346AA0, 0xA3466E0, 0xA2F1688, 0x5CC5E0,
+       0xE6D7F80, 0xDC08A10, 0xDC5F198, 0xF9C0B0, true,
+       {0xA349E00, 0xA34A000, 0xA34A600, 0xA34A800, 0xA34AE00, 0xA34B100, 0xA34B400, 0xA34B800},
+       {0xE6E2C00, 0xE6E2D00, 0xE6E2E00, 0xE6E2B00}},
   };
-  static const AuditedBuild* auditedBuildForBss(uint64_t bssEnd) {
-    for (const auto& ab : kAuditedBuilds)
-      if (ab.bssEnd == bssEnd) return &ab;
-    return nullptr;
+  // bss end AND title id; falls back to the first bss-end match when the title is empty or matches none.
+  static const AuditedBuild* auditedBuildForBss(uint64_t bssEnd, const std::string& titleId) {
+    const AuditedBuild* first = nullptr;
+    for (const auto& ab : kAuditedBuilds) {
+      if (ab.bssEnd != bssEnd) continue;
+      if (!first) first = &ab;
+      if (titleId.empty() || titleId == ab.titleId) return &ab;
+    }
+    return first;
   }
+  // First row with this bss end (PPSA01547 01.003.001 and PPSA38500 01.003.001 share it and have
+  // identical windows, so the bss-end-only lookup is enough for gapFor()).
+  static const AuditedBuild* auditedBuildForBss(uint64_t bssEnd) { return auditedBuildForBss(bssEnd, std::string()); }
   // Back-compat aliases for the PPSA38500 01.002.001 build.
   static constexpr uint64_t kAuditedBssEnd = kAuditedBuilds[0].bssEnd;
   static constexpr uint64_t kRelroFileEnd = kAuditedBuilds[0].relroFileEnd, kRelroMapEnd = kAuditedBuilds[0].relroMapEnd;
@@ -316,6 +331,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
   void rejectChain(const char* why);  // logs a refused chain target once, until the reason changes
   bool isOurBlock(uint64_t b);  // our tag, or (a block from before the tag) our mixer state
   bool writeFrames(const int16_t* f, uint32_t n);
+  bool probeCodeEntry(uint64_t va);  // a code entry reads as real bytes (not a stale/zero buffer)
   int targetSoundId();
   void sleepS(double s);
 
@@ -337,6 +353,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
   bool sigsAudited_ = false;     // chosen table is audited (or the audited image facts matched)
   bool sigsBuiltinAudited_ = false;  // chosen table is a compiled-in audited table with all checks matched
   bool noTrackOn_ = false;       // M3 gate: NoTrackHook allowed for this table
+  bool codeProbed_ = false;      // the once-per-session code probe ran (sink thread)
+  bool codeReadable_ = true;     // the probe found readable code (mdbg did not refuse, stale or zero-fill)
   bool sigsRefused_ = false; // no table fits this game: never install
   bool chooseSigs(double now);  // now < 0: from prepare(), no timer and no refusal on a mismatch
   Addrs a_;
