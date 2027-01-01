@@ -2,6 +2,23 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Dates are the commit dates. 0.1.0 collects everything up to the first release, grouped by development stage.
 
+## [1.1.1-alpha.2] - 2026-12-31
+
+Pre-release from the `alpha` branch.
+
+### Added
+- **Experimental, unverified: GTA VI PPSA38500 01.003.x.** A built-in table and audited-build entry that assume the game binary is the same as PPSA01547 01.003.001. Nobody has checked that on this title. All 36 live checks must match or nothing is installed, but they cannot prove the rest of the binary is identical, so the game may crash.
+- **Firmware 14.23, 14.40 and 14.42 (untested):** the payload SDK's C runtime is rebuilt from a pinned later commit that has their kernel offsets. Earlier releases do not run on these firmwares.
+
+### Changed
+- "protection change failed" now logs the block address, the SDK's result and the protection read back.
+- Consoles that refuse to read the game's execute-only code (mdbg fails, leaves a stale buffer or zero-fills) are detected once per game session: the song-line hook and the settings menu are disabled and logged as off, while the mixer, station takeover, wheel text/art and controls keep working without detaching the game.
+
+### Tested
+- Host CTest suite (58/58) and PS5 builds.
+- PS5 firmware 4.03 with GTA VI PPSA01547 01.003.001 and FGNG 1.0.0: a fresh game start (before the code-read probe was added), then the final build over the running game: 36/36 live checks, steady audio, and a Settings menu change saved.
+- Not tested: PPSA38500 01.003.x, and any firmware other than 4.03.
+
 ## [1.1.1-alpha.1] - 2026-12-31
 
 Pre-release from the `alpha` branch, built on v1.1.0.
